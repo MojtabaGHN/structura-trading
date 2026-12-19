@@ -39,7 +39,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 
 app.use(express.json({ limit: '15mb' }));
 
@@ -3267,20 +3267,76 @@ app.get(['/api/signals', '/signals'], async (req, res) => {
     const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
     const statusFilter = String(req.query.status ?? 'all').trim().toLowerCase();
 
-    // Await an in-flight scan (activeScanPromise) or trigger a scan when empty/refresh requested
-    if (forceRefresh || telegramState.lastHits.length === 0) {
-      await runMarketOteScan({ sendAlerts: false });
+    // Trigger scan in the background instead of blocking HTTP for 2+ minutes (avoids iOS timeouts)
+    if (forceRefresh || (telegramState.lastHits.length === 0 && !telegramState.isScanning)) {
+      void runMarketOteScan({ sendAlerts: false });
     }
 
-    const items = telegramState.lastHits
-      .filter((h) => h.comparison && h.comparison.impulsePower > h.comparison.pullbackPower)
-      .map(serializeMobileSignal)
-      .filter((item) => {
-        if (statusFilter === 'pending' || statusFilter === 'confirm' || statusFilter === 'reject') {
-          return item.decision === statusFilter;
-        }
-        return true;
-      });
+    const hitByDedupe = new Map(
+      telegramState.lastHits
+        .filter((h) => h.comparison && h.comparison.impulsePower > h.comparison.pullbackPower)
+        .map((h) => [h.dedupeKey, h])
+    );
+
+    const orderedRaw =
+      recentSignals.length > 0
+        ? recentSignals.map((sig) => {
+            const matchedHit = hitByDedupe.get(sig.dedupeKey);
+            if (matchedHit) {
+              return { ...serializeMobileSignal(matchedHit), sentAt: sig.sentAt };
+            }
+            const dec =
+              telegramDecisions.get(sig.id) ??
+              telegramDecisions.get(sig.dedupeKey) ??
+              null;
+            return {
+              id: sig.id,
+              dedupeKey: sig.dedupeKey,
+              symbol: sig.symbol,
+              ticker: sig.ticker,
+              faName: sig.faName,
+              category: SYMBOL_MAP[sig.symbol]?.category ?? null,
+              timeframe: sig.timeframe,
+              tfLabel: sig.tfLabel,
+              kind: sig.kind,
+              scope: null,
+              label: sig.label,
+              direction: sig.direction,
+              price: sig.price,
+              priceFormatted: formatPrice(sig.price, sig.symbol),
+              fib618: null,
+              fib786: null,
+              zoneLow: null,
+              zoneHigh: null,
+              retracementPct: sig.retracementPct,
+              touchLevel: sig.touchLevel,
+              touchLevelLabel: TOUCH_LEVEL_FA[sig.touchLevel],
+              impulsePower: sig.impulsePower ?? null,
+              pullbackPower: sig.pullbackPower ?? null,
+              powerRatio: sig.powerRatio ?? null,
+              grade: sig.grade ?? null,
+              score: null,
+              confluence: sig.confluence ?? null,
+              detectedAt: sig.sentAt,
+              sentAt: sig.sentAt,
+              decision: dec ? dec.decision : 'pending',
+              decidedAt: dec ? dec.at : null,
+              decisionNote: dec?.note ?? null,
+              decisionSource: dec?.source ?? null,
+              chartImageUrl: `/api/signals/${encodeURIComponent(sig.dedupeKey)}/chart.png`,
+            };
+          })
+        : Array.from(hitByDedupe.values()).map((hit) => ({
+            ...serializeMobileSignal(hit),
+            sentAt: hit.detectedAt,
+          }));
+
+    const items = orderedRaw.filter((item) => {
+      if (statusFilter === 'pending' || statusFilter === 'confirm' || statusFilter === 'reject') {
+        return item.decision === statusFilter;
+      }
+      return true;
+    });
 
     res.json({
       ok: true,
@@ -3451,6 +3507,14 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Structura server running on http://0.0.0.0:${PORT}`);
+    if (!telegramState.isScanning) {
+      void runMarketOteScan({ sendAlerts: false });
+    }
+    setInterval(() => {
+      if (!telegramState.isScanning) {
+        void runMarketOteScan({ sendAlerts: isTelegramConfigured() && telegramState.autoScanEnabled });
+      }
+    }, 60_000);
     if (isTelegramConfigured()) {
       rescheduleCallbackPoller();
     }
