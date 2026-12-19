@@ -6,3 +6,7 @@ coverage/
 *.log
 .env*
 !.env.example
+.aistudio/
+.ote_notified_cache.json
+.ote_signals_history.json
+.telegram_config.json
