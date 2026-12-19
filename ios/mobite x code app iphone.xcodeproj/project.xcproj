@@ -11,20 +11,20 @@
     ],
   },
   "files": [
-    { "kind": "folder", "path": "MyApp", "target-membership": [ "MyApp" ] },
+    { "kind": "folder", "path": "mobite x code app iphone", "target-membership": [ "mobite x code app iphone" ] },
     {
       "kind": "group",
       "name": "Products",
       "children": [
-        { "path": "<PRODUCTS>/MyApp.app", "id": "000000000000000000000120", "type": "wrapper.application", "index": false },
+        { "path": "<PRODUCTS>/mobite x code app iphone.app", "id": "000000000000000000000120", "type": "wrapper.application", "index": false },
       ],
     },
   ],
   "targets": [
     {
-      "name": "MyApp",
+      "name": "mobite x code app iphone",
       "id": "000000000000000100000000",
-      "product": "Products/MyApp.app",
+      "product": "Products/mobite x code app iphone.app",
       "product-type": "application",
       "build-phases": [
         "compile-sources",

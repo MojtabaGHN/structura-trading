@@ -13,10 +13,78 @@ struct SignalsResponse: Codable {
 }
 
 struct MainPageSignalRef: Codable {
+    let id: String?
     let dedupeKey: String?
     let symbol: String?
+    let ticker: String?
+    let faName: String?
     let timeframe: String?
+    let tfLabel: String?
+    let kind: String?
+    let label: String?
+    let direction: String?
+    let touchLevel: Int?
+    let retracementPct: Double?
+    let price: Double?
     let sentAt: Double?
+    let impulsePower: Double?
+    let pullbackPower: Double?
+    let powerRatio: Double?
+    let grade: String?
+    let confluence: SignalConfluence?
+
+    func toFallbackOteSignal() -> OteSignal? {
+        guard let symbol, !symbol.isEmpty, let timeframe, !timeframe.isEmpty else { return nil }
+        let rawIdSource = (dedupeKey?.isEmpty == false ? dedupeKey! : (id ?? "\(symbol):\(timeframe)"))
+        let normalizedId = rawIdSource.replacingOccurrences(of: ":", with: "-")
+        let priceVal = price ?? 0
+        let formattedPrice: String? = price.map { Self.formatPrice($0) }
+        return OteSignal(
+            id: normalizedId,
+            dedupeKey: dedupeKey,
+            symbol: symbol,
+            ticker: ticker ?? symbol,
+            faName: faName,
+            category: nil,
+            timeframe: timeframe,
+            tfLabel: tfLabel ?? timeframe.uppercased(),
+            kind: kind ?? "BOS",
+            scope: nil,
+            label: label ?? "OTE \(kind ?? "BOS")",
+            direction: direction ?? "bullish",
+            price: priceVal,
+            priceFormatted: formattedPrice,
+            fib618: nil,
+            fib786: nil,
+            zoneLow: nil,
+            zoneHigh: nil,
+            retracementPct: retracementPct,
+            touchLevel: touchLevel,
+            touchLevelLabel: nil,
+            impulsePower: impulsePower,
+            pullbackPower: pullbackPower,
+            powerRatio: powerRatio,
+            grade: grade,
+            score: nil,
+            confluence: confluence,
+            detectedAt: sentAt,
+            sentAt: sentAt,
+            decision: "pending",
+            decidedAt: nil,
+            decisionNote: nil,
+            decisionSource: nil,
+            chartImageUrl: "/api/signals/\(normalizedId)/chart.png"
+        )
+    }
+
+    private static func formatPrice(_ value: Double) -> String {
+        let absVal = abs(value)
+        if absVal >= 1000 { return String(format: "%.2f", value) }
+        if absVal >= 1 { return String(format: "%.4f", value) }
+        if absVal >= 0.01 { return String(format: "%.5f", value) }
+        if absVal >= 0.0001 { return String(format: "%.7f", value) }
+        return String(format: "%.8f", value)
+    }
 }
 
 struct MainPageSyncResponse: Codable {
@@ -117,7 +185,7 @@ enum SignalFilter: String, CaseIterable, Identifiable {
 
 @MainActor
 final class SignalsViewModel: ObservableObject {
-    private static let defaultBaseURL = "http://127.0.0.1:3000"
+    private static let defaultBaseURL = "https://remix-remix-structura-6724.ai.studio"
 
     @AppStorage("structura_base_url") var baseURL: String = SignalsViewModel.defaultBaseURL
 
@@ -134,7 +202,11 @@ final class SignalsViewModel: ObservableObject {
 
     init() {
         let normalized = Self.normalizeBaseURL(baseURL)
-        if normalized.isEmpty {
+        let isLegacyDefault = normalized.isEmpty
+            || normalized == "http://127.0.0.1:3000"
+            || normalized == "http://localhost:3000"
+            || normalized.contains("ais-pre-itbnnzfsapuzpkewxlstcd-705178918581.us-east1.run.app")
+        if isLegacyDefault {
             baseURL = Self.defaultBaseURL
         } else if normalized != baseURL {
             baseURL = normalized
@@ -204,72 +276,98 @@ final class SignalsViewModel: ObservableObject {
 
         do {
             var request = URLRequest(url: url)
-            request.timeoutInterval = (!hasLoadedOnce || forceScan) ? 60 : 15
+            request.timeoutInterval = forceScan ? 60 : 20
             request.cachePolicy = .reloadIgnoringLocalCacheData
             let immutableRequest = request
 
-            async let signalsTask = URLSession.shared.data(for: immutableRequest)
             async let mainRefsTask = fetchMainPageSignals()
+            async let signalsResultTask: Result<(Data, URLResponse), Error> = {
+                do {
+                    return .success(try await URLSession.shared.data(for: immutableRequest))
+                } catch {
+                    return .failure(error)
+                }
+            }()
 
-            let (data, response) = try await signalsTask
-            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                errorMessage = "خطای سرور (کد \(http.statusCode)) — مطمئن شوید آدرس سرور در دسترس است."
-                return
-            }
-
-            let decoded = try JSONDecoder().decode(SignalsResponse.self, from: data)
-            guard decoded.ok else {
-                errorMessage = decoded.error ?? "خطا در دریافت لیست سیگنال‌ها"
-                return
-            }
-
-            var incoming = decoded.signals ?? []
-
-            // Match the exact order of the website's "سیگنال‌ها" side rail (NO timeframe sorting)
             let mainRefs = await mainRefsTask ?? []
-            var orderIndex: [String: Int] = [:]
-            var sentAtByKey: [String: Double] = [:]
-            for (idx, ref) in mainRefs.enumerated() {
-                if let key = ref.dedupeKey, !key.isEmpty {
-                    if orderIndex[key] == nil { orderIndex[key] = idx }
-                    if let ts = ref.sentAt, sentAtByKey[key] == nil { sentAtByKey[key] = ts }
+            let signalsResult = await signalsResultTask
+
+            var apiSignals: [OteSignal] = []
+            var apiUpdatedAt: Double? = nil
+            var apiError: String? = nil
+
+            switch signalsResult {
+            case .success(let (data, response)):
+                if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                    apiError = "خطای سرور (کد \(http.statusCode)) — مطمئن شوید آدرس سرور در دسترس است."
+                } else {
+                    do {
+                        let decoded = try JSONDecoder().decode(SignalsResponse.self, from: data)
+                        if decoded.ok {
+                            apiSignals = decoded.signals ?? []
+                            apiUpdatedAt = decoded.updatedAt
+                        } else {
+                            apiError = decoded.error ?? "خطا در دریافت لیست سیگنال‌ها"
+                        }
+                    } catch {
+                        apiError = "خطای خواندن اطلاعات سرور: \(error.localizedDescription)"
+                    }
                 }
-                if let sym = ref.symbol, let tf = ref.timeframe {
-                    let pairKey = "\(sym):\(tf)"
-                    if orderIndex[pairKey] == nil { orderIndex[pairKey] = idx }
-                    if let ts = ref.sentAt, sentAtByKey[pairKey] == nil { sentAtByKey[pairKey] = ts }
-                }
+            case .failure(let error):
+                apiError = "خطای ارتباط با سرور: \(error.localizedDescription)"
             }
 
-            for i in incoming.indices {
-                let dedupe = incoming[i].dedupeKey ?? ""
-                let pairKey = "\(incoming[i].symbol):\(incoming[i].timeframe)"
-                if incoming[i].sentAt == nil {
-                    incoming[i].sentAt = sentAtByKey[dedupe] ?? sentAtByKey[pairKey]
-                }
+            // If both /api/signals and /api/telegram/config failed, show the error
+            if let apiError, mainRefs.isEmpty {
+                errorMessage = apiError
+                return
             }
 
-            if !orderIndex.isEmpty {
-                // Keep exact order from the website's "سیگنال‌ها" list
-                incoming.sort { lhs, rhs in
-                    let lDedupe = lhs.dedupeKey ?? ""
-                    let rDedupe = rhs.dedupeKey ?? ""
-                    let lPair = "\(lhs.symbol):\(lhs.timeframe)"
-                    let rPair = "\(rhs.symbol):\(rhs.timeframe)"
+            var incoming: [OteSignal] = []
 
-                    let lIdx = orderIndex[lDedupe] ?? orderIndex[lPair]
-                    let rIdx = orderIndex[rDedupe] ?? orderIndex[rPair]
-                    if let lIdx, let rIdx, lIdx != rIdx {
-                        return lIdx < rIdx
+            if !mainRefs.isEmpty {
+                // Build exact 1-to-1 mirror of the website's "سیگنال‌ها" side rail (exact items & newest-first order)
+                var byDedupe: [String: [Int]] = [:]
+                var byPair: [String: [Int]] = [:]
+                for (idx, sig) in apiSignals.enumerated() {
+                    if let key = sig.dedupeKey, !key.isEmpty {
+                        byDedupe[key, default: []].append(idx)
                     }
-                    if (lIdx != nil) != (rIdx != nil) {
-                        return lIdx != nil
-                    }
-                    return (lhs.arrivedTimestampMs ?? 0) > (rhs.arrivedTimestampMs ?? 0)
+                    byPair["\(sig.symbol):\(sig.timeframe)", default: []].append(idx)
                 }
+
+                var usedIndices: Set<Int> = []
+                for ref in mainRefs {
+                    var matchedIndex: Int?
+                    if let key = ref.dedupeKey, !key.isEmpty,
+                       let idx = byDedupe[key]?.first(where: { !usedIndices.contains($0) }) {
+                        matchedIndex = idx
+                    } else if let sym = ref.symbol, let tf = ref.timeframe,
+                              let idx = byPair["\(sym):\(tf)"]?.first(where: { !usedIndices.contains($0) }) {
+                        matchedIndex = idx
+                    }
+
+                    if let idx = matchedIndex {
+                        usedIndices.insert(idx)
+                        var merged = apiSignals[idx]
+                        if let ts = ref.sentAt {
+                            merged.sentAt = ts
+                        }
+                        incoming.append(merged)
+                    } else if let fallback = ref.toFallbackOteSignal() {
+                        incoming.append(fallback)
+                    }
+                }
+
+                // Keep any already confirmed/rejected items from /api/signals without adding extra pending items
+                let extraDecided = apiSignals.enumerated()
+                    .filter { !usedIndices.contains($0.offset) && $0.element.decision != "pending" }
+                    .map(\.element)
+                    .sorted { ($0.arrivedTimestampMs ?? 0) > ($1.arrivedTimestampMs ?? 0) }
+                incoming.append(contentsOf: extraDecided)
             } else {
-                // Fallback: strictly newest arrival first (NO timeframe sorting)
-                incoming.sort { lhs, rhs in
+                // Fallback when /api/telegram/config is unavailable: strictly newest arrival first (NO timeframe sorting)
+                incoming = apiSignals.sorted { lhs, rhs in
                     (lhs.arrivedTimestampMs ?? 0) > (rhs.arrivedTimestampMs ?? 0)
                 }
             }
@@ -284,20 +382,18 @@ final class SignalsViewModel: ObservableObject {
 
             signals = incoming
             errorMessage = nil
-            if let ts = decoded.updatedAt {
+            if let ts = apiUpdatedAt {
                 lastUpdated = Date(timeIntervalSince1970: ts / 1000.0)
             } else {
                 lastUpdated = Date()
             }
-        } catch {
-            errorMessage = "خطای ارتباط با سرور: \(error.localizedDescription)"
         }
     }
 
     private func fetchMainPageSignals() async -> [MainPageSignalRef]? {
         guard let url = URL(string: "\(cleanedBaseURL)/api/telegram/config") else { return nil }
         var request = URLRequest(url: url)
-        request.timeoutInterval = 10
+        request.timeoutInterval = 15
         request.cachePolicy = .reloadIgnoringLocalCacheData
         guard let (data, response) = try? await URLSession.shared.data(for: request),
               let http = response as? HTTPURLResponse,
@@ -503,14 +599,11 @@ struct ContentView: View {
             }
             .task {
                 vm.requestNotificationPermission()
-                await vm.fetchSignals(forceScan: true)
-                var tick = 0
+                await vm.fetchSignals(forceScan: false)
                 while !Task.isCancelled {
                     try? await Task.sleep(for: .seconds(10))
                     guard !Task.isCancelled else { break }
-                    tick += 1
-                    // Poll every 10s for instant parity; trigger server refresh every 60s
-                    await vm.fetchSignals(forceScan: tick % 6 == 0)
+                    await vm.fetchSignals(forceScan: false)
                 }
             }
             .onChange(of: scenePhase) { _, newPhase in
