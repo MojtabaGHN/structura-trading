@@ -2,6 +2,7 @@
 import SwiftUI
 import UserNotifications
 import Combine
+import SafariServices
 // MARK: - Models
 
 struct SignalsResponse: Codable {
@@ -87,7 +88,14 @@ struct MainPageSignalRef: Codable {
     }
 }
 
+struct MainPageSyncConfig: Codable {
+    let isScanning: Bool?
+    let lastScanAt: Double?
+    let autoScanEnabled: Bool?
+}
+
 struct MainPageSyncResponse: Codable {
+    let config: MainPageSyncConfig?
     let signals: [MainPageSignalRef]?
 }
 
@@ -169,6 +177,18 @@ struct DecisionResponse: Codable {
     let decision: String?
     let decidedAt: Double?
     let note: String?
+    let telegramSent: Bool?
+    let error: String?
+}
+
+struct NotifyHitRequest: Codable {
+    let hitId: String
+    let confirmed: Bool?
+    let note: String?
+}
+
+struct NotifyHitResponse: Codable {
+    let ok: Bool?
     let error: String?
 }
 
@@ -185,20 +205,24 @@ enum SignalFilter: String, CaseIterable, Identifiable {
 
 @MainActor
 final class SignalsViewModel: ObservableObject {
+    static let syncIntervalSeconds = 5
     private static let defaultBaseURL = "https://remix-remix-structura-6724.ai.studio"
 
     @AppStorage("structura_base_url") var baseURL: String = SignalsViewModel.defaultBaseURL
 
     @Published var signals: [OteSignal] = []
     @Published var isLoading = false
+    @Published var isServerScanning = false
     @Published var isSubmitting = false
     @Published var errorMessage: String?
+    @Published var statusMessage: String?
     @Published var lastUpdated: Date?
     @Published var selectedFilter: SignalFilter = .pending
 
     private var seenSignalIds: Set<String> = []
     private var hasLoadedOnce = false
     private var isFetchInFlight = false
+    private var statusDismissTask: Task<Void, Never>?
 
     init() {
         let normalized = Self.normalizeBaseURL(baseURL)
@@ -258,9 +282,10 @@ final class SignalsViewModel: ObservableObject {
             errorMessage = "آدرس سرور (Base URL) را در تنظیمات وارد کنید."
             return
         }
+        let cacheBust = Int64(Date().timeIntervalSince1970 * 1000)
         let urlString = forceScan
-            ? "\(cleanedBaseURL)/api/signals?refresh=1"
-            : "\(cleanedBaseURL)/api/signals"
+            ? "\(cleanedBaseURL)/api/signals?refresh=1&_t=\(cacheBust)"
+            : "\(cleanedBaseURL)/api/signals?_t=\(cacheBust)"
 
         guard let url = URL(string: urlString) else {
             errorMessage = "آدرس سرور معتبر نیست."
@@ -276,21 +301,39 @@ final class SignalsViewModel: ObservableObject {
 
         do {
             var request = URLRequest(url: url)
-            request.timeoutInterval = forceScan ? 60 : 20
+            request.timeoutInterval = forceScan ? 150 : 15
             request.cachePolicy = .reloadIgnoringLocalCacheData
+            request.setValue("no-cache, no-store", forHTTPHeaderField: "Cache-Control")
+            request.setValue("no-cache", forHTTPHeaderField: "Pragma")
             let immutableRequest = request
 
-            async let mainRefsTask = fetchMainPageSignals()
-            async let signalsResultTask: Result<(Data, URLResponse), Error> = {
-                do {
-                    return .success(try await URLSession.shared.data(for: immutableRequest))
-                } catch {
-                    return .failure(error)
-                }
-            }()
+            let mainSync: MainPageSyncResponse?
+            let signalsResult: Result<(Data, URLResponse), Error>
 
-            let mainRefs = await mainRefsTask ?? []
-            let signalsResult = await signalsResultTask
+            if forceScan {
+                // Wait for server rescan to complete before reading /api/telegram/config
+                do {
+                    signalsResult = .success(try await URLSession.shared.data(for: immutableRequest))
+                } catch {
+                    signalsResult = .failure(error)
+                }
+                mainSync = await fetchMainPageSync()
+            } else {
+                async let mainSyncTask = fetchMainPageSync()
+                async let signalsResultTask: Result<(Data, URLResponse), Error> = {
+                    do {
+                        return .success(try await URLSession.shared.data(for: immutableRequest))
+                    } catch {
+                        return .failure(error)
+                    }
+                }()
+
+                mainSync = await mainSyncTask
+                signalsResult = await signalsResultTask
+            }
+
+            let mainRefs = mainSync?.signals ?? []
+            isServerScanning = mainSync?.config?.isScanning ?? false
 
             var apiSignals: [OteSignal] = []
             var apiUpdatedAt: Double? = nil
@@ -326,7 +369,7 @@ final class SignalsViewModel: ObservableObject {
             var incoming: [OteSignal] = []
 
             if !mainRefs.isEmpty {
-                // Build exact 1-to-1 mirror of the website's "سیگنال‌ها" side rail (exact items & newest-first order)
+                // Build exact 1-to-1 mirror of the website's "سیگنال‌ها" side rail (exact items & server order)
                 var byDedupe: [String: [Int]] = [:]
                 var byPair: [String: [Int]] = [:]
                 for (idx, sig) in apiSignals.enumerated() {
@@ -366,10 +409,8 @@ final class SignalsViewModel: ObservableObject {
                     .sorted { ($0.arrivedTimestampMs ?? 0) > ($1.arrivedTimestampMs ?? 0) }
                 incoming.append(contentsOf: extraDecided)
             } else {
-                // Fallback when /api/telegram/config is unavailable: strictly newest arrival first (NO timeframe sorting)
-                incoming = apiSignals.sorted { lhs, rhs in
-                    (lhs.arrivedTimestampMs ?? 0) > (rhs.arrivedTimestampMs ?? 0)
-                }
+                // Keep exact server order from /api/signals so the list does not jump if /api/telegram/config hiccups
+                incoming = apiSignals
             }
 
             if hasLoadedOnce {
@@ -382,7 +423,7 @@ final class SignalsViewModel: ObservableObject {
 
             signals = incoming
             errorMessage = nil
-            if let ts = apiUpdatedAt {
+            if let ts = mainSync?.config?.lastScanAt ?? apiUpdatedAt {
                 lastUpdated = Date(timeIntervalSince1970: ts / 1000.0)
             } else {
                 lastUpdated = Date()
@@ -390,18 +431,21 @@ final class SignalsViewModel: ObservableObject {
         }
     }
 
-    private func fetchMainPageSignals() async -> [MainPageSignalRef]? {
-        guard let url = URL(string: "\(cleanedBaseURL)/api/telegram/config") else { return nil }
+    private func fetchMainPageSync() async -> MainPageSyncResponse? {
+        let cacheBust = Int64(Date().timeIntervalSince1970 * 1000)
+        guard let url = URL(string: "\(cleanedBaseURL)/api/telegram/config?_t=\(cacheBust)") else { return nil }
         var request = URLRequest(url: url)
         request.timeoutInterval = 15
         request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("no-cache, no-store", forHTTPHeaderField: "Cache-Control")
+        request.setValue("no-cache", forHTTPHeaderField: "Pragma")
         guard let (data, response) = try? await URLSession.shared.data(for: request),
               let http = response as? HTTPURLResponse,
               (200...299).contains(http.statusCode),
               let decoded = try? JSONDecoder().decode(MainPageSyncResponse.self, from: data) else {
             return nil
         }
-        return decoded.signals
+        return decoded
     }
 
     func submitDecision(for signal: OteSignal, decision: String, note: String? = nil) async {
@@ -444,6 +488,19 @@ final class SignalsViewModel: ObservableObject {
                 await fetchSignals()
             } else {
                 errorMessage = nil
+                if decision == "confirm" {
+                    if decoded.telegramSent == true {
+                        showStatus("سیگنال \(signal.ticker) تأیید و به تلگرام ارسال شد.")
+                    } else {
+                        let (sent, tgError) = await sendConfirmedSignalToTelegram(for: signal, note: note)
+                        if sent {
+                            UINotificationFeedbackGenerator().notificationOccurred(.success)
+                            showStatus("سیگنال \(signal.ticker) تأیید و به تلگرام ارسال شد.")
+                        } else {
+                            errorMessage = "تأیید ثبت شد، اما ارسال به تلگرام ناموفق بود: \(tgError ?? "خطای نامشخص")"
+                        }
+                    }
+                }
             }
         } catch {
             errorMessage = "خطا در ارسال تصمیم: \(error.localizedDescription)"
@@ -451,9 +508,85 @@ final class SignalsViewModel: ObservableObject {
         }
     }
 
-    func chartURL(for signal: OteSignal) -> URL? {
+    func resendToTelegram(for signal: OteSignal) async {
+        isSubmitting = true
+        defer { isSubmitting = false }
+        let (sent, tgError) = await sendConfirmedSignalToTelegram(for: signal, note: signal.decisionNote)
+        if sent {
+            errorMessage = nil
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            showStatus("سیگنال \(signal.ticker) به تلگرام ارسال شد.")
+        } else {
+            errorMessage = "ارسال به تلگرام ناموفق بود: \(tgError ?? "خطای نامشخص")"
+        }
+    }
+
+    private func sendConfirmedSignalToTelegram(for signal: OteSignal, note: String?) async -> (Bool, String?) {
+        guard let url = URL(string: "\(cleanedBaseURL)/api/ote-scanner/notify-hit") else {
+            return (false, "آدرس ارسال به تلگرام معتبر نیست.")
+        }
+        do {
+            var request = URLRequest(url: url)
+            request.httpMethod = "POST"
+            request.timeoutInterval = 30
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            let cleanedNote = note?.trimmingCharacters(in: .whitespacesAndNewlines)
+            request.httpBody = try JSONEncoder().encode(
+                NotifyHitRequest(
+                    hitId: signal.id,
+                    confirmed: true,
+                    note: cleanedNote?.isEmpty == true ? nil : cleanedNote
+                )
+            )
+            let (data, response) = try await URLSession.shared.data(for: request)
+            let decoded = try? JSONDecoder().decode(NotifyHitResponse.self, from: data)
+            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                return (false, decoded?.error ?? "کد خطا \(http.statusCode)")
+            }
+            if decoded?.ok == false {
+                return (false, decoded?.error ?? "خطا در ارسال پیام تلگرام")
+            }
+            return (true, nil)
+        } catch {
+            return (false, error.localizedDescription)
+        }
+    }
+
+    private func showStatus(_ message: String) {
+        statusDismissTask?.cancel()
+        statusMessage = message
+        statusDismissTask = Task {
+            try? await Task.sleep(for: .seconds(4))
+            guard !Task.isCancelled else { return }
+            statusMessage = nil
+        }
+    }
+
+    func chartURL(for signal: OteSignal, cacheBuster: Int64? = nil) -> URL? {
         guard let path = signal.chartImageUrl else { return nil }
-        return URL(string: "\(cleanedBaseURL)\(path)")
+        let raw = "\(cleanedBaseURL)\(path)"
+        guard var components = URLComponents(string: raw) else {
+            return URL(string: raw)
+        }
+        let token = cacheBuster ?? Int64(signal.sentAt ?? signal.detectedAt ?? 0)
+        if token > 0 {
+            var items = components.queryItems ?? []
+            items.removeAll { $0.name == "_t" }
+            items.append(URLQueryItem(name: "_t", value: String(token)))
+            components.queryItems = items
+        }
+        return components.url ?? URL(string: raw)
+    }
+
+    func liveChartURL(for signal: OteSignal) -> URL? {
+        guard var components = URLComponents(string: cleanedBaseURL) else {
+            return URL(string: cleanedBaseURL)
+        }
+        var items = components.queryItems ?? []
+        items.append(URLQueryItem(name: "symbol", value: signal.symbol))
+        items.append(URLQueryItem(name: "interval", value: signal.timeframe))
+        components.queryItems = items
+        return components.url ?? URL(string: cleanedBaseURL)
     }
 
     private func sendLocalNotification(for sig: OteSignal) {
@@ -489,12 +622,16 @@ struct ContentView: View {
                 .padding(.top, 8)
                 .padding(.bottom, 4)
 
-                // Live Sync Status Bar (every 10s)
+                // Live Sync Status Bar (every 5s)
                 HStack(spacing: 6) {
                     Circle()
                         .fill(vm.errorMessage == nil ? Color.green : Color.orange)
                         .frame(width: 7, height: 7)
-                    Text(vm.isLoading ? "در حال همگام‌سازی..." : "سینک زنده (هر ۱۰ ثانیه)")
+                    Text(
+                        vm.isServerScanning
+                            ? "سرور در حال اسکن..."
+                            : (vm.isLoading && vm.signals.isEmpty ? "در حال همگام‌سازی..." : "سینک زنده (هر ۵ ثانیه)")
+                    )
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -502,13 +639,29 @@ struct ContentView: View {
                         .font(.caption2.bold())
                         .foregroundStyle(.secondary)
                     if let updated = vm.lastUpdated {
-                        Text("· \(updated.formatted(date: .omitted, time: .shortened))")
+                        Text("· \(updated.formatted(date: .omitted, time: .standard))")
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
                 }
                 .padding(.horizontal)
                 .padding(.bottom, 6)
+
+                if let status = vm.statusMessage {
+                    HStack(spacing: 8) {
+                        Image(systemName: "paperplane.fill")
+                            .foregroundStyle(.green)
+                        Text(status)
+                            .font(.caption)
+                            .foregroundStyle(.primary)
+                        Spacer()
+                    }
+                    .padding(10)
+                    .background(Color.green.opacity(0.12))
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .padding(.horizontal)
+                    .padding(.bottom, 6)
+                }
 
                 if let err = vm.errorMessage {
                     HStack(spacing: 8) {
@@ -562,7 +715,7 @@ struct ContentView: View {
                     }
                     .listStyle(.plain)
                     .refreshable {
-                        await vm.fetchSignals(forceScan: true)
+                        await vm.fetchSignals(forceScan: false)
                     }
                 }
             }
@@ -578,9 +731,9 @@ struct ContentView: View {
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
-                        Task { await vm.fetchSignals(forceScan: true) }
+                        Task { await vm.fetchSignals(forceScan: false) }
                     } label: {
-                        if vm.isLoading {
+                        if vm.isLoading && vm.signals.isEmpty {
                             ProgressView()
                         } else {
                             Image(systemName: "arrow.clockwise")
@@ -601,7 +754,7 @@ struct ContentView: View {
                 vm.requestNotificationPermission()
                 await vm.fetchSignals(forceScan: false)
                 while !Task.isCancelled {
-                    try? await Task.sleep(for: .seconds(10))
+                    try? await Task.sleep(for: .seconds(SignalsViewModel.syncIntervalSeconds))
                     guard !Task.isCancelled else { break }
                     await vm.fetchSignals(forceScan: false)
                 }
@@ -734,6 +887,9 @@ struct SignalDetailSheet: View {
     @ObservedObject var vm: SignalsViewModel
     @Environment(\.dismiss) private var dismiss
     @State private var noteText: String = ""
+    @State private var showFullscreenChart = false
+    @State private var showLiveChart = false
+    @State private var chartReloadToken: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
 
     var body: some View {
         NavigationStack {
@@ -764,7 +920,7 @@ struct SignalDetailSheet: View {
                     }
 
                     // Live Annotated Chart PNG
-                    if let imgURL = vm.chartURL(for: signal) {
+                    if let imgURL = vm.chartURL(for: signal, cacheBuster: chartReloadToken) {
                         AsyncImage(url: imgURL) { phase in
                             switch phase {
                             case .empty:
@@ -781,6 +937,19 @@ struct SignalDetailSheet: View {
                                         RoundedRectangle(cornerRadius: 12)
                                             .stroke(Color.secondary.opacity(0.2), lineWidth: 1)
                                     )
+                                    .overlay(alignment: .bottomLeading) {
+                                        Label("زوم و تمام‌صفحه", systemImage: "arrow.up.left.and.arrow.down.right")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(.white)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 5)
+                                            .background(Color.black.opacity(0.68), in: Capsule())
+                                            .padding(8)
+                                    }
+                                    .contentShape(Rectangle())
+                                    .onTapGesture {
+                                        showFullscreenChart = true
+                                    }
                             case .failure:
                                 RoundedRectangle(cornerRadius: 12)
                                     .fill(Color.secondary.opacity(0.1))
@@ -793,6 +962,34 @@ struct SignalDetailSheet: View {
                             @unknown default:
                                 EmptyView()
                             }
+                        }
+                    }
+
+                    // Chart Action Buttons (Fullscreen Zoom + Live Interactive Chart)
+                    HStack(spacing: 10) {
+                        if vm.chartURL(for: signal, cacheBuster: chartReloadToken) != nil {
+                            Button {
+                                showFullscreenChart = true
+                            } label: {
+                                Label("تمام‌صفحه و زوم", systemImage: "arrow.up.left.and.arrow.down.right")
+                                    .font(.caption.weight(.semibold))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 8)
+                            }
+                            .buttonStyle(.bordered)
+                        }
+
+                        if vm.liveChartURL(for: signal) != nil {
+                            Button {
+                                showLiveChart = true
+                            } label: {
+                                Label("مشاهده چارت زنده", systemImage: "chart.xyaxis.line")
+                                    .font(.caption.weight(.semibold))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 8)
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(.blue)
                         }
                     }
 
@@ -848,36 +1045,55 @@ struct SignalDetailSheet: View {
                 .padding()
             }
             .safeAreaInset(edge: .bottom) {
-                HStack(spacing: 12) {
-                    Button {
-                        Task {
-                            await vm.submitDecision(for: signal, decision: "confirm", note: noteText)
-                            dismiss()
+                VStack(spacing: 8) {
+                    if signal.decision == "confirm" {
+                        Button {
+                            Task {
+                                await vm.resendToTelegram(for: signal)
+                                dismiss()
+                            }
+                        } label: {
+                            Label("ارسال مجدد به تلگرام", systemImage: "paperplane.fill")
+                                .font(.subheadline.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
                         }
-                    } label: {
-                        Label("تأیید (Confirm)", systemImage: "checkmark.circle.fill")
-                            .font(.headline)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 14)
+                        .buttonStyle(.bordered)
+                        .tint(.blue)
+                        .disabled(vm.isSubmitting)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.green)
-                    .disabled(vm.isSubmitting)
 
-                    Button {
-                        Task {
-                            await vm.submitDecision(for: signal, decision: "reject", note: noteText)
-                            dismiss()
+                    HStack(spacing: 12) {
+                        Button {
+                            Task {
+                                await vm.submitDecision(for: signal, decision: "confirm", note: noteText)
+                                dismiss()
+                            }
+                        } label: {
+                            Label("تأیید و تلگرام", systemImage: "checkmark.circle.fill")
+                                .font(.headline)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 14)
                         }
-                    } label: {
-                        Label("رد (Reject)", systemImage: "xmark.circle.fill")
-                            .font(.headline)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 14)
+                        .buttonStyle(.borderedProminent)
+                        .tint(.green)
+                        .disabled(vm.isSubmitting)
+
+                        Button {
+                            Task {
+                                await vm.submitDecision(for: signal, decision: "reject", note: noteText)
+                                dismiss()
+                            }
+                        } label: {
+                            Label("رد (Reject)", systemImage: "xmark.circle.fill")
+                                .font(.headline)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 14)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.red)
+                        .disabled(vm.isSubmitting)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.red)
-                    .disabled(vm.isSubmitting)
                 }
                 .padding()
                 .background(.ultraThinMaterial)
@@ -901,6 +1117,18 @@ struct SignalDetailSheet: View {
             }
             .onAppear {
                 noteText = signal.decisionNote ?? ""
+            }
+            .fullScreenCover(isPresented: $showFullscreenChart) {
+                FullscreenChartSheet(
+                    signal: signal,
+                    imageURL: vm.chartURL(for: signal, cacheBuster: chartReloadToken)
+                )
+            }
+            .sheet(isPresented: $showLiveChart) {
+                if let liveURL = vm.liveChartURL(for: signal) {
+                    SafariWebView(url: liveURL)
+                        .ignoresSafeArea()
+                }
             }
         }
         .environment(\.layoutDirection, .rightToLeft)
@@ -935,10 +1163,15 @@ struct SettingsSheet: View {
                         .environment(\.layoutDirection, .leftToRight)
                 }
                 Section {
-                    Button("ذخیره و دریافت سیگنال‌ها") {
+                    Button("ذخیره و همگام‌سازی فوری") {
+                        dismiss()
+                        Task { await vm.fetchSignals(forceScan: false) }
+                    }
+                    Button("اسکن مجدد کل بازار روی سرور") {
                         dismiss()
                         Task { await vm.fetchSignals(forceScan: true) }
                     }
+                    .foregroundStyle(.secondary)
                 }
             }
             .navigationTitle("تنظیمات اتصال")
@@ -951,6 +1184,182 @@ struct SettingsSheet: View {
         }
         .environment(\.layoutDirection, .rightToLeft)
     }
+}
+
+// MARK: - Fullscreen Zoomable Chart Viewer
+
+struct FullscreenChartSheet: View {
+    let signal: OteSignal
+    let imageURL: URL?
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var scale: CGFloat = 1.0
+    @State private var lastScale: CGFloat = 1.0
+    @State private var offset: CGSize = .zero
+    @State private var lastOffset: CGSize = .zero
+
+    private let minScale: CGFloat = 1.0
+    private let maxScale: CGFloat = 5.0
+
+    var body: some View {
+        NavigationStack {
+            GeometryReader { geometry in
+                ZStack {
+                    Color.black.ignoresSafeArea()
+
+                    if let url = imageURL {
+                        AsyncImage(url: url) { phase in
+                            switch phase {
+                            case .empty:
+                                ProgressView("بارگذاری چارت...")
+                                    .tint(.white)
+                                    .foregroundStyle(.white)
+                            case .success(let image):
+                                image
+                                    .resizable()
+                                    .scaledToFit()
+                                    .frame(width: geometry.size.width, height: geometry.size.height)
+                                    .scaleEffect(scale)
+                                    .offset(offset)
+                                    .contentShape(Rectangle())
+                                    .gesture(
+                                        MagnifyGesture()
+                                            .onChanged { value in
+                                                let updated = min(max(lastScale * value.magnification, minScale), maxScale)
+                                                scale = updated
+                                                if updated <= 1.01 {
+                                                    offset = .zero
+                                                    lastOffset = .zero
+                                                }
+                                            }
+                                            .onEnded { _ in
+                                                lastScale = scale
+                                                if scale <= 1.01 {
+                                                    resetZoom()
+                                                } else {
+                                                    offset = clampedOffset(offset, in: geometry.size, for: scale)
+                                                    lastOffset = offset
+                                                }
+                                            }
+                                    )
+                                    .simultaneousGesture(
+                                        DragGesture()
+                                            .onChanged { value in
+                                                guard scale > 1.01 else { return }
+                                                let proposed = CGSize(
+                                                    width: lastOffset.width + value.translation.width,
+                                                    height: lastOffset.height + value.translation.height
+                                                )
+                                                offset = clampedOffset(proposed, in: geometry.size, for: scale)
+                                            }
+                                            .onEnded { _ in
+                                                guard scale > 1.01 else { return }
+                                                lastOffset = offset
+                                            }
+                                    )
+                                    .onTapGesture(count: 2) {
+                                        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                                            if scale > 1.1 {
+                                                scale = 1.0
+                                                lastScale = 1.0
+                                                offset = .zero
+                                                lastOffset = .zero
+                                            } else {
+                                                scale = 2.5
+                                                lastScale = 2.5
+                                                offset = .zero
+                                                lastOffset = .zero
+                                            }
+                                        }
+                                    }
+                            case .failure:
+                                VStack(spacing: 10) {
+                                    Image(systemName: "photo.badge.exclamationmark")
+                                        .font(.largeTitle)
+                                        .foregroundStyle(.secondary)
+                                    Text("تصویر چارت در دسترس نیست")
+                                        .font(.subheadline)
+                                        .foregroundStyle(.secondary)
+                                }
+                            @unknown default:
+                                EmptyView()
+                            }
+                        }
+                    } else {
+                        Text("تصویر چارت در دسترس نیست")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .overlay(alignment: .bottom) {
+                    Text(scale > 1.05
+                         ? String(format: "بزرگ‌نمایی %.1fx · دوبار ضربه برای بازگشت", scale)
+                         : "با دو انگشت زوم کنید یا دوبار ضربه بزنید")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.85))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .background(Color.black.opacity(0.65), in: Capsule())
+                        .padding(.bottom, 18)
+                }
+            }
+            .navigationTitle("\(signal.ticker) · \(signal.tfLabel)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbarColorScheme(.dark, for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
+            .toolbarBackground(Color.black.opacity(0.85), for: .navigationBar)
+            .toolbar {
+                if scale > 1.05 {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button("بازنشانی") {
+                            resetZoom()
+                        }
+                        .foregroundStyle(.white)
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("بستن") {
+                        dismiss()
+                    }
+                    .foregroundStyle(.white)
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+        .environment(\.layoutDirection, .rightToLeft)
+    }
+
+    private func resetZoom() {
+        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+            scale = 1.0
+            lastScale = 1.0
+            offset = .zero
+            lastOffset = .zero
+        }
+    }
+
+    private func clampedOffset(_ proposed: CGSize, in size: CGSize, for currentScale: CGFloat) -> CGSize {
+        let maxX = max(0, (size.width * (currentScale - 1)) / 2)
+        let maxY = max(0, (size.height * (currentScale - 1)) / 2)
+        return CGSize(
+            width: min(max(proposed.width, -maxX), maxX),
+            height: min(max(proposed.height, -maxY), maxY)
+        )
+    }
+}
+
+// MARK: - In-App Live Chart Browser
+
+struct SafariWebView: UIViewControllerRepresentable {
+    let url: URL
+
+    func makeUIViewController(context: Context) -> SFSafariViewController {
+        let vc = SFSafariViewController(url: url)
+        vc.dismissButtonStyle = .close
+        return vc
+    }
+
+    func updateUIViewController(_ uiViewController: SFSafariViewController, context: Context) {}
 }
 
 #Preview {
