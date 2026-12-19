@@ -1,0 +1,8 @@
+{
+  "name": "Remix Remix Structura",
+  "description": "Multi-timeframe market structure analysis workbench for identifying major swing highs and lows, candle-body BOS and CHoCH breaks, and wave-cycle alignment across Bitcoin, Ethereum, and Gold.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
