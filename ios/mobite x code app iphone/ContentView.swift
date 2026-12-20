@@ -164,6 +164,19 @@ struct OteSignal: Codable, Identifiable, Hashable {
         let days = hrs / 24
         return "\(days)ر پیش"
     }
+
+    /// تاریخ و ساعت دریافت سیگنال (تقویم شمسی)
+    var arrivalDateText: String? {
+        guard let tsMs = arrivedTimestampMs else { return nil }
+        let date = Date(timeIntervalSince1970: tsMs / 1000.0)
+        let style = Date.FormatStyle(
+            date: .numeric,
+            time: .shortened,
+            locale: Locale(identifier: "fa_IR"),
+            calendar: Calendar(identifier: .persian)
+        )
+        return date.formatted(style)
+    }
 }
 
 struct DecisionRequest: Codable {
@@ -602,11 +615,10 @@ final class SignalsViewModel: ObservableObject {
 
 // MARK: - Main View
 
-struct ContentView: View {
-    @StateObject private var vm = SignalsViewModel()
+struct SignalsListView: View {
+    @ObservedObject var vm: SignalsViewModel
     @State private var selectedSignal: OteSignal?
     @State private var showSettings = false
-    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         NavigationStack {
@@ -750,22 +762,41 @@ struct ContentView: View {
             .sheet(isPresented: $showSettings) {
                 SettingsSheet(vm: vm)
             }
-            .task {
-                vm.requestNotificationPermission()
-                await vm.fetchSignals(forceScan: false)
-                while !Task.isCancelled {
-                    try? await Task.sleep(for: .seconds(SignalsViewModel.syncIntervalSeconds))
-                    guard !Task.isCancelled else { break }
-                    await vm.fetchSignals(forceScan: false)
-                }
-            }
-            .onChange(of: scenePhase) { _, newPhase in
-                if newPhase == .active {
-                    Task { await vm.fetchSignals(forceScan: false) }
-                }
-            }
         }
         .environment(\.layoutDirection, .rightToLeft)
+    }
+}
+
+// MARK: - Root (Tabs: Signals + Live Charts)
+
+struct ContentView: View {
+    @StateObject private var vm = SignalsViewModel()
+    @Environment(\.scenePhase) private var scenePhase
+
+    var body: some View {
+        TabView {
+            SignalsListView(vm: vm)
+                .tabItem { Label("سیگنال‌ها", systemImage: "waveform.path.ecg") }
+
+            ChartsTabView(vm: vm)
+                .tabItem { Label("چارت", systemImage: "chart.xyaxis.line") }
+        }
+        .environment(\.layoutDirection, .rightToLeft)
+        // همگام‌سازی هر ۵ ثانیه روی هر دو تب فعال می‌ماند
+        .task {
+            vm.requestNotificationPermission()
+            await vm.fetchSignals(forceScan: false)
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(SignalsViewModel.syncIntervalSeconds))
+                guard !Task.isCancelled else { break }
+                await vm.fetchSignals(forceScan: false)
+            }
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .active {
+                Task { await vm.fetchSignals(forceScan: false) }
+            }
+        }
     }
 }
 
@@ -816,6 +847,12 @@ struct SignalCardRow: View {
                         .foregroundStyle(.secondary)
                         .environment(\.layoutDirection, .leftToRight)
                 }
+            }
+
+            if let dateText = signal.arrivalDateText {
+                Label(dateText, systemImage: "calendar.badge.clock")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
 
             HStack(spacing: 8) {
@@ -919,6 +956,20 @@ struct SignalDetailSheet: View {
                         DecisionBadge(decision: signal.decision)
                     }
 
+                    // Live Candlestick Chart (auto-refresh every 5s, OTE zone overlay)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Label("چارت زنده (هر ۵ ثانیه به‌روز می‌شود)", systemImage: "dot.radiowaves.left.and.right")
+                            .font(.caption.bold())
+                            .foregroundStyle(.secondary)
+                        LiveChartPanel(
+                            baseURL: vm.cleanedBaseURL,
+                            symbol: signal.symbol,
+                            interval: signal.timeframe,
+                            overlay: signal.chartOverlay,
+                            fixedHeight: 320
+                        )
+                    }
+
                     // Live Annotated Chart PNG
                     if let imgURL = vm.chartURL(for: signal, cacheBuster: chartReloadToken) {
                         AsyncImage(url: imgURL) { phase in
@@ -995,6 +1046,9 @@ struct SignalDetailSheet: View {
 
                     // Key Metrics Card
                     VStack(spacing: 10) {
+                        if let dateText = signal.arrivalDateText {
+                            infoRow("زمان سیگنال", dateText)
+                        }
                         infoRow("نوع ناحیه", "\(signal.label) (\(signal.isBuy ? "خرید ↗" : "فروش ↘"))")
                         infoRow("قیمت فعلی", signal.priceFormatted ?? String(signal.price))
                         if let pct = signal.retracementPct {
