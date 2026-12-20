@@ -148,6 +148,7 @@ struct OteSignal: Codable, Identifiable, Hashable {
     var decisionNote: String?
     var decisionSource: String?
     let chartImageUrl: String?
+    var waveStartPrice: Double? = nil
 
     var isBuy: Bool { direction == "bullish" }
     var isStrongWitness: Bool { confluence?.status == "strong_ote" }
@@ -231,6 +232,7 @@ final class SignalsViewModel: ObservableObject {
     @Published var statusMessage: String?
     @Published var lastUpdated: Date?
     @Published var selectedFilter: SignalFilter = .pending
+    let tradeStore = TradeStore()
 
     private var seenSignalIds: Set<String> = []
     private var hasLoadedOnce = false
@@ -306,9 +308,9 @@ final class SignalsViewModel: ObservableObject {
         }
 
         isFetchInFlight = true
-        isLoading = true
+        if signals.isEmpty { isLoading = true }
         defer {
-            isLoading = false
+            if isLoading { isLoading = false }
             isFetchInFlight = false
         }
 
@@ -346,7 +348,8 @@ final class SignalsViewModel: ObservableObject {
             }
 
             let mainRefs = mainSync?.signals ?? []
-            isServerScanning = mainSync?.config?.isScanning ?? false
+            let scanning = mainSync?.config?.isScanning ?? false
+            if isServerScanning != scanning { isServerScanning = scanning }
 
             var apiSignals: [OteSignal] = []
             var apiUpdatedAt: Double? = nil
@@ -434,8 +437,8 @@ final class SignalsViewModel: ObservableObject {
             seenSignalIds.formUnion(incoming.map(\.id))
             hasLoadedOnce = true
 
-            signals = incoming
-            errorMessage = nil
+            if signals != incoming { signals = incoming }
+            if errorMessage != nil { errorMessage = nil }
             if let ts = mainSync?.config?.lastScanAt ?? apiUpdatedAt {
                 lastUpdated = Date(timeIntervalSince1970: ts / 1000.0)
             } else {
@@ -461,22 +464,23 @@ final class SignalsViewModel: ObservableObject {
         return decoded
     }
 
-    func submitDecision(for signal: OteSignal, decision: String, note: String? = nil) async {
+    @discardableResult
+    func submitDecision(for signal: OteSignal, decision: String, note: String? = nil, plan: TradePlan? = nil) async -> Bool {
         guard let encodedId = signal.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
               let url = URL(string: "\(cleanedBaseURL)/api/signals/\(encodedId)/decision") else {
             errorMessage = "ساخت آدرس ارسال تصمیم ناموفق بود."
-            return
+            return false
+        }
+        guard !isSubmitting else { return false }
+        if decision == "confirm" {
+            guard plan != nil, tradeStore.storageError == nil, !tradeStore.contains(signal.id) else {
+                errorMessage = "طرح معامله معتبر نیست یا قبلاً ثبت شده است."
+                return false
+            }
         }
 
         isSubmitting = true
         defer { isSubmitting = false }
-
-        // Optimistic update
-        if let idx = signals.firstIndex(where: { $0.id == signal.id }) {
-            signals[idx].decision = decision
-            signals[idx].decidedAt = decision == "pending" ? nil : Date().timeIntervalSince1970 * 1000
-            signals[idx].decisionNote = note
-        }
 
         let feedback = UIImpactFeedbackGenerator(style: decision == "confirm" ? .medium : .light)
         feedback.impactOccurred()
@@ -492,14 +496,30 @@ final class SignalsViewModel: ObservableObject {
             let (data, response) = try await URLSession.shared.data(for: request)
             if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
                 errorMessage = "ارسال تصمیم ناموفق بود (کد \(http.statusCode))."
-                await fetchSignals()
-                return
+                return false
             }
             let decoded = try JSONDecoder().decode(DecisionResponse.self, from: data)
             if !decoded.ok {
                 errorMessage = decoded.error ?? "خطا در ثبت تصمیم"
-                await fetchSignals()
+                return false
             } else {
+                if decision == "confirm", let plan {
+                    let date = decoded.decidedAt.map { Date(timeIntervalSince1970: $0 / 1000) } ?? Date()
+                    guard tradeStore.add(signal: signal, plan: plan, at: date) else {
+                        errorMessage = "تأیید روی سرور ثبت شد، اما ذخیره محلی معامله ناموفق بود."
+                        return false
+                    }
+                    if UserDefaults.standard.bool(forKey: "trade_server_enabled") {
+                        let configured = UserDefaults.standard.string(forKey: "trade_forward_base_url") ?? ""
+                        let url = ForwardServerAddress.resolve(configured, fallback: cleanedBaseURL)
+                        await tradeStore.uploadCreatedTrade(signalId: signal.id, baseURL: url)
+                    }
+                }
+                if let idx = signals.firstIndex(where: { $0.id == signal.id }) {
+                    signals[idx].decision = decision
+                    signals[idx].decidedAt = decoded.decidedAt
+                    signals[idx].decisionNote = note
+                }
                 errorMessage = nil
                 if decision == "confirm" {
                     if decoded.telegramSent == true {
@@ -517,8 +537,9 @@ final class SignalsViewModel: ObservableObject {
             }
         } catch {
             errorMessage = "خطا در ارسال تصمیم: \(error.localizedDescription)"
-            await fetchSignals()
+            return false
         }
+        return true
     }
 
     func resendToTelegram(for signal: OteSignal) async {
@@ -710,7 +731,7 @@ struct SignalsListView: View {
                             .onTapGesture { selectedSignal = sig }
                             .swipeActions(edge: .leading, allowsFullSwipe: true) {
                                 Button {
-                                    Task { await vm.submitDecision(for: sig, decision: "confirm") }
+                                    selectedSignal = sig
                                 } label: {
                                     Label("تأیید", systemImage: "checkmark.circle.fill")
                                 }
@@ -771,30 +792,39 @@ struct SignalsListView: View {
 
 struct ContentView: View {
     @StateObject private var vm = SignalsViewModel()
+    @AppStorage("trade_server_enabled") private var serverEnabled = false
+    @AppStorage("trade_forward_base_url") private var forwardBaseURL = ""
     @Environment(\.scenePhase) private var scenePhase
+    @State private var selectedTab = 0
 
     var body: some View {
-        TabView {
+        TabView(selection: $selectedTab) {
             SignalsListView(vm: vm)
                 .tabItem { Label("سیگنال‌ها", systemImage: "waveform.path.ecg") }
+                .tag(0)
 
-            ChartsTabView(vm: vm)
+            ChartsTabView(vm: vm, isActive: selectedTab == 1)
                 .tabItem { Label("چارت", systemImage: "chart.xyaxis.line") }
+                .tag(1)
+
+            TradesJournalView(store: vm.tradeStore)
+                .tabItem { Label("فوروارد تست", systemImage: "list.clipboard") }
+                .tag(2)
         }
         .environment(\.layoutDirection, .rightToLeft)
-        // همگام‌سازی هر ۵ ثانیه روی هر دو تب فعال می‌ماند
-        .task {
-            vm.requestNotificationPermission()
+        .task { vm.requestNotificationPermission() }
+        .task(id: "\(scenePhase == .active)|\(vm.cleanedBaseURL)|\(forwardBaseURL)|\(serverEnabled)") {
+            guard scenePhase == .active else { return }
+            let url = serverEnabled ? ForwardServerAddress.resolve(forwardBaseURL, fallback: vm.cleanedBaseURL) : vm.cleanedBaseURL
+            await vm.tradeStore.monitor(baseURL: url, useServer: serverEnabled)
+        }
+        .task(id: scenePhase) {
+            guard scenePhase == .active else { return }
             await vm.fetchSignals(forceScan: false)
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(SignalsViewModel.syncIntervalSeconds))
                 guard !Task.isCancelled else { break }
                 await vm.fetchSignals(forceScan: false)
-            }
-        }
-        .onChange(of: scenePhase) { _, newPhase in
-            if newPhase == .active {
-                Task { await vm.fetchSignals(forceScan: false) }
             }
         }
     }
@@ -927,6 +957,13 @@ struct SignalDetailSheet: View {
     @State private var showFullscreenChart = false
     @State private var showLiveChart = false
     @State private var chartReloadToken: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    @State private var manualStop = ""
+    @State private var riskAmount = ""
+    @State private var confirmError: String?
+    @State private var isPreparingTrade = false
+    @AppStorage("trade_rr_ratio") private var rrRatio = 1.5
+    @AppStorage("trade_wave_buffer_pct") private var waveBuffer = 2.0
+    @AppStorage("trade_price_buffer_pct") private var priceBuffer = 0.05
 
     var body: some View {
         NavigationStack {
@@ -954,6 +991,34 @@ struct SignalDetailSheet: View {
                         }
                         Spacer()
                         DecisionBadge(decision: signal.decision)
+                    }
+
+                    // Show the witness supplied by the server alongside the selected signal.
+                    if let conf = signal.confluence {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("گواه جفت‌ارز و هم‌ترازی بازار")
+                                .font(.caption.bold())
+                                .foregroundStyle(.secondary)
+                            if let pair = conf.pairTicker ?? conf.pairSymbol, !pair.isEmpty {
+                                infoRow("جفت‌ارز گواه", pair)
+                            }
+                            if let label = conf.pairOteLabel, !label.isEmpty {
+                                infoRow("سیگنال گواه", label)
+                            }
+                            if let retracement = conf.pairRetracementPct {
+                                infoRow("اصلاح گواه", retracement.formatted(.number.precision(.fractionLength(0...2))) + "٪")
+                            }
+                            if let note = conf.noteFa, !note.isEmpty {
+                                Text(note).font(.footnote)
+                            }
+                            if let summary = conf.marketSummaryFa, !summary.isEmpty {
+                                Text(summary).font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding()
+                        .background((signal.isStrongWitness ? Color.green : Color.secondary).opacity(0.1))
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
                     }
 
                     // Live Candlestick Chart (auto-refresh every 5s, OTE zone overlay)
@@ -1044,6 +1109,12 @@ struct SignalDetailSheet: View {
                         }
                     }
 
+                    TradePlanCardView(result: plan(for: signal.price), reference: signal.priceFormatted,
+                                      manualStop: $manualStop, riskAmount: $riskAmount)
+                    if let confirmError {
+                        Text(confirmError).font(.footnote).foregroundStyle(.red)
+                    }
+
                     // Key Metrics Card
                     VStack(spacing: 10) {
                         if let dateText = signal.arrivalDateText {
@@ -1067,30 +1138,6 @@ struct SignalDetailSheet: View {
                     .padding()
                     .background(Color.secondary.opacity(0.08))
                     .clipShape(RoundedRectangle(cornerRadius: 12))
-
-                    // Confluence Witness Info
-                    if let conf = signal.confluence {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("گواه جفت‌ارز و هم‌ترازی بازار")
-                                .font(.caption.bold())
-                                .foregroundStyle(.secondary)
-                            if let note = conf.noteFa {
-                                Text(note)
-                                    .font(.footnote)
-                            }
-                            if let summary = conf.marketSummaryFa {
-                                Text(summary)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding()
-                        .background(
-                            (signal.isStrongWitness ? Color.green : Color.secondary).opacity(0.1)
-                        )
-                        .clipShape(RoundedRectangle(cornerRadius: 12))
-                    }
 
                     // Optional Trader Note
                     TextField("یادداشت اختیاری (مثلاً حجم ورود یا دلیل رد)...", text: $noteText)
@@ -1119,10 +1166,7 @@ struct SignalDetailSheet: View {
 
                     HStack(spacing: 12) {
                         Button {
-                            Task {
-                                await vm.submitDecision(for: signal, decision: "confirm", note: noteText)
-                                dismiss()
-                            }
+                            Task { await confirmTrade() }
                         } label: {
                             Label("تأیید و تلگرام", systemImage: "checkmark.circle.fill")
                                 .font(.headline)
@@ -1131,7 +1175,7 @@ struct SignalDetailSheet: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(.green)
-                        .disabled(vm.isSubmitting)
+                        .disabled(vm.isSubmitting || isPreparingTrade || vm.tradeStore.contains(signal.id) || (try? plan(for: signal.price).get()) == nil)
 
                         Button {
                             Task {
@@ -1146,17 +1190,19 @@ struct SignalDetailSheet: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(.red)
-                        .disabled(vm.isSubmitting)
+                        .disabled(vm.isSubmitting || isPreparingTrade)
                     }
                 }
                 .padding()
                 .background(.ultraThinMaterial)
             }
             .navigationTitle("جزئیات سیگنال")
+            .interactiveDismissDisabled(isPreparingTrade || vm.isSubmitting)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("بستن") { dismiss() }
+                        .disabled(isPreparingTrade || vm.isSubmitting)
                 }
                 if signal.decision != "pending" {
                     ToolbarItem(placement: .topBarLeading) {
@@ -1166,6 +1212,7 @@ struct SignalDetailSheet: View {
                             }
                         }
                         .font(.caption)
+                        .disabled(isPreparingTrade || vm.isSubmitting)
                     }
                 }
             }
@@ -1188,6 +1235,40 @@ struct SignalDetailSheet: View {
         .environment(\.layoutDirection, .rightToLeft)
     }
 
+    private func plan(for entry: Double) -> Result<TradePlan, Error> {
+        Result {
+            let text = manualStop.trimmingCharacters(in: .whitespacesAndNewlines)
+            let stop = text.isEmpty ? nil : Double(text.replacingOccurrences(of: ",", with: "."))
+            if !text.isEmpty && stop == nil { throw TradePlan.PlanError.invalidStop }
+            return try TradePlan.make(signal: signal, entry: entry, ratio: rrRatio,
+                                      waveBuffer: waveBuffer, priceBuffer: priceBuffer, manualStop: stop)
+        }
+    }
+
+    private func confirmTrade() async {
+        guard !isPreparingTrade else { return }
+        isPreparingTrade = true
+        defer { isPreparingTrade = false }
+        confirmError = nil
+        do {
+            let price = try await TradePriceService.latestPrice(baseURL: vm.cleanedBaseURL, symbol: signal.symbol)
+            let freshPlan = try plan(for: price).get()
+            let format: (Double) -> String = { PriceFormatterHelper.format($0, reference: signal.priceFormatted) }
+            let risk = freshPlan.riskPercent.formatted(.number.precision(.fractionLength(2)))
+            let reward = freshPlan.rewardPercent.formatted(.number.precision(.fractionLength(2)))
+            let summary = "Entry: \(format(freshPlan.entryPrice)) | SL: \(format(freshPlan.stopLoss)) (-\(risk)%) | TP: \(format(freshPlan.takeProfit)) (+\(reward)%) | R:R 1:\(freshPlan.rrRatio)"
+            let note = noteText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let combined = note.isEmpty ? summary : "\(summary) | \(note)"
+            if await vm.submitDecision(for: signal, decision: "confirm", note: combined, plan: freshPlan) {
+                dismiss()
+            } else {
+                confirmError = vm.errorMessage ?? "ثبت معامله ناموفق بود."
+            }
+        } catch {
+            confirmError = error.localizedDescription
+        }
+    }
+
     private func infoRow(_ title: String, _ value: String) -> some View {
         HStack {
             Text(title)
@@ -1204,11 +1285,70 @@ struct SignalDetailSheet: View {
 
 struct SettingsSheet: View {
     @ObservedObject var vm: SignalsViewModel
+    @AppStorage("trade_server_enabled") private var serverEnabled = false
+    @AppStorage("trade_forward_base_url") private var forwardBaseURL = ""
+    @State private var forwardAddress = ""
+    @State private var forwardToken = ""
+    @State private var forwardSettingsError: String?
+    @AppStorage("app_appearance") private var appearance = "system"
+    @AppStorage("trade_rr_ratio") private var rrRatio = 1.5
+    @AppStorage("trade_wave_buffer_pct") private var waveBuffer = 2.0
+    @AppStorage("trade_price_buffer_pct") private var priceBuffer = 0.05
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
             Form {
+                Section("ظاهر برنامه") {
+                    Picker("تم", selection: $appearance) {
+                        Text("مطابق دستگاه").tag("system")
+                        Text("روشن").tag("light")
+                        Text("تاریک").tag("dark")
+                    }
+                    .pickerStyle(.segmented)
+                }
+                Section("تنظیمات معامله آزمایشی") {
+                    LabeledContent("نسبت سود به ریسک") {
+                        TextField("1.5", value: $rrRatio, format: .number).keyboardType(.decimalPad)
+                    }
+                    LabeledContent("بافر موج (درصد)") {
+                        TextField("2", value: $waveBuffer, format: .number).keyboardType(.decimalPad)
+                    }
+                    LabeledContent("بافر قیمت (درصد)") {
+                        TextField("0.05", value: $priceBuffer, format: .number).keyboardType(.decimalPad)
+                    }
+                }
+                Section("اتصال فوروارد به سرور") {
+                    Toggle("همگام‌سازی با سرور", isOn: $serverEnabled)
+                    TextField("آدرس امن سرور فوروارد", text: $forwardAddress)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                        .environment(\.layoutDirection, .leftToRight)
+                    SecureField("کلید دسترسی سرور", text: $forwardToken)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .environment(\.layoutDirection, .leftToRight)
+                    Button("ذخیره کلید و فعال‌سازی") {
+                        do {
+                            let url = ForwardServerAddress.resolve(forwardAddress, fallback: vm.cleanedBaseURL)
+                            try ForwardServerClient.validateBaseURL(url)
+                            try ForwardCredentials.save(forwardToken.trimmingCharacters(in: .whitespacesAndNewlines), for: url)
+                            forwardBaseURL = forwardAddress
+                            forwardToken = ""
+                            forwardSettingsError = nil
+                            serverEnabled = true
+                        } catch {
+                            forwardSettingsError = error.localizedDescription
+                        }
+                    }
+                    if let forwardSettingsError { Text(forwardSettingsError).foregroundStyle(.red) }
+                    Text("پس از راه‌اندازی سرویس سرور، کلید را وارد کنید. اعلان Push هنوز تنظیم نشده است.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Section("درباره برنامه") {
+                    LabeledContent("نسخه", value: "\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "–") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "–"))")
+                }
                 Section("آدرس سرور Structura (Base URL)") {
                     TextField("https://...", text: $vm.baseURL)
                         .textInputAutocapitalization(.never)
@@ -1228,7 +1368,9 @@ struct SettingsSheet: View {
                     .foregroundStyle(.secondary)
                 }
             }
+            .onAppear { forwardAddress = forwardBaseURL }
             .navigationTitle("تنظیمات اتصال")
+            .preferredColorScheme(appearance == "light" ? .light : appearance == "dark" ? .dark : nil)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {

@@ -40,8 +40,16 @@ const __dirname = path.dirname(__filename);
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
+const FORWARD_ONLY = process.env.FORWARD_ONLY === '1';
 
 app.use(express.json({ limit: '15mb' }));
+// In local forward-only mode, expose only the journal and the public price feed.
+if (FORWARD_ONLY) {
+  app.use((req, res, next) => {
+    if (req.path.startsWith('/api/forward/') || req.path === '/api/klines') return next();
+    res.status(404).json({ ok: false, error: 'Not available in forward-only mode' });
+  });
+}
 
 // Enable CORS on /api/*, /signals*, and /health so iOS Simulator / Xcode / external clients can call the API cleanly
 app.use(['/api', '/signals', '/health'], (req, res, next) => {
@@ -3490,6 +3498,35 @@ app.get(['/api/signals/:id/chart.png', '/signals/:id/chart.png'], async (req, re
 });
 
 async function startServer() {
+  if (FORWARD_ONLY && (!process.env.FORWARD_DB_PATH || !process.env.FORWARD_API_TOKEN)) {
+    throw new Error('Forward-only mode requires a database path and API token');
+  }
+  // Forward testing is opt-in and requires a durable volume and private API token.
+  if (process.env.FORWARD_DB_PATH || process.env.FORWARD_API_TOKEN) {
+    const { mountTradeService } = await import('./forward-server/trade-service.mjs');
+    mountTradeService(app, {
+      token: process.env.FORWARD_API_TOKEN,
+      databasePath: process.env.FORWARD_DB_PATH,
+      port: PORT,
+      validSymbol: (symbol: unknown) => typeof symbol === 'string' && Object.hasOwn(SYMBOL_MAP, symbol),
+      notificationReady: () => isTelegramConfigured(),
+      notify: async (item: { event: string; snapshot: { ticker?: string; symbol: string; direction: string; entryPrice: number; stopLoss: number; takeProfit: number }; reason?: string }) => {
+        if (!isTelegramConfigured()) return { ok: false, error: 'Telegram is not configured' };
+        const label = item.event === 'target' ? '✅ تارگت ثبت شد' : item.event === 'stop' ? '🛑 حد ضرر ثبت شد' : '⚠️ نتیجه نیاز به بررسی دارد';
+        const name = escapeHtml(item.snapshot.ticker || item.snapshot.symbol);
+        const side = item.snapshot.direction === 'bullish' ? 'خرید' : 'فروش';
+        const lines = [
+          `<b>فوروارد تست: ${label}</b>`,
+          `${name} · ${side}`,
+          `Entry: ${item.snapshot.entryPrice}`,
+          `SL: ${item.snapshot.stopLoss}`,
+          `TP: ${item.snapshot.takeProfit}`,
+        ];
+        if (item.event === 'unresolved') lines.push('ترتیب برخورد یا تاریخچه قیمت نامشخص است.');
+        return sendTelegramMessage(telegramState.botToken, telegramState.chatId, lines.join('\n'), { inline_keyboard: [] });
+      },
+    });
+  }
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -3505,8 +3542,10 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Structura server running on http://0.0.0.0:${PORT}`);
+  app.listen(PORT, FORWARD_ONLY ? '127.0.0.1' : '0.0.0.0', () => {
+    console.log(`Structura server running on http://${FORWARD_ONLY ? '127.0.0.1' : '0.0.0.0'}:${PORT}`);
+    // The local worker must not start a second scanner or Telegram callback poller.
+    if (FORWARD_ONLY) return;
     if (!telegramState.isScanning) {
       void runMarketOteScan({ sendAlerts: false });
     }
