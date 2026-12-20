@@ -2,6 +2,51 @@ import SwiftUI
 import UserNotifications
 
 final class AppNotificationDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
+    private(set) static var receivesForwardPush = false
+
+    private static var pushEnvironment: String? {
+        #if STRUCTURA_APNS_DEVELOPMENT
+        "development"
+        #elseif STRUCTURA_APNS_PRODUCTION
+        "production"
+        #else
+        nil
+        #endif
+    }
+
+    static func requestAuthorization() async {
+        _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])
+        await registerIfAuthorized()
+    }
+
+    static func registerIfAuthorized() async {
+        guard pushEnvironment != nil else { return }
+        let settings = await UNUserNotificationCenter.current().notificationSettings()
+        guard [.authorized, .provisional, .ephemeral].contains(settings.authorizationStatus) else {
+            receivesForwardPush = false
+            return
+        }
+        UIApplication.shared.registerForRemoteNotifications()
+    }
+
+    func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
+        guard let environment = Self.pushEnvironment else { return }
+        let encodedToken = deviceToken.map { String(format: "%02x", $0) }.joined()
+        Task {
+            do {
+                guard let journalKey = try ForwardCredentials.read(for: ForwardServerAddress.cloud) else { return }
+                try await ForwardServerClient.registerPushDevice(deviceToken: encodedToken, environment: environment, token: journalKey)
+                Self.receivesForwardPush = true
+            } catch {
+                Self.receivesForwardPush = false
+            }
+        }
+    }
+
+    func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: any Error) {
+        Self.receivesForwardPush = false
+    }
+
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         UNUserNotificationCenter.current().delegate = self
         return true

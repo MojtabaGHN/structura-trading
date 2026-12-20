@@ -69,7 +69,7 @@ final class CandleFeed: ObservableObject {
         errorMessage = nil
     }
 
-    func load(baseURL: String, symbol: String, interval: String) async {
+    func load(baseURL: String, symbol: String, interval: String, includeHistory: Bool = false) async {
         guard !baseURL.isEmpty, var comps = URLComponents(string: baseURL + "/api/klines") else {
             errorMessage = "آدرس سرور معتبر نیست."
             return
@@ -101,7 +101,8 @@ final class CandleFeed: ObservableObject {
                 errorMessage = "داده‌ای برای این نماد/تایم‌فریم نیست."
                 return
             }
-            let updated = Array(list.sorted { $0.time < $1.time }.suffix(600))
+            let sorted = list.sorted { $0.time < $1.time }
+            let updated = includeHistory ? sorted : Array(sorted.suffix(600))
             if candles != updated { candles = updated }
             if errorMessage != nil { errorMessage = nil }
         } catch {
@@ -129,6 +130,22 @@ nonisolated struct ChartTimeLabel {
     let text: String
 }
 
+nonisolated struct ForwardChartPosition {
+    let entryTime: TimeInterval
+    let entry: Double
+    let stop: Double
+    let target: Double
+    let exitTime: TimeInterval?
+    let exitPrice: Double?
+    let candleDuration: TimeInterval
+
+    func candleIndex(at time: TimeInterval, in candles: [Candle]) -> Int? {
+        guard let index = candles.lastIndex(where: { $0.time <= time }),
+              time < candles[index].time + candleDuration else { return nil }
+        return index
+    }
+}
+
 nonisolated struct ChartLayout {
     var slice: [Candle]
     var pad: Int
@@ -139,6 +156,7 @@ nonisolated struct ChartLayout {
     var lastIsUp: Bool
     var timeLabels: [ChartTimeLabel]
     var overlay: ChartOverlay?
+    var position: ForwardChartPosition? = nil
 }
 
 nonisolated func drawCandleChart(_ ctx: inout GraphicsContext, size: CGSize, layout: ChartLayout) {
@@ -240,8 +258,12 @@ nonisolated func drawCandleChart(_ ctx: inout GraphicsContext, size: CGSize, lay
     candleContext.fill(upBodies, with: .color(ChartPalette.up))
     candleContext.fill(downBodies, with: .color(ChartPalette.down))
 
+    if let position = layout.position {
+        drawForwardPosition(&ctx, position: position, layout: layout, plot: plot, step: step, priceY: yPos)
+    }
+
     // Last price line + tag
-    if layout.lastPrice >= layout.lo && layout.lastPrice <= layout.hi {
+    if layout.position == nil && layout.lastPrice >= layout.lo && layout.lastPrice <= layout.hi {
         let y = yPos(layout.lastPrice)
         let tint = layout.lastIsUp ? ChartPalette.up : ChartPalette.down
         var line = Path()
@@ -273,6 +295,86 @@ nonisolated func drawCandleChart(_ ctx: inout GraphicsContext, size: CGSize, lay
     border.addLine(to: CGPoint(x: plot.width, y: plot.height))
     border.addLine(to: CGPoint(x: 0, y: plot.height))
     ctx.stroke(border, with: .color(ChartPalette.grid.opacity(2)), lineWidth: 0.5)
+}
+
+private nonisolated func drawForwardPosition(
+    _ context: inout GraphicsContext,
+    position: ForwardChartPosition,
+    layout: ChartLayout,
+    plot: CGRect,
+    step: CGFloat,
+    priceY: (Double) -> CGFloat
+) {
+    let candles = layout.slice
+    guard let firstCandle = candles.first, let lastCandle = candles.last else { return }
+
+    func x(for time: TimeInterval) -> CGFloat? {
+        guard let index = position.candleIndex(at: time, in: candles) else { return nil }
+        let candle = candles[index]
+        let fraction = (time - candle.time) / position.candleDuration
+        return (CGFloat(index + layout.pad) + CGFloat(fraction)) * step
+    }
+
+    let entryX = x(for: position.entryTime)
+    let exitX = position.exitTime.flatMap { x(for: $0) }
+    let left = entryX ?? (position.entryTime < firstCandle.time ? plot.minX : plot.maxX)
+    let right = exitX ?? (position.exitTime.map { $0 < firstCandle.time } == true
+                         ? plot.minX : min(plot.maxX, CGFloat(layout.pad + candles.count) * step))
+    var plotContext = context
+    plotContext.clip(to: Path(plot))
+
+    let levels: [(label: String, price: Double, color: Color)] = [
+        ("SL", position.stop, ChartPalette.down),
+        ("TP", position.target, ChartPalette.up),
+        ("ENTRY", position.entry, .accentColor)
+    ]
+    let entryY = priceY(position.entry)
+    if right > left && position.entryTime < lastCandle.time + position.candleDuration {
+        for level in levels.prefix(2) {
+            let y = priceY(level.price)
+            let rect = CGRect(x: left, y: min(entryY, y), width: right - left, height: abs(entryY - y))
+            plotContext.fill(Path(rect), with: .color(level.color.opacity(0.16)))
+        }
+    }
+
+    let ordered = levels.map { (level: $0, y: priceY($0.price)) }.sorted { $0.y < $1.y }
+    let labelSpacing: CGFloat = 16
+    var labelY = plot.minY - labelSpacing
+    for (index, item) in ordered.enumerated() {
+        let level = item.level
+        let y = item.y
+        guard plot.minY...plot.maxY ~= y else { continue }
+        let upperLimit = plot.maxY - 8 - CGFloat(ordered.count - 1 - index) * labelSpacing
+        labelY = min(upperLimit, max(plot.minY + 8, y, labelY + labelSpacing))
+        let line = Path { path in
+            path.move(to: CGPoint(x: plot.minX, y: y))
+            path.addLine(to: CGPoint(x: plot.maxX, y: y))
+        }
+        plotContext.stroke(line, with: .color(level.color), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+        let connector = Path { path in
+            path.move(to: CGPoint(x: plot.maxX, y: y))
+            path.addLine(to: CGPoint(x: plot.maxX + 5, y: labelY))
+        }
+        context.stroke(connector, with: .color(level.color), lineWidth: 1)
+        let labelRect = CGRect(x: plot.maxX + 5, y: labelY - 7, width: 37, height: 14)
+        context.fill(Path(roundedRect: labelRect, cornerRadius: 4), with: .color(ChartPalette.background))
+        context.stroke(Path(roundedRect: labelRect, cornerRadius: 4), with: .color(level.color), lineWidth: 1)
+        context.draw(
+            Text(verbatim: level.label).font(.system(size: 8, weight: .semibold, design: .monospaced)).foregroundColor(level.color),
+            at: CGPoint(x: labelRect.midX, y: labelRect.midY)
+        )
+    }
+
+    func drawMarker(x: CGFloat, y: CGFloat, color: Color) {
+        let dot = Path(ellipseIn: CGRect(x: x - 4, y: y - 4, width: 8, height: 8))
+        plotContext.fill(dot, with: .color(color))
+        plotContext.stroke(dot, with: .color(ChartPalette.background), lineWidth: 1.5)
+    }
+
+    if let entryX { drawMarker(x: entryX, y: entryY, color: .accentColor) }
+    if let exitX, let exitPrice = position.exitPrice {
+        drawMarker(x: exitX, y: priceY(exitPrice), color: exitPrice == position.target ? ChartPalette.up : ChartPalette.down)
+    }
 }
 
 // Drawing anchors are stored in market coordinates, not screen coordinates.
@@ -309,6 +411,7 @@ struct CandleChartCanvas: View {
     let interval: String
     let symbol: String
     var overlay: ChartOverlay?
+    var position: ForwardChartPosition? = nil
 
     @State private var drawings: [ChartDrawing] = []
     @State private var selectedTool: DrawingTool = .pan
@@ -332,6 +435,7 @@ struct CandleChartCanvas: View {
                     drawAnnotations(&ctx, size: size, layout: layout)
                 }
             }
+            .accessibilityHidden(position != nil)
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: selectedTool == .pan ? 4 : 0)
@@ -375,11 +479,13 @@ struct CandleChartCanvas: View {
                     .onEnded { _ in pinchBase = nil }
             )
             .overlay(alignment: .bottomLeading) {
-                drawingControls
-                    .padding(8)
+                if position == nil {
+                    drawingControls
+                        .padding(8)
+                }
             }
-            .onAppear(perform: loadDrawings)
-            .onChange(of: symbol) { loadDrawings() }
+            .onAppear { if position == nil { loadDrawings() } }
+            .onChange(of: symbol) { if position == nil { loadDrawings() } }
             .onChange(of: selectedTool) { firstAnchor = nil }
             .overlay(alignment: .topLeading) {
                 HStack(spacing: 6) {
@@ -566,6 +672,11 @@ struct CandleChartCanvas: View {
             }
             range = max(hi - lo, 1e-12)
         }
+        if let position {
+            lo = min(lo, position.entry, position.stop, position.target)
+            hi = max(hi, position.entry, position.stop, position.target)
+            range = max(hi - lo, 1e-12)
+        }
         let midpoint = (lo + hi) / 2
         let halfRange = range * 0.56 * priceScale
         lo = midpoint - halfRange
@@ -589,7 +700,8 @@ struct CandleChartCanvas: View {
             lastPrice: latest.close,
             lastIsUp: latest.isUp,
             timeLabels: labels,
-            overlay: overlay
+            overlay: overlay,
+            position: position
         )
     }
 

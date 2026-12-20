@@ -17,7 +17,7 @@ import {
   formatPrice,
   TIMEFRAME_LABELS,
 } from './src/engine/marketStructure.ts';
-import { renderOteChartPng } from './src/engine/chartSnapshot.ts';
+import { renderOteChartPng, type TradeChartLevels } from './src/engine/chartSnapshot.ts';
 import type {
   MarketConfluenceSnapshot,
   OteMarketScope,
@@ -3097,6 +3097,20 @@ app.post('/api/ote-scanner/notify-hit', async (req, res) => {
     return;
   }
 
+  let tradeLevels: TradeChartLevels | undefined;
+  if (body.tradeLevels !== undefined) {
+    const plan = body.tradeLevels as Partial<TradeChartLevels> | null;
+    const { entryPrice, stopLoss, takeProfit } = plan ?? {};
+    const validPrices = (price: unknown): price is number => typeof price === 'number' && Number.isFinite(price) && price > 0;
+    if (!validPrices(entryPrice) || !validPrices(stopLoss) || !validPrices(takeProfit) ||
+        !(hit.direction === 'bullish' ? stopLoss < entryPrice && entryPrice < takeProfit
+                                    : takeProfit < entryPrice && entryPrice < stopLoss)) {
+      res.status(400).json({ error: 'قیمت ورود، حد ضرر یا تارگت معامله معتبر نیست.' });
+      return;
+    }
+    tradeLevels = { entryPrice, stopLoss, takeProfit };
+  }
+
   const captionHtml = formatSingleHitTelegramHtml(hit);
   const sentLvl = hit.touchLevel ?? 1;
   const inlineKeyboard = buildConfirmRejectKeyboard(buildHitActionKey(hit, sentLvl));
@@ -3123,6 +3137,7 @@ app.post('/api/ote-scanner/notify-hit', async (req, res) => {
         timeframe: hit.timeframe,
         touchLevel: sentLvl,
         retracementPct: hit.retracementPct,
+        tradeLevels,
       });
       const safeName = `${hit.symbol.replace(/[^A-Za-z0-9_-]/g, '')}_${hit.timeframe}_L${sentLvl}.png`;
       result = await sendTelegramPhoto(
@@ -3133,6 +3148,8 @@ app.post('/api/ote-scanner/notify-hit', async (req, res) => {
         safeName,
         inlineKeyboard
       );
+    } else if (tradeLevels) {
+      result = { ok: false, error: 'دادهٔ کافی برای ساخت عکس معامله در دسترس نیست.' };
     } else {
       result = await sendTelegramMessage(
         telegramState.botToken,
@@ -3142,12 +3159,9 @@ app.post('/api/ote-scanner/notify-hit', async (req, res) => {
       );
     }
   } catch {
-    result = await sendTelegramMessage(
-      telegramState.botToken,
-      telegramState.chatId,
-      captionHtml,
-      inlineKeyboard
-    );
+    result = tradeLevels
+      ? { ok: false, error: 'ساخت عکس معامله برای تلگرام ناموفق بود.' }
+      : await sendTelegramMessage(telegramState.botToken, telegramState.chatId, captionHtml, inlineKeyboard);
   }
 
   if (!result.ok) {
@@ -3503,7 +3517,7 @@ async function startServer() {
   }
   // Forward testing is opt-in and requires a durable volume and private API token.
   if (process.env.FORWARD_DB_PATH || process.env.FORWARD_API_TOKEN) {
-    const { mountTradeService } = await import('./forward-server/trade-service.mjs');
+    const { mountTradeService } = await import('./ios/ForwardServer/trade-service.mjs');
     mountTradeService(app, {
       token: process.env.FORWARD_API_TOKEN,
       databasePath: process.env.FORWARD_DB_PATH,

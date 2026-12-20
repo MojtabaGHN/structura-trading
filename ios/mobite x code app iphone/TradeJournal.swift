@@ -92,8 +92,7 @@ struct ConfirmedTrade: Identifiable, Codable {
     let priceReference: String?
     let confirmedAt: Date
     var status: TradeStatus = .open
-    var closedAt: Date?
-    var observedPrice: Double?
+    var note: String? = nil
     var serverStatus: String? = nil
     var serverReason: String? = nil
     var serverCandleAt: Date? = nil
@@ -103,187 +102,111 @@ struct ConfirmedTrade: Identifiable, Codable {
 @MainActor
 final class TradeStore: ObservableObject {
     @Published private(set) var trades: [ConfirmedTrade] = []
-    @Published private(set) var storageError: String?
-    @Published private(set) var lastPriceCheck: Date?
     @Published private(set) var serverSyncError: String?
     @Published private(set) var lastServerSync: Date?
-    @Published private(set) var telegramConfigured: Bool?
-    @Published private(set) var pendingNotifications: Int?
-    private let key = "forward_trades_v1"
+    private var journalRevision = 0
 
-    init() {
-        guard let data = UserDefaults.standard.data(forKey: key) else { return }
-        do { trades = try JSONDecoder().decode([ConfirmedTrade].self, from: data) }
-        catch { storageError = "خواندن دفتر معاملات ناموفق بود؛ ثبت جدید متوقف شد." }
+    func canRegister(signalID: String) -> Bool {
+        lastServerSync != nil && !trades.contains { $0.signalId == signalID }
     }
 
-    func contains(_ id: String) -> Bool { trades.contains { $0.signalId == id } }
-
-    @discardableResult
-    func add(signal: OteSignal, plan: TradePlan, at date: Date) -> Bool {
-        guard storageError == nil, !contains(signal.id) else { return false }
+    func register(signal: OteSignal, plan: TradePlan, note: String?) async throws {
+        let token = try accessToken()
         let trade = ConfirmedTrade(signalId: signal.id, symbol: signal.symbol, ticker: signal.ticker,
                                    timeframe: signal.timeframe, tfLabel: signal.tfLabel, label: signal.label,
                                    direction: signal.direction, entryPrice: plan.entryPrice,
                                    originPivotPrice: plan.originPivotPrice, stopLoss: plan.stopLoss,
                                    takeProfit: plan.takeProfit, rrRatio: plan.rrRatio,
-                                   priceReference: signal.priceFormatted, confirmedAt: date)
-        let updated = [trade] + trades
-        guard let data = try? JSONEncoder().encode(updated) else {
-            storageError = "ذخیره معامله ناموفق بود."
-            return false
+                                   priceReference: signal.priceFormatted, confirmedAt: Date())
+        let record: ForwardServerTrade
+        do {
+            record = try await ForwardServerClient.create(baseURL: ForwardServerAddress.cloud, token: token,
+                                                          trade: trade, note: note)
+        } catch {
+            // A lost response may follow a successful write. Check the journal before allowing another attempt.
+            journalRevision += 1
+            lastServerSync = nil
+            await refresh()
+            throw error
         }
-        UserDefaults.standard.set(data, forKey: key)
-        trades = updated
-        return true
+        let confirmed = try displayTrade(record)
+        guard confirmed.signalId == signal.id else { throw ForwardServerClient.ServerError.invalidResponse }
+        journalRevision += 1
+        if let index = trades.firstIndex(where: { $0.signalId == confirmed.signalId }) {
+            if (trades[index].serverUpdatedAt ?? 0) <= record.updatedAt { trades[index] = confirmed }
+        } else {
+            trades.insert(confirmed, at: 0)
+        }
+        serverSyncError = nil
     }
 
-    // Samples only the latest price while the app is active; gaps are not treated as proof of an outcome.
-    func monitor(baseURL: String, useServer: Bool) async {
+    func monitor() async {
+        if (try? ForwardCredentials.read(for: ForwardServerAddress.cloud)) == nil {
+            serverSyncError = ForwardCredentials.ConnectionError.missingToken.localizedDescription
+            return
+        }
         while !Task.isCancelled {
-            if useServer {
-                await synchronize(baseURL: baseURL)
-                do { try await Task.sleep(for: .seconds(30)) }
-                catch { return }
-                continue
-            }
-            serverSyncError = nil
-            let symbols = Set(trades.filter { $0.status == .open && $0.serverStatus == nil }.map(\.symbol))
-            for symbol in symbols.sorted() {
-                guard !Task.isCancelled else { return }
-                let requestedAt = Date()
-                if let price = try? await TradePriceService.latestPrice(baseURL: baseURL, symbol: symbol), !Task.isCancelled {
-                    recordObservedPrice(price, symbol: symbol, requestedAt: requestedAt)
-                }
-            }
+            await refresh()
             do { try await Task.sleep(for: .seconds(30)) }
             catch { return }
         }
     }
 
-    func uploadCreatedTrade(signalId: String, baseURL: String) async {
+    @discardableResult
+    func refresh() async -> Bool {
+        let revision = journalRevision
         do {
-            guard let trade = trades.first(where: { $0.signalId == signalId }),
-                  let token = try ForwardCredentials.read(for: baseURL) else {
-                serverSyncError = "معامله روی گوشی ذخیره شد؛ کلید اتصال سرور در دسترس نیست."
-                return
-            }
-            let record = try await ForwardServerClient.create(baseURL: baseURL, token: token, trade: trade)
-            guard !Task.isCancelled else { return }
-            try mergeServerTrades([record])
-            serverSyncError = nil
+            let report = try await ForwardServerClient.list(baseURL: ForwardServerAddress.cloud, token: accessToken())
+            guard !Task.isCancelled else { return false }
+            // A list requested before a confirmation cannot replace the newly registered trade.
+            guard journalRevision == revision else { return false }
+            var seen = Set<String>()
+            let updated = try report.trades.map { record in
+                guard seen.insert(record.signalId).inserted else { throw ForwardServerClient.ServerError.invalidResponse }
+                return try displayTrade(record)
+            }.sorted { $0.confirmedAt > $1.confirmedAt }
+            let previous = Dictionary(uniqueKeysWithValues: trades.map { ($0.signalId, $0.status) })
+            journalRevision += 1
+            trades = updated
             lastServerSync = Date()
-        } catch {
-            if !Task.isCancelled { serverSyncError = "معامله روی گوشی ذخیره شد؛ همگام‌سازی سرور ناموفق بود: \(error.localizedDescription)" }
-        }
-    }
-
-    private func synchronize(baseURL: String) async {
-        do {
-            guard let token = try ForwardCredentials.read(for: baseURL) else {
-                serverSyncError = "کلید دسترسی سرور فوروارد تنظیم نشده است."
-                return
-            }
-            let report = try await ForwardServerClient.list(baseURL: baseURL, token: token)
-            guard !Task.isCancelled else { return }
-            var remote = report.trades
-            var ids = Set(remote.map(\.signalId))
-            // Already locally closed trades remain local; their sampled outcomes cannot be promoted to server evidence.
-            for trade in trades where trade.status == .open && !ids.contains(trade.signalId) {
-                guard !Task.isCancelled else { return }
-                let created = try await ForwardServerClient.create(baseURL: baseURL, token: token, trade: trade)
-                remote.append(created)
-                ids.insert(created.signalId)
-            }
-            guard !Task.isCancelled else { return }
-            try mergeServerTrades(remote)
-            telegramConfigured = report.delivery?.configured
-            pendingNotifications = report.delivery?.pending
             serverSyncError = nil
-            lastServerSync = Date()
+            for trade in updated where !AppNotificationDelegate.receivesForwardPush &&
+                previous[trade.signalId] == .open && trade.status != .open {
+                let content = UNMutableNotificationContent()
+                content.title = trade.status == .target
+                    ? String(localized: "تارگت در سرور ثبت شد")
+                    : String(localized: "حد ضرر در سرور ثبت شد")
+                content.body = trade.ticker
+                content.sound = .default
+                try? await UNUserNotificationCenter.current().add(UNNotificationRequest(
+                    identifier: "trade-server-\(trade.signalId)", content: content, trigger: nil))
+            }
+            return true
         } catch {
             if !Task.isCancelled { serverSyncError = error.localizedDescription }
+            return false
         }
     }
 
-    private func mergeServerTrades(_ records: [ForwardServerTrade]) throws {
-        var updated = trades
-        var notifications: [ConfirmedTrade] = []
-        var seen = Set<String>()
-        var changed = false
-        for record in records {
-            guard record.signalId == record.snapshot.signalId, seen.insert(record.signalId).inserted,
-                  ["open", "target", "stop", "unresolved"].contains(record.status) else {
-                throw ForwardServerClient.ServerError.invalidResponse
-            }
-            let index: Int
-            if let existing = updated.firstIndex(where: { $0.signalId == record.signalId }) {
-                guard ForwardSnapshot(trade: updated[existing]) == record.snapshot else {
-                    throw ForwardServerClient.ServerError.snapshotConflict
-                }
-                index = existing
-            } else {
-                updated.append(record.snapshot.localTrade())
-                index = updated.count - 1
-                changed = true
-            }
-            if let last = updated[index].serverUpdatedAt, last >= record.updatedAt { continue }
-            changed = true
-            let previousStatus = updated[index].status
-            updated[index].serverUpdatedAt = record.updatedAt
-            updated[index].serverStatus = record.status
-            updated[index].serverReason = record.reason
-            updated[index].serverCandleAt = record.outcomeCandle.map { Date(timeIntervalSince1970: Double($0) / 1000) }
-            switch record.status {
-            case "target": updated[index].status = .target
-            case "stop": updated[index].status = .stop
-            default: updated[index].status = .open
-            }
-            // The server provides a candle interval, not an exact execution time or price.
-            updated[index].closedAt = nil
-            updated[index].observedPrice = nil
-            if previousStatus == .open && updated[index].status != .open { notifications.append(updated[index]) }
+    private func accessToken() throws -> String {
+        guard let token = try ForwardCredentials.read(for: ForwardServerAddress.cloud) else {
+            throw ForwardCredentials.ConnectionError.missingToken
         }
-        guard changed else { return }
-        let data = try JSONEncoder().encode(updated)
-        UserDefaults.standard.set(data, forKey: key)
-        trades = updated
-        for trade in notifications {
-            let content = UNMutableNotificationContent()
-            content.title = trade.status == .target ? "تارگت در سرور ثبت شد" : "حد ضرر در سرور ثبت شد"
-            content.body = trade.ticker
-            content.sound = .default
-            UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "trade-server-\(trade.signalId)", content: content, trigger: nil))
-        }
+        return token
     }
 
-    private func recordObservedPrice(_ price: Double, symbol: String, requestedAt: Date) {
-        let now = Date()
-        var updated = trades
-        var closed: [ConfirmedTrade] = []
-        for index in updated.indices where updated[index].status == .open && updated[index].serverStatus == nil && updated[index].symbol == symbol && updated[index].confirmedAt <= requestedAt {
-            let trade = updated[index]
-            let isBuy = trade.direction == "bullish"
-            let targetHit = isBuy ? price >= trade.takeProfit : price <= trade.takeProfit
-            let stopHit = isBuy ? price <= trade.stopLoss : price >= trade.stopLoss
-            guard targetHit || stopHit else { continue }
-            updated[index].status = targetHit ? .target : .stop
-            updated[index].observedPrice = price
-            updated[index].closedAt = now
-            closed.append(updated[index])
+    private func displayTrade(_ record: ForwardServerTrade) throws -> ConfirmedTrade {
+        guard record.signalId == record.snapshot.signalId,
+              ["open", "target", "stop", "unresolved"].contains(record.status) else {
+            throw ForwardServerClient.ServerError.invalidResponse
         }
-        lastPriceCheck = now
-        guard !closed.isEmpty, let data = try? JSONEncoder().encode(updated) else { return }
-        UserDefaults.standard.set(data, forKey: key)
-        trades = updated
-        for trade in closed {
-            let content = UNMutableNotificationContent()
-            content.title = trade.status == .target ? "تارگت مشاهده شد" : "حد ضرر مشاهده شد"
-            content.body = trade.ticker
-            content.sound = .default
-            let request = UNNotificationRequest(identifier: "trade-\(trade.signalId)", content: content, trigger: nil)
-            UNUserNotificationCenter.current().add(request)
-        }
+        var trade = record.snapshot.localTrade()
+        trade.serverUpdatedAt = record.updatedAt
+        trade.serverStatus = record.status
+        trade.serverReason = record.reason
+        trade.serverCandleAt = record.outcomeCandle.map { Date(timeIntervalSince1970: Double($0) / 1000) }
+        trade.status = TradeStatus(rawValue: record.status) ?? .open
+        return trade
     }
 }
 
@@ -389,78 +312,63 @@ struct TradeReportDocument: FileDocument {
 
 struct TradesJournalView: View {
     @ObservedObject var store: TradeStore
-    @AppStorage("trade_server_enabled") private var serverEnabled = false
+    let chartBaseURL: String
     @State private var reportDocument = TradeReportDocument()
     @State private var showExport = false
+    @State private var isExporting = false
     @State private var exportError: String?
 
     var body: some View {
         NavigationStack {
             List {
                 Section {
-                    if serverEnabled {
-                        Text("همگام‌سازی با سرور فعال است. پس از اتصال، سرور نتیجه را با کندل بسته بررسی می‌کند؛ اعلان هنگام بسته بودن اپ هنوز فعال نیست.")
-                            .font(.footnote).foregroundStyle(.secondary)
-                        if let error = store.serverSyncError { Text(error).font(.footnote).foregroundStyle(.red) }
-                        if store.telegramConfigured == false { Text("ربات تلگرام روی سرور فوروارد تنظیم نشده است.").font(.footnote).foregroundStyle(.orange) }
-                        if let pending = store.pendingNotifications, pending > 0 { Text("\(pending) اعلان در انتظار ارسال است.").font(.footnote).foregroundStyle(.orange) }
-                        if let date = store.lastServerSync { Text("آخرین همگام‌سازی: \(date, format: .dateTime.hour().minute().second())").font(.caption) }
-                    } else {
-                        Text("قیمت فقط هنگام فعال بودن برنامه به‌صورت دوره‌ای بررسی می‌شود؛ برخورد بین بررسی‌ها یا هنگام بسته بودن برنامه ممکن است ثبت نشود. پایش دائمی سرور و اعلان پس‌زمینه هنوز فعال نیست.")
-                            .font(.footnote).foregroundStyle(.secondary)
+                    if let error = store.serverSyncError { Text(error).font(.footnote).foregroundStyle(.red) }
+                    if let date = store.lastServerSync {
+                        Text("آخرین دریافت ژورنال آنلاین: \(date, format: .dateTime.hour().minute().second())")
+                            .font(.caption)
                     }
                 }
-                if let error = store.storageError {
-                    Text(error).foregroundStyle(.red)
-                }
-                let serverClosed = store.trades.filter { $0.status != .open && $0.serverStatus != nil }
-                let localClosed = store.trades.filter { $0.status != .open && $0.serverStatus == nil }
-                if !serverClosed.isEmpty { statistics("نتایج سرور", trades: serverClosed) }
-                if !localClosed.isEmpty { statistics("نتایج مشاهده‌شده محلی", trades: localClosed) }
-                if store.trades.isEmpty {
+                if store.lastServerSync != nil { statistics }
+                if store.lastServerSync != nil && store.trades.isEmpty {
                     Text("هنوز معامله‌ای ثبت نشده است.").foregroundStyle(.secondary)
                 }
                 ForEach(store.trades) { trade in
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text(trade.ticker).font(.headline)
-                            Text(trade.tfLabel).font(.caption)
-                            Spacer()
-                            Text(trade.serverStatus == "unresolved" ? "نیاز به بررسی" : trade.status == .open ? "باز" : trade.status == .target ? "تارگت ثبت شد" : "حد ضرر ثبت شد")
-                                .font(.caption)
-                        }
-                        Text(trade.label).font(.caption).foregroundStyle(.secondary)
-                        Text(trade.serverStatus == nil ? (serverEnabled && trade.status == .open ? "در انتظار همگام‌سازی" : "پایش محلی") : "پایش سرور")
-                            .font(.caption).foregroundStyle(.secondary)
-                        if trade.serverStatus == "unresolved" { Text("ترتیب برخورد یا تاریخچه مشخص نیست.") .font(.caption).foregroundStyle(.orange) }
-                        LabeledContent("جهت", value: trade.direction == "bullish" ? "خرید" : "فروش")
-                        LabeledContent("ورود", value: PriceFormatterHelper.format(trade.entryPrice, reference: trade.priceReference))
-                        LabeledContent("حد ضرر", value: PriceFormatterHelper.format(trade.stopLoss, reference: trade.priceReference))
-                        LabeledContent("تارگت", value: PriceFormatterHelper.format(trade.takeProfit, reference: trade.priceReference))
-                        if let candle = trade.serverCandleAt {
-                            Text("کندل برخورد: \(candle, format: .dateTime.year().month().day().hour().minute())")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                        if let price = trade.observedPrice, let closedAt = trade.closedAt {
-                            LabeledContent("قیمت مشاهده‌شده", value: PriceFormatterHelper.format(price, reference: trade.priceReference))
-                            LabeledContent("نتیجه نظری R", value: (trade.status == .target ? trade.rrRatio : -1).formatted(.number.precision(.fractionLength(2))))
-                            Text("زمان مشاهده: \(closedAt, format: .dateTime.year().month().day().hour().minute())")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                        Text(trade.confirmedAt, format: .dateTime.year().month().day().hour().minute())
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                    .font(.subheadline)
+                    tradeRow(trade)
                 }
             }
             .navigationTitle("فوروارد تست")
+            .navigationDestination(for: TradeChartRoute.self) { route in
+                ForwardTradeChartView(store: store, tradeID: route.id, baseURL: chartBaseURL)
+            }
+            .navigationDestination(for: JournalFilter.self) { filter in
+                let matches = filter.trades(in: store.trades)
+                List {
+                    if matches.isEmpty {
+                        Text("در این بخش معامله‌ای ثبت نشده است.").foregroundStyle(.secondary)
+                    }
+                    ForEach(matches) { trade in
+                        tradeRow(trade)
+                    }
+                }
+                .navigationTitle(filter.title)
+                .refreshable { await store.refresh() }
+            }
+            .refreshable { await store.refresh() }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("خروجی CSV", systemImage: "square.and.arrow.up") {
-                        reportDocument = TradeReportDocument(content: csvReport())
-                        showExport = true
+                        Task {
+                            isExporting = true
+                            defer { isExporting = false }
+                            guard await store.refresh() else {
+                                exportError = store.serverSyncError ?? String(localized: "دریافت گزارش آنلاین کامل نشد. دوباره تلاش کنید.")
+                                return
+                            }
+                            reportDocument = TradeReportDocument(content: csvReport())
+                            showExport = true
+                        }
                     }
-                    .disabled(store.trades.isEmpty)
+                    .disabled(store.trades.isEmpty || isExporting)
                 }
             }
             .fileExporter(isPresented: $showExport, document: reportDocument,
@@ -485,33 +393,111 @@ struct TradesJournalView: View {
             let protected = first.map { "=+-@".contains($0) } == true ? "'" + raw : raw
             return "\"" + protected.replacingOccurrences(of: "\"", with: "\"\"") + "\""
         }
-        let header = "symbol,timeframe,direction,confirmed_at,entry,origin,stop,target,rr,status,source,observed_price,observed_at,candle_at,reason"
+        let header = "signal_id,symbol,timeframe,direction,confirmed_at,entry,origin,stop,target,rr,status,candle_at,reason,note"
         let rows = store.trades.map { trade in
             let status = trade.serverStatus == "unresolved" ? "unresolved" : trade.status.rawValue
             let fields: [String] = [
-                textField(trade.ticker), textField(trade.timeframe), textField(trade.direction),
+                textField(trade.signalId), textField(trade.ticker), textField(trade.timeframe), textField(trade.direction),
                 textField(trade.confirmedAt.ISO8601Format()), String(trade.entryPrice), String(trade.originPivotPrice),
                 String(trade.stopLoss), String(trade.takeProfit), String(trade.rrRatio),
-                textField(status), textField(trade.serverStatus == nil ? "local_sample" : "server_5m"),
-                trade.observedPrice.map { String($0) } ?? "",
-                textField(trade.closedAt?.ISO8601Format() ?? ""),
+                textField(status),
                 textField(trade.serverCandleAt?.ISO8601Format() ?? ""),
-                textField(trade.serverReason ?? "")
+                textField(trade.serverReason ?? ""), textField(trade.note ?? "")
             ]
             return fields.joined(separator: ",")
         }
         return ([header] + rows).joined(separator: "\r\n")
     }
 
-    private func statistics(_ title: LocalizedStringKey, trades: [ConfirmedTrade]) -> some View {
-        let wins = trades.filter { $0.status == .target }.count
-        let totalR = trades.reduce(0.0) { $0 + ($1.status == .target ? $1.rrRatio : -1) }
-        return Section(title) {
-            LabeledContent("تعداد بسته", value: "\(trades.count)")
-            LabeledContent("تارگت", value: "\(wins)")
-            LabeledContent("حد ضرر", value: "\(trades.count - wins)")
-            LabeledContent("وین‌ریت", value: (Double(wins) / Double(trades.count)).formatted(.percent.precision(.fractionLength(1))))
-            LabeledContent("مجموع R نظری", value: totalR.formatted(.number.precision(.fractionLength(2))))
+    private var statistics: some View {
+        let wins = JournalFilter.target.trades(in: store.trades)
+        let losses = JournalFilter.stop.trades(in: store.trades)
+        let resolvedCount = wins.count + losses.count
+        let winRate = resolvedCount == 0 ? "—" : (Double(wins.count) / Double(resolvedCount)).formatted(.percent.precision(.fractionLength(1)))
+        let totalR = wins.reduce(0.0) { $0 + $1.rrRatio } - Double(losses.count)
+
+        return Section("آمار فوروارد تست") {
+            statistic("کل سیگنال‌های ثبت‌شده", value: store.trades.count.formatted(), filter: .all)
+            statistic("معامله‌های باز", value: JournalFilter.open.trades(in: store.trades).count.formatted(), filter: .open)
+            statistic("معامله‌های بسته", value: resolvedCount.formatted(), filter: .closed)
+            statistic("سودها", value: wins.count.formatted(), filter: .target)
+            statistic("ضررها", value: losses.count.formatted(), filter: .stop)
+            statistic("وین‌ریت", value: winRate, filter: .closed)
+            statistic("مجموع R نظری", value: totalR.formatted(.number.precision(.fractionLength(2))), filter: .closed)
+            statistic("نیاز به بررسی", value: JournalFilter.review.trades(in: store.trades).count.formatted(), filter: .review)
+        }
+    }
+
+    private func statistic(_ title: LocalizedStringKey, value: String, filter: JournalFilter) -> some View {
+        NavigationLink(value: filter) {
+            LabeledContent(title) { Text(value) }
+        }
+    }
+
+    private func tradeRow(_ trade: ConfirmedTrade) -> some View {
+        NavigationLink(value: TradeChartRoute(id: trade.signalId)) {
+            tradeSummary(trade)
+        }
+        .accessibilityHint("چارت معامله را باز می‌کند")
+    }
+
+    private func tradeSummary(_ trade: ConfirmedTrade) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(trade.ticker).font(.headline)
+                Text(trade.tfLabel).font(.caption)
+                Spacer()
+                Text(trade.serverStatus == "unresolved" ? "نیاز به بررسی" : trade.status == .open ? "باز" : trade.status == .target ? "تارگت ثبت شد" : "حد ضرر ثبت شد")
+                    .font(.caption)
+            }
+            Text(trade.label).font(.caption).foregroundStyle(.secondary)
+            if trade.serverStatus == "unresolved" { Text("ترتیب برخورد یا تاریخچه مشخص نیست.") .font(.caption).foregroundStyle(.orange) }
+            LabeledContent("جهت", value: trade.direction == "bullish" ? "خرید" : "فروش")
+            LabeledContent("ورود", value: PriceFormatterHelper.format(trade.entryPrice, reference: trade.priceReference))
+            LabeledContent("حد ضرر", value: PriceFormatterHelper.format(trade.stopLoss, reference: trade.priceReference))
+            LabeledContent("تارگت", value: PriceFormatterHelper.format(trade.takeProfit, reference: trade.priceReference))
+            if let candle = trade.serverCandleAt {
+                Text("کندل برخورد: \(candle, format: .dateTime.year().month().day().hour().minute())")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if trade.status != .open {
+                LabeledContent("نتیجه نظری R", value: (trade.status == .target ? trade.rrRatio : -1).formatted(.number.precision(.fractionLength(2))))
+            }
+            Text(trade.confirmedAt, format: .dateTime.year().month().day().hour().minute())
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        .font(.subheadline)
+    }
+
+    private struct TradeChartRoute: Hashable {
+        let id: String
+    }
+
+    private enum JournalFilter: Hashable {
+        case all, open, closed, target, stop, review
+
+        var title: LocalizedStringKey {
+            switch self {
+            case .all: "کل سیگنال‌های ثبت‌شده"
+            case .open: "معامله‌های باز"
+            case .closed: "معامله‌های بسته"
+            case .target: "سودها"
+            case .stop: "ضررها"
+            case .review: "نیاز به بررسی"
+            }
+        }
+
+        func trades(in trades: [ConfirmedTrade]) -> [ConfirmedTrade] {
+            trades.filter { trade in
+                switch self {
+                case .all: true
+                case .open: trade.status == .open && trade.serverStatus != "unresolved"
+                case .closed: trade.status == .target || trade.status == .stop
+                case .target: trade.status == .target
+                case .stop: trade.status == .stop
+                case .review: trade.serverStatus == "unresolved"
+                }
+            }
         }
     }
 }

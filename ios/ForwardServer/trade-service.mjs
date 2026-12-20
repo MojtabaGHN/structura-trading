@@ -2,13 +2,16 @@ import { timingSafeEqual } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 import { TradeStore } from './trade-store.mjs';
 import { CANDLE_MS } from './trade-evaluator.mjs';
+import { createCloudSync } from './trade-cloud-sync.mjs';
 
 // Only enable after configuring a private bearer token and a durable database path.
-export function mountTradeService(app, { token, databasePath, port, validSymbol, notify, notificationReady, pollMs = 30_000 }) {
+export function mountTradeService(app, { token, databasePath, port, validSymbol, notify, notificationReady, pollMs = 30_000,
+  supabaseURL = process.env.FORWARD_SUPABASE_URL, supabaseSecretKey = process.env.FORWARD_SUPABASE_SECRET_KEY }) {
   if (typeof token !== 'string' || token.length < 32 || !databasePath || !isAbsolute(databasePath)) {
     throw new Error('Forward testing requires a 32+ character token and an absolute durable database path');
   }
   const expected = Buffer.from(`Bearer ${token}`);
+  const cloud = createCloudSync(supabaseURL, supabaseSecretKey);
   const store = new TradeStore(databasePath);
   const authorize = (req, res, next) => {
     const actual = Buffer.from(req.headers.authorization ?? '');
@@ -79,8 +82,13 @@ export function mountTradeService(app, { token, databasePath, port, validSymbol,
   let timer;
   async function loop() {
     if (stopped) return;
-    try { await checkOnce(); }
-    catch { console.warn('Forward worker encountered an error; it will retry.'); }
+    try {
+      const tasks = [checkOnce()];
+      if (cloud) tasks.push(cloud.sync(store));
+      const [monitoring, syncing] = await Promise.allSettled(tasks);
+      if (monitoring.status === 'rejected') console.warn('Forward worker encountered an error; it will retry.');
+      if (syncing?.status === 'rejected') console.warn('Supabase forward sync failed; pending trades will be retried.');
+    }
     finally { if (!stopped) timer = setTimeout(loop, pollMs); }
   }
   void loop();

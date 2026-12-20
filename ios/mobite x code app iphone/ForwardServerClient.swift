@@ -2,11 +2,7 @@ import Foundation
 import Security
 
 enum ForwardServerAddress {
-    static func resolve(_ configured: String, fallback: String) -> String {
-        let cleaned = configured.trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        return cleaned.isEmpty ? fallback : cleaned
-    }
+    static let cloud = "https://mjrubxmysidzcmbvawys.supabase.co/functions/v1/forward-journal"
 }
 
 enum ForwardCredentials {
@@ -31,10 +27,16 @@ enum ForwardCredentials {
         return value
     }
 
+    static func validate(_ token: String) throws {
+        guard token.utf8.count == 64,
+              token.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
+            throw ConnectionError.invalidToken
+        }
+    }
+
     static func save(_ token: String, for baseURL: String) throws {
-        guard token.utf8.count >= 32, token.utf8.count <= 256,
-              token.utf8.allSatisfy({ (33...126).contains($0) }),
-              let data = token.data(using: .utf8) else { throw ConnectionError.invalidToken }
+        try validate(token)
+        let data = Data(token.utf8)
         let request = query(for: baseURL)
         let updates = [kSecValueData as String: data]
         let status = SecItemUpdate(request as CFDictionary, updates as CFDictionary)
@@ -49,11 +51,12 @@ enum ForwardCredentials {
     }
 
     enum ConnectionError: LocalizedError {
-        case keychain, invalidToken
+        case keychain, invalidToken, missingToken
         var errorDescription: String? {
             switch self {
             case .keychain: return "خواندن یا ذخیره کلید دسترسی ناموفق بود."
-            case .invalidToken: return "کلید دسترسی باید حداقل ۳۲ نویسه بدون فاصله باشد."
+            case .invalidToken: return String(localized: "کلید دسترسی باید ۶۴ نویسهٔ هگزادسیمال باشد.")
+            case .missingToken: return String(localized: "کلید ژورنال آنلاین را یک‌بار در تنظیمات وارد کنید.")
             }
         }
     }
@@ -74,8 +77,10 @@ struct ForwardSnapshot: Codable, Equatable {
     let rrRatio: Double
     let priceReference: String?
     let confirmedAt: Int64
+    let note: String?
 
-    init(trade: ConfirmedTrade) {
+    init(trade: ConfirmedTrade, note: String?) {
+        self.note = note
         signalId = trade.signalId
         symbol = trade.symbol
         ticker = trade.ticker
@@ -97,7 +102,7 @@ struct ForwardSnapshot: Codable, Equatable {
                        tfLabel: tfLabel, label: label, direction: direction, entryPrice: entryPrice,
                        originPivotPrice: originPivotPrice, stopLoss: stopLoss, takeProfit: takeProfit,
                        rrRatio: rrRatio, priceReference: priceReference,
-                       confirmedAt: Date(timeIntervalSince1970: Double(confirmedAt) / 1000))
+                       confirmedAt: Date(timeIntervalSince1970: Double(confirmedAt) / 1000), note: note)
     }
 }
 
@@ -129,6 +134,8 @@ private struct ForwardResponse: Decodable {
 }
 
 enum ForwardServerClient {
+    private static let session = URLSession(configuration: .ephemeral)
+
     static func validateBaseURL(_ baseURL: String) throws {
         guard let components = URLComponents(string: baseURL),
               let scheme = components.scheme?.lowercased(), let host = components.host?.lowercased(), !host.isEmpty,
@@ -137,9 +144,9 @@ enum ForwardServerClient {
         else { throw ServerError.invalidURL }
     }
 
-    private static func request(baseURL: String, token: String, method: String) throws -> URLRequest {
+    private static func request(baseURL: String, token: String, method: String, resource: String = "trades") throws -> URLRequest {
         try validateBaseURL(baseURL)
-        guard let url = URL(string: baseURL + "/api/forward/trades") else { throw ServerError.invalidURL }
+        guard let url = URL(string: baseURL + "/api/forward/" + resource) else { throw ServerError.invalidURL }
         var request = URLRequest(url: url)
         request.httpMethod = method
         request.timeoutInterval = 20
@@ -155,16 +162,22 @@ enum ForwardServerClient {
         return ForwardReport(trades: trades, delivery: response.delivery)
     }
 
-    static func create(baseURL: String, token: String, trade: ConfirmedTrade) async throws -> ForwardServerTrade {
+    static func create(baseURL: String, token: String, trade: ConfirmedTrade, note: String?) async throws -> ForwardServerTrade {
         var request = try request(baseURL: baseURL, token: token, method: "POST")
-        request.httpBody = try JSONEncoder().encode(ForwardSnapshot(trade: trade))
+        request.httpBody = try JSONEncoder().encode(ForwardSnapshot(trade: trade, note: note))
         let response = try await send(request)
         guard let trade = response.trade else { throw ServerError.invalidResponse }
         return trade
     }
 
+    static func registerPushDevice(deviceToken: String, environment: String, token: String) async throws {
+        var request = try request(baseURL: ForwardServerAddress.cloud, token: token, method: "POST", resource: "push-device")
+        request.httpBody = try JSONEncoder().encode(["token": deviceToken, "environment": environment])
+        _ = try await send(request)
+    }
+
     private static func send(_ request: URLRequest) async throws -> ForwardResponse {
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw ServerError.invalidResponse }
         if http.statusCode == 401 { throw ServerError.unauthorized }
         guard (200...299).contains(http.statusCode),
@@ -174,14 +187,13 @@ enum ForwardServerClient {
     }
 
     enum ServerError: LocalizedError {
-        case invalidURL, unauthorized, unavailable, invalidResponse, snapshotConflict
+        case invalidURL, unauthorized, unavailable, invalidResponse
         var errorDescription: String? {
             switch self {
             case .invalidURL: return "اتصال به سرور فوروارد به آدرس HTTPS معتبر نیاز دارد."
             case .unauthorized: return "کلید دسترسی سرور فوروارد پذیرفته نشد."
             case .unavailable: return "سرویس فوروارد سرور در دسترس نیست یا معامله را نپذیرفت."
             case .invalidResponse: return "پاسخ سرویس فوروارد معتبر نیست."
-            case .snapshotConflict: return "اطلاعات ذخیره‌شده برای یک سیگنال با نسخه سرور متفاوت است؛ همگام‌سازی متوقف شد."
             }
         }
     }

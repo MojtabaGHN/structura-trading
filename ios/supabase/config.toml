@@ -1,0 +1,4 @@
+project_id = "xcoodok"
+
+[functions.forward-journal]
+verify_jwt = false

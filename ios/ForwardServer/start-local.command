@@ -54,6 +54,19 @@ else
 fi
 unset task_bot_token
 
+if [[ -z "${FORWARD_SUPABASE_SECRET_KEY:-}" ]]; then
+    print 'برای همگام‌سازی آنلاین، کلید محرمانهٔ Supabase را وارد کنید. برای رد شدن Enter بزنید.'
+    read -rs 'task_supabase_key?Supabase secret key: '
+    print ''
+    if [[ -n "$task_supabase_key" ]]; then
+        export FORWARD_SUPABASE_SECRET_KEY="$task_supabase_key"
+    fi
+    unset task_supabase_key
+fi
+if [[ -n "${FORWARD_SUPABASE_SECRET_KEY:-}" ]]; then
+    export FORWARD_SUPABASE_URL="${FORWARD_SUPABASE_URL:-https://mjrubxmysidzcmbvawys.supabase.co}"
+fi
+
 export FORWARD_API_TOKEN="$(<"$task_token_file")"
 export FORWARD_DB_PATH="$task_data_dir/trades.sqlite"
 export FORWARD_ONLY=1

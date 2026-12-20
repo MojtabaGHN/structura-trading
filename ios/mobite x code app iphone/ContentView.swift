@@ -195,10 +195,23 @@ struct DecisionResponse: Codable {
     let error: String?
 }
 
-struct NotifyHitRequest: Codable {
+struct NotifyHitRequest: Encodable {
+    struct TradeLevels: Encodable {
+        let entryPrice: Double
+        let stopLoss: Double
+        let takeProfit: Double
+
+        init(_ trade: ConfirmedTrade) {
+            entryPrice = trade.entryPrice
+            stopLoss = trade.stopLoss
+            takeProfit = trade.takeProfit
+        }
+    }
+
     let hitId: String
     let confirmed: Bool?
     let note: String?
+    let tradeLevels: TradeLevels?
 }
 
 struct NotifyHitResponse: Codable {
@@ -285,10 +298,6 @@ final class SignalsViewModel: ObservableObject {
         case .confirm: return signals.filter { $0.decision == "confirm" }.count
         case .reject: return signals.filter { $0.decision == "reject" }.count
         }
-    }
-
-    func requestNotificationPermission() {
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
     }
 
     func fetchSignals(forceScan: Bool = false) async {
@@ -464,6 +473,10 @@ final class SignalsViewModel: ObservableObject {
         return decoded
     }
 
+    func hasConfirmation(for signal: OteSignal) -> Bool {
+        signal.decision == "confirm" || signals.first(where: { $0.id == signal.id })?.decision == "confirm"
+    }
+
     @discardableResult
     func submitDecision(for signal: OteSignal, decision: String, note: String? = nil, plan: TradePlan? = nil) async -> Bool {
         guard let encodedId = signal.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
@@ -473,14 +486,24 @@ final class SignalsViewModel: ObservableObject {
         }
         guard !isSubmitting else { return false }
         if decision == "confirm" {
-            guard plan != nil, tradeStore.storageError == nil, !tradeStore.contains(signal.id) else {
-                errorMessage = "طرح معامله معتبر نیست یا قبلاً ثبت شده است."
+            guard plan != nil else {
+                errorMessage = String(localized: "طرح معامله معتبر نیست.")
                 return false
             }
+            guard !hasConfirmation(for: signal), tradeStore.canRegister(signalID: signal.id) else { return false }
         }
 
         isSubmitting = true
         defer { isSubmitting = false }
+
+        if decision == "confirm", let plan {
+            do {
+                try await tradeStore.register(signal: signal, plan: plan, note: note)
+            } catch {
+                errorMessage = String(localized: "ثبت معامله در ژورنال آنلاین تأیید نشد. دوباره تلاش کنید. \(error.localizedDescription)")
+                return false
+            }
+        }
 
         let feedback = UIImpactFeedbackGenerator(style: decision == "confirm" ? .medium : .light)
         feedback.impactOccurred()
@@ -495,26 +518,18 @@ final class SignalsViewModel: ObservableObject {
 
             let (data, response) = try await URLSession.shared.data(for: request)
             if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                errorMessage = "ارسال تصمیم ناموفق بود (کد \(http.statusCode))."
+                errorMessage = decision == "confirm"
+                    ? String(localized: "معامله در ژورنال آنلاین ثبت شد، ولی دریافت پاسخ تأیید سیگنال ناموفق بود (کد \(http.statusCode)).")
+                    : "ارسال تصمیم ناموفق بود (کد \(http.statusCode))."
                 return false
             }
             let decoded = try JSONDecoder().decode(DecisionResponse.self, from: data)
             if !decoded.ok {
-                errorMessage = decoded.error ?? "خطا در ثبت تصمیم"
+                errorMessage = decision == "confirm"
+                    ? String(localized: "معامله در ژورنال آنلاین ثبت شد، ولی سرور سیگنال تأیید را نپذیرفت.")
+                    : decoded.error ?? "خطا در ثبت تصمیم"
                 return false
             } else {
-                if decision == "confirm", let plan {
-                    let date = decoded.decidedAt.map { Date(timeIntervalSince1970: $0 / 1000) } ?? Date()
-                    guard tradeStore.add(signal: signal, plan: plan, at: date) else {
-                        errorMessage = "تأیید روی سرور ثبت شد، اما ذخیره محلی معامله ناموفق بود."
-                        return false
-                    }
-                    if UserDefaults.standard.bool(forKey: "trade_server_enabled") {
-                        let configured = UserDefaults.standard.string(forKey: "trade_forward_base_url") ?? ""
-                        let url = ForwardServerAddress.resolve(configured, fallback: cleanedBaseURL)
-                        await tradeStore.uploadCreatedTrade(signalId: signal.id, baseURL: url)
-                    }
-                }
                 if let idx = signals.firstIndex(where: { $0.id == signal.id }) {
                     signals[idx].decision = decision
                     signals[idx].decidedAt = decoded.decidedAt
@@ -536,7 +551,9 @@ final class SignalsViewModel: ObservableObject {
                 }
             }
         } catch {
-            errorMessage = "خطا در ارسال تصمیم: \(error.localizedDescription)"
+            errorMessage = decision == "confirm"
+                ? String(localized: "معامله در ژورنال آنلاین ثبت شد ولی ارتباط با سرور سیگنال قطع شد. \(error.localizedDescription)")
+                : "خطا در ارسال تصمیم: \(error.localizedDescription)"
             return false
         }
         return true
@@ -569,7 +586,9 @@ final class SignalsViewModel: ObservableObject {
                 NotifyHitRequest(
                     hitId: signal.id,
                     confirmed: true,
-                    note: cleanedNote?.isEmpty == true ? nil : cleanedNote
+                    note: cleanedNote?.isEmpty == true ? nil : cleanedNote,
+                    tradeLevels: tradeStore.trades.first(where: { $0.signalId == signal.id })
+                        .map(NotifyHitRequest.TradeLevels.init)
                 )
             )
             let (data, response) = try await URLSession.shared.data(for: request)
@@ -777,7 +796,8 @@ struct SignalsListView: View {
             .sheet(item: $selectedSignal) { sig in
                 SignalDetailSheet(
                     signal: vm.signals.first(where: { $0.id == sig.id }) ?? sig,
-                    vm: vm
+                    vm: vm,
+                    tradeStore: vm.tradeStore
                 )
             }
             .sheet(isPresented: $showSettings) {
@@ -792,8 +812,7 @@ struct SignalsListView: View {
 
 struct ContentView: View {
     @StateObject private var vm = SignalsViewModel()
-    @AppStorage("trade_server_enabled") private var serverEnabled = false
-    @AppStorage("trade_forward_base_url") private var forwardBaseURL = ""
+    @AppStorage("forward_cloud_credential_revision") private var journalCredentialRevision = 0
     @Environment(\.scenePhase) private var scenePhase
     @State private var selectedTab = 0
 
@@ -807,16 +826,16 @@ struct ContentView: View {
                 .tabItem { Label("چارت", systemImage: "chart.xyaxis.line") }
                 .tag(1)
 
-            TradesJournalView(store: vm.tradeStore)
+            TradesJournalView(store: vm.tradeStore, chartBaseURL: vm.cleanedBaseURL)
                 .tabItem { Label("فوروارد تست", systemImage: "list.clipboard") }
                 .tag(2)
         }
         .environment(\.layoutDirection, .rightToLeft)
-        .task { vm.requestNotificationPermission() }
-        .task(id: "\(scenePhase == .active)|\(vm.cleanedBaseURL)|\(forwardBaseURL)|\(serverEnabled)") {
+        .task { await AppNotificationDelegate.requestAuthorization() }
+        .task(id: "\(scenePhase == .active)|\(journalCredentialRevision)") {
             guard scenePhase == .active else { return }
-            let url = serverEnabled ? ForwardServerAddress.resolve(forwardBaseURL, fallback: vm.cleanedBaseURL) : vm.cleanedBaseURL
-            await vm.tradeStore.monitor(baseURL: url, useServer: serverEnabled)
+            await AppNotificationDelegate.registerIfAuthorized()
+            await vm.tradeStore.monitor()
         }
         .task(id: scenePhase) {
             guard scenePhase == .active else { return }
@@ -952,6 +971,7 @@ struct DecisionBadge: View {
 struct SignalDetailSheet: View {
     let signal: OteSignal
     @ObservedObject var vm: SignalsViewModel
+    @ObservedObject var tradeStore: TradeStore
     @Environment(\.dismiss) private var dismiss
     @State private var noteText: String = ""
     @State private var showFullscreenChart = false
@@ -1175,7 +1195,7 @@ struct SignalDetailSheet: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(.green)
-                        .disabled(vm.isSubmitting || isPreparingTrade || vm.tradeStore.contains(signal.id) || (try? plan(for: signal.price).get()) == nil)
+                        .disabled(isConfirmationDisabled || (try? plan(for: signal.price).get()) == nil)
 
                         Button {
                             Task {
@@ -1245,8 +1265,13 @@ struct SignalDetailSheet: View {
         }
     }
 
+    private var isConfirmationDisabled: Bool {
+        isPreparingTrade || vm.isSubmitting || vm.hasConfirmation(for: signal) ||
+            !tradeStore.canRegister(signalID: signal.id)
+    }
+
     private func confirmTrade() async {
-        guard !isPreparingTrade else { return }
+        guard !isConfirmationDisabled else { return }
         isPreparingTrade = true
         defer { isPreparingTrade = false }
         confirmError = nil
@@ -1285,9 +1310,7 @@ struct SignalDetailSheet: View {
 
 struct SettingsSheet: View {
     @ObservedObject var vm: SignalsViewModel
-    @AppStorage("trade_server_enabled") private var serverEnabled = false
-    @AppStorage("trade_forward_base_url") private var forwardBaseURL = ""
-    @State private var forwardAddress = ""
+    @AppStorage("forward_cloud_credential_revision") private var journalCredentialRevision = 0
     @State private var forwardToken = ""
     @State private var forwardSettingsError: String?
     @AppStorage("app_appearance") private var appearance = "system"
@@ -1318,32 +1341,28 @@ struct SettingsSheet: View {
                         TextField("0.05", value: $priceBuffer, format: .number).keyboardType(.decimalPad)
                     }
                 }
-                Section("اتصال فوروارد به سرور") {
-                    Toggle("همگام‌سازی با سرور", isOn: $serverEnabled)
-                    TextField("آدرس امن سرور فوروارد", text: $forwardAddress)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .keyboardType(.URL)
-                        .environment(\.layoutDirection, .leftToRight)
-                    SecureField("کلید دسترسی سرور", text: $forwardToken)
+                Section("ژورنال آنلاین فوروارد تست") {
+                    SecureField("کلید ژورنال آنلاین", text: $forwardToken)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .environment(\.layoutDirection, .leftToRight)
-                    Button("ذخیره کلید و فعال‌سازی") {
-                        do {
-                            let url = ForwardServerAddress.resolve(forwardAddress, fallback: vm.cleanedBaseURL)
-                            try ForwardServerClient.validateBaseURL(url)
-                            try ForwardCredentials.save(forwardToken.trimmingCharacters(in: .whitespacesAndNewlines), for: url)
-                            forwardBaseURL = forwardAddress
-                            forwardToken = ""
-                            forwardSettingsError = nil
-                            serverEnabled = true
-                        } catch {
-                            forwardSettingsError = error.localizedDescription
+                    Button("ذخیره کلید") {
+                        Task {
+                            do {
+                                let token = forwardToken.trimmingCharacters(in: .whitespacesAndNewlines)
+                                try ForwardCredentials.validate(token)
+                                _ = try await ForwardServerClient.list(baseURL: ForwardServerAddress.cloud, token: token)
+                                try ForwardCredentials.save(token, for: ForwardServerAddress.cloud)
+                                forwardToken = ""
+                                forwardSettingsError = nil
+                                journalCredentialRevision += 1
+                            } catch {
+                                forwardSettingsError = error.localizedDescription
+                            }
                         }
                     }
                     if let forwardSettingsError { Text(forwardSettingsError).foregroundStyle(.red) }
-                    Text("پس از راه‌اندازی سرویس سرور، کلید را وارد کنید. اعلان Push هنوز تنظیم نشده است.")
+                    Text("کلید ژورنال را یک‌بار وارد کنید. برنامه ژورنال را هنگام باز شدن از سرور می‌خواند.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Section("درباره برنامه") {
@@ -1368,7 +1387,6 @@ struct SettingsSheet: View {
                     .foregroundStyle(.secondary)
                 }
             }
-            .onAppear { forwardAddress = forwardBaseURL }
             .navigationTitle("تنظیمات اتصال")
             .preferredColorScheme(appearance == "light" ? .light : appearance == "dark" ? .dark : nil)
             .navigationBarTitleDisplayMode(.inline)

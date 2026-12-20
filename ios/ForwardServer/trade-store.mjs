@@ -21,6 +21,10 @@ export class TradeStore {
         sent_at INTEGER, last_error TEXT,
         PRIMARY KEY (owner, signal_id, event)
       );
+      CREATE TABLE IF NOT EXISTS trade_cloud_sync (
+        project TEXT NOT NULL, owner TEXT NOT NULL, signal_id TEXT NOT NULL, revision INTEGER NOT NULL,
+        PRIMARY KEY (project, owner, signal_id)
+      );
     `);
   }
 
@@ -58,6 +62,28 @@ export class TradeStore {
 
   openTrades() {
     return this.db.prepare("SELECT * FROM trades WHERE status = 'open'").all().map(row => this.parse(row));
+  }
+
+  pendingCloudTrades(project, limit) {
+    return this.db.prepare(`SELECT t.* FROM trades t
+      LEFT JOIN trade_cloud_sync s ON s.project = ? AND s.owner = t.owner AND s.signal_id = t.signal_id
+      WHERE s.revision IS NULL OR s.revision < t.updated_at
+      ORDER BY t.updated_at, t.owner, t.signal_id LIMIT ?`)
+      .all(project, limit).map(row => this.parse(row));
+  }
+
+  markCloudTradesSynced(project, trades) {
+    const mark = this.db.prepare(`INSERT INTO trade_cloud_sync (project, owner, signal_id, revision)
+      VALUES (?, ?, ?, ?) ON CONFLICT (project, owner, signal_id)
+      DO UPDATE SET revision = MAX(revision, excluded.revision)`);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const trade of trades) mark.run(project, trade.owner, trade.signalId, trade.updatedAt);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
   }
 
   apply(owner, signalId, candles, nowMs = Date.now()) {

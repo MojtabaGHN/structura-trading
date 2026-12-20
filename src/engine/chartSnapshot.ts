@@ -85,6 +85,12 @@ function arrowSvg(cx: number, cy: number, isBull: boolean, color: string): strin
   );
 }
 
+export interface TradeChartLevels {
+  entryPrice: number;
+  stopLoss: number;
+  takeProfit: number;
+}
+
 export interface ChartSnapshotOptions {
   candles: Candle[];
   analysis: StructureAnalysisResult;
@@ -93,6 +99,7 @@ export interface ChartSnapshotOptions {
   timeframe: TimeframeId;
   touchLevel: 1 | 2 | 3;
   retracementPct: number;
+  tradeLevels?: TradeChartLevels;
 }
 
 /**
@@ -101,7 +108,7 @@ export interface ChartSnapshotOptions {
  * the active OTE zone with its 3 levels (0.618 / 0.705 / 0.786), and live price marker.
  */
 export function renderOteChartPng(opts: ChartSnapshotOptions): Buffer {
-  const { candles, analysis, zone, symDef, timeframe, touchLevel, retracementPct } = opts;
+  const { candles, analysis, zone, symDef, timeframe, touchLevel, retracementPct, tradeLevels } = opts;
   const W = 1200;
   const H = 680;
   const headerH = 52;
@@ -134,6 +141,7 @@ export function renderOteChartPng(opts: ChartSnapshotOptions): Buffer {
     if (c.high > maxPrice) maxPrice = c.high;
   }
   const keyPrices = [zone.startPrice, zone.endPrice, zone.fib618, zone.fib786];
+  if (tradeLevels) keyPrices.push(tradeLevels.entryPrice, tradeLevels.stopLoss, tradeLevels.takeProfit);
   for (const p of keyPrices) {
     if (Number.isFinite(p)) {
       if (p < minPrice) minPrice = p;
@@ -408,12 +416,34 @@ export function renderOteChartPng(opts: ChartSnapshotOptions): Buffer {
 
   svg.push(`</g>`); // close plotClip
 
-  // Live price tag on right price axis
-  const tagY = Math.max(plotY + 10, Math.min(plotY + plotH - 10, liveY));
-  svg.push(
-    `<rect x="${plotX + plotW + 1}" y="${(tagY - 10).toFixed(1)}" width="${rightAxisW - 5}" height="20" rx="3" fill="${liveColor}"/>`,
-    `<text x="${plotX + plotW + 7}" y="${(tagY + 4).toFixed(1)}" font-family="DejaVu Sans Mono" font-size="10.5" font-weight="700" fill="#FFFFFF">${esc(livePriceStr)}</text>`
-  );
+  if (tradeLevels) {
+    const levels = [
+      { label: 'ENTRY', color: '#1D4ED8', price: tradeLevels.entryPrice },
+      { label: 'SL', color: '#B91C1C', price: tradeLevels.stopLoss },
+      { label: 'TP', color: '#047857', price: tradeLevels.takeProfit },
+    ].map(level => ({ ...level, y: priceToY(level.price) })).sort((a, b) => a.y - b.y);
+    const labelHeight = 20;
+    const axis = plotX + plotW;
+    let labelY = plotY - labelHeight;
+    for (const [index, level] of levels.entries()) {
+      const availableBelow = (levels.length - 1 - index) * labelHeight;
+      labelY = Math.min(plotY + plotH - labelHeight / 2 - availableBelow, Math.max(level.y, labelY + labelHeight));
+      const label = esc(`${level.label} ${formatPrice(level.price, symDef.id)}`);
+      svg.push(
+        `<path d="M ${plotX} ${level.y} H ${axis - 8} L ${axis + 4} ${labelY}" fill="none" stroke="${level.color}" stroke-width="1.6" stroke-dasharray="5 3"/>`,
+        `<circle cx="${liveX}" cy="${level.y}" r="3.5" fill="${level.color}" stroke="#FFFFFF" stroke-width="1"/>`,
+        `<rect x="${axis + 4}" y="${labelY - labelHeight / 2}" width="${rightAxisW - 8}" height="${labelHeight - 2}" rx="3" fill="${level.color}"/>`,
+        `<text x="${axis + 8}" y="${labelY + 3}" font-family="DejaVu Sans Mono" font-size="10" font-weight="700" fill="#FFFFFF">${label}</text>`
+      );
+    }
+  } else {
+    // Live price tag on right price axis
+    const tagY = Math.max(plotY + 10, Math.min(plotY + plotH - 10, liveY));
+    svg.push(
+      `<rect x="${plotX + plotW + 1}" y="${(tagY - 10).toFixed(1)}" width="${rightAxisW - 5}" height="20" rx="3" fill="${liveColor}"/>`,
+      `<text x="${plotX + plotW + 7}" y="${(tagY + 4).toFixed(1)}" font-family="DejaVu Sans Mono" font-size="10.5" font-weight="700" fill="#FFFFFF">${esc(livePriceStr)}</text>`
+    );
+  }
 
   svg.push(`</svg>`);
 
