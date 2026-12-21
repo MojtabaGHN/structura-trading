@@ -101,7 +101,8 @@ final class CandleFeed: ObservableObject {
                 errorMessage = "داده‌ای برای این نماد/تایم‌فریم نیست."
                 return
             }
-            let sorted = list.sorted { $0.time < $1.time }
+            let sorted = zip(list, list.dropFirst()).allSatisfy { $0.time <= $1.time }
+                ? list : list.sorted { $0.time < $1.time }
             let updated = includeHistory ? sorted : Array(sorted.suffix(600))
             if candles != updated { candles = updated }
             if errorMessage != nil { errorMessage = nil }
@@ -157,6 +158,8 @@ nonisolated struct ChartLayout {
     var timeLabels: [ChartTimeLabel]
     var overlay: ChartOverlay?
     var position: ForwardChartPosition? = nil
+    var analysis: AnalysisGeometry? = nil
+    var intervalSeconds: Double = 300
 }
 
 nonisolated func drawCandleChart(_ ctx: inout GraphicsContext, size: CGSize, layout: ChartLayout) {
@@ -189,7 +192,7 @@ nonisolated func drawCandleChart(_ ctx: inout GraphicsContext, size: CGSize, lay
     }
 
     // OTE zone + Fibonacci levels
-    if let o = layout.overlay {
+    if layout.analysis == nil, let o = layout.overlay {
         if let zl = o.zoneLow, let zh = o.zoneHigh, zh >= zl {
             let top = min(max(yPos(zh), 0), plot.height)
             let bottom = min(max(yPos(zl), 0), plot.height)
@@ -226,6 +229,10 @@ nonisolated func drawCandleChart(_ ctx: inout GraphicsContext, size: CGSize, lay
 
     // Candles
     let step = plot.width / CGFloat(max(layout.slots, 1))
+    if let analysis = layout.analysis {
+        drawSignalAnalysis(&ctx, geometry: analysis, layout: layout, plot: plot, step: step,
+                           intervalSeconds: layout.intervalSeconds, priceY: yPos, aboveCandles: false)
+    }
     let bodyW = max(1, step * 0.7)
     var candleContext = ctx
     candleContext.clip(to: Path(plot))
@@ -258,6 +265,10 @@ nonisolated func drawCandleChart(_ ctx: inout GraphicsContext, size: CGSize, lay
     candleContext.fill(upBodies, with: .color(ChartPalette.up))
     candleContext.fill(downBodies, with: .color(ChartPalette.down))
 
+    if let analysis = layout.analysis {
+        drawSignalAnalysis(&ctx, geometry: analysis, layout: layout, plot: plot, step: step,
+                           intervalSeconds: layout.intervalSeconds, priceY: yPos, aboveCandles: true)
+    }
     if let position = layout.position {
         drawForwardPosition(&ctx, position: position, layout: layout, plot: plot, step: step, priceY: yPos)
     }
@@ -323,10 +334,10 @@ private nonisolated func drawForwardPosition(
     var plotContext = context
     plotContext.clip(to: Path(plot))
 
-    let levels: [(label: String, price: Double, color: Color)] = [
-        ("SL", position.stop, ChartPalette.down),
-        ("TP", position.target, ChartPalette.up),
-        ("ENTRY", position.entry, .accentColor)
+    let levels: [(price: Double, color: Color)] = [
+        (position.stop, ChartPalette.down),
+        (position.target, ChartPalette.up),
+        (position.entry, .primary)
     ]
     let entryY = priceY(position.entry)
     if right > left && position.entryTime < lastCandle.time + position.candleDuration {
@@ -337,32 +348,15 @@ private nonisolated func drawForwardPosition(
         }
     }
 
-    let ordered = levels.map { (level: $0, y: priceY($0.price)) }.sorted { $0.y < $1.y }
-    let labelSpacing: CGFloat = 16
-    var labelY = plot.minY - labelSpacing
-    for (index, item) in ordered.enumerated() {
-        let level = item.level
-        let y = item.y
-        guard plot.minY...plot.maxY ~= y else { continue }
-        let upperLimit = plot.maxY - 8 - CGFloat(ordered.count - 1 - index) * labelSpacing
-        labelY = min(upperLimit, max(plot.minY + 8, y, labelY + labelSpacing))
-        let line = Path { path in
-            path.move(to: CGPoint(x: plot.minX, y: y))
-            path.addLine(to: CGPoint(x: plot.maxX, y: y))
+    if right > left {
+        for level in levels {
+            let y = priceY(level.price)
+            let line = Path { path in
+                path.move(to: CGPoint(x: left, y: y))
+                path.addLine(to: CGPoint(x: right, y: y))
+            }
+            plotContext.stroke(line, with: .color(level.color), lineWidth: 1)
         }
-        plotContext.stroke(line, with: .color(level.color), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
-        let connector = Path { path in
-            path.move(to: CGPoint(x: plot.maxX, y: y))
-            path.addLine(to: CGPoint(x: plot.maxX + 5, y: labelY))
-        }
-        context.stroke(connector, with: .color(level.color), lineWidth: 1)
-        let labelRect = CGRect(x: plot.maxX + 5, y: labelY - 7, width: 37, height: 14)
-        context.fill(Path(roundedRect: labelRect, cornerRadius: 4), with: .color(ChartPalette.background))
-        context.stroke(Path(roundedRect: labelRect, cornerRadius: 4), with: .color(level.color), lineWidth: 1)
-        context.draw(
-            Text(verbatim: level.label).font(.system(size: 8, weight: .semibold, design: .monospaced)).foregroundColor(level.color),
-            at: CGPoint(x: labelRect.midX, y: labelRect.midY)
-        )
     }
 
     func drawMarker(x: CGFloat, y: CGFloat, color: Color) {
@@ -371,7 +365,7 @@ private nonisolated func drawForwardPosition(
         plotContext.stroke(dot, with: .color(ChartPalette.background), lineWidth: 1.5)
     }
 
-    if let entryX { drawMarker(x: entryX, y: entryY, color: .accentColor) }
+    if let entryX { drawMarker(x: entryX, y: entryY, color: .primary) }
     if let exitX, let exitPrice = position.exitPrice {
         drawMarker(x: exitX, y: priceY(exitPrice), color: exitPrice == position.target ? ChartPalette.up : ChartPalette.down)
     }
@@ -412,7 +406,10 @@ struct CandleChartCanvas: View {
     let symbol: String
     var overlay: ChartOverlay?
     var position: ForwardChartPosition? = nil
+    var focusTime: TimeInterval? = nil
+    var analysis: AnalysisGeometry? = nil
 
+    @State private var framedAnalysis = false
     @State private var drawings: [ChartDrawing] = []
     @State private var selectedTool: DrawingTool = .pan
     @State private var firstAnchor: DrawingAnchor?
@@ -424,7 +421,20 @@ struct CandleChartCanvas: View {
     @State private var dragBase: Double?
     @State private var priceScale: Double = 1
     @State private var priceScaleBase: Double?
-    @State private var draggingPriceAxis = false
+    @State private var timeScaleBase: Double?
+    @State private var activeDrag: ChartDragMode?
+
+    private enum ChartDragMode {
+        case pan, drawing, priceAxis, timeAxis, ignored
+    }
+
+    private func dragMode(at point: CGPoint, size: CGSize) -> ChartDragMode {
+        if point.y >= size.height - 20 {
+            return point.x < size.width - 64 ? .timeAxis : .ignored
+        }
+        if point.x >= size.width - 64 { return .priceAxis }
+        return selectedTool == .pan ? .pan : .drawing
+    }
 
     var body: some View {
         GeometryReader { geo in
@@ -440,32 +450,39 @@ struct CandleChartCanvas: View {
             .gesture(
                 DragGesture(minimumDistance: selectedTool == .pan ? 4 : 0)
                     .onChanged { value in
-                        guard selectedTool == .pan else { return }
-                        if dragBase == nil && priceScaleBase == nil {
-                            draggingPriceAxis = value.startLocation.x >= geo.size.width - 64
-                        }
-                        if draggingPriceAxis {
+                        let mode = activeDrag ?? dragMode(at: value.startLocation, size: geo.size)
+                        if activeDrag == nil { activeDrag = mode }
+                        switch mode {
+                        case .priceAxis:
                             let base = priceScaleBase ?? priceScale
                             priceScaleBase = base
                             priceScale = min(max(base * exp(Double(value.translation.height) / 180), 0.2), 5)
-                            return
+                        case .timeAxis:
+                            let base = timeScaleBase ?? visibleCount
+                            timeScaleBase = base
+                            let updated = min(max(base * exp(Double(value.translation.width) / 180), 15), 400).rounded()
+                            if visibleCount != updated { visibleCount = updated }
+                        case .pan:
+                            let base = dragBase ?? scrollBack
+                            dragBase = base
+                            let slots = min(max(visibleCount, 15), 400) + Double(trailingSlots)
+                            let step = max(1, (geo.size.width - 64) / CGFloat(slots))
+                            let proposed = base + Double(value.translation.width / step)
+                            let updated = min(max(proposed, 0), Double(max(0, candles.count - 10))).rounded()
+                            if scrollBack != updated { scrollBack = updated }
+                        case .drawing, .ignored:
+                            break
                         }
-                        let base = dragBase ?? scrollBack
-                        dragBase = base
-                        let slots = min(max(visibleCount, 15), 300) + Double(trailingSlots)
-                        let step = max(1, (geo.size.width - 64) / CGFloat(slots))
-                        let proposed = base + Double(value.translation.width / step)
-                        let updated = min(max(proposed, 0), Double(max(0, candles.count - 10))).rounded()
-                        if scrollBack != updated { scrollBack = updated }
                     }
                     .onEnded { value in
-                        if selectedTool == .pan {
-                            dragBase = nil
-                            priceScaleBase = nil
-                            draggingPriceAxis = false
-                        } else if let layout {
+                        let mode = activeDrag ?? dragMode(at: value.startLocation, size: geo.size)
+                        if mode == .drawing, let layout {
                             addAnchor(at: value.location, size: geo.size, layout: layout)
                         }
+                        activeDrag = nil
+                        dragBase = nil
+                        priceScaleBase = nil
+                        timeScaleBase = nil
                     }
             )
             .simultaneousGesture(
@@ -473,7 +490,7 @@ struct CandleChartCanvas: View {
                     .onChanged { value in
                         let base = pinchBase ?? visibleCount
                         pinchBase = base
-                        let updated = min(max(base / Double(value.magnification), 15), 300).rounded()
+                        let updated = min(max(base / Double(value.magnification), 15), 400).rounded()
                         if visibleCount != updated { visibleCount = updated }
                     }
                     .onEnded { _ in pinchBase = nil }
@@ -484,13 +501,23 @@ struct CandleChartCanvas: View {
                         .padding(8)
                 }
             }
-            .onAppear { if position == nil { loadDrawings() } }
+            .onAppear {
+                if position == nil { loadDrawings() }
+                if let focusTime, let index = candles.lastIndex(where: { $0.time <= focusTime }) {
+                    scrollBack = Double(max(0, candles.count - min(candles.count, index + 35)))
+                }
+            }
+            .onChange(of: analysis?.viewport?.fromTime, initial: true) {
+                guard !framedAnalysis, let viewport = analysis?.viewport else { return }
+                visibleCount = Double(min(400, max(15, viewport.visibleBarCount ?? 70)))
+                framedAnalysis = true
+            }
             .onChange(of: symbol) { if position == nil { loadDrawings() } }
             .onChange(of: selectedTool) { firstAnchor = nil }
             .overlay(alignment: .topLeading) {
                 HStack(spacing: 6) {
                     zoomButton("plus.magnifyingglass") { visibleCount = max(15, visibleCount * 0.7) }
-                    zoomButton("minus.magnifyingglass") { visibleCount = min(300, visibleCount * 1.4) }
+                    zoomButton("minus.magnifyingglass") { visibleCount = min(400, visibleCount * 1.4) }
                     if abs(priceScale - 1) > 0.01 {
                         zoomButton("arrow.up.left.and.arrow.down.right") { priceScale = 1 }
                     }
@@ -644,7 +671,7 @@ struct CandleChartCanvas: View {
 
     private func makeLayout() -> ChartLayout? {
         guard candles.count >= 2 else { return nil }
-        let visibleSlots = Int(min(max(visibleCount, 15), 300).rounded())
+        let visibleSlots = Int(min(max(visibleCount, 15), 400).rounded())
         let slots = visibleSlots + trailingSlots
         let maxBack = max(0, candles.count - 10)
         let back = Int(min(max(scrollBack, 0), Double(maxBack)).rounded())
@@ -669,6 +696,15 @@ struct CandleChartCanvas: View {
             for v in values where v >= minAllowed && v <= maxAllowed {
                 lo = min(lo, v)
                 hi = max(hi, v)
+            }
+            range = max(hi - lo, 1e-12)
+        }
+        if let analysis {
+            let values = [analysis.wave?.origin.price, analysis.wave?.extreme.price,
+                          analysis.oteZone?.fib618, analysis.oteZone?.fib786].compactMap { $0 }
+            for value in values where value.isFinite {
+                lo = min(lo, value)
+                hi = max(hi, value)
             }
             range = max(hi - lo, 1e-12)
         }
@@ -701,8 +737,23 @@ struct CandleChartCanvas: View {
             lastIsUp: latest.isUp,
             timeLabels: labels,
             overlay: overlay,
-            position: position
+            position: position,
+            analysis: analysis,
+            intervalSeconds: intervalDuration
         )
+    }
+
+    private var intervalDuration: Double {
+        switch interval.lowercased() {
+        case "1m": 60
+        case "5m": 300
+        case "15m": 900
+        case "30m": 1800
+        case "1h": 3600
+        case "4h": 14400
+        case "1d": 86400
+        default: 300
+        }
     }
 
     private func timeText(_ t: Double) -> String {
@@ -729,6 +780,7 @@ struct LiveChartPanel: View {
     /// nil = fill all available height
     var fixedHeight: CGFloat? = 320
     var isActive = true
+    var analysis: AnalysisGeometry? = nil
 
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var feed = CandleFeed()
@@ -739,7 +791,7 @@ struct LiveChartPanel: View {
             ZStack {
                 ChartPalette.background
                 if feed.candles.count >= 2 {
-                    CandleChartCanvas(candles: feed.candles, interval: interval, symbol: symbol, overlay: overlay)
+                    CandleChartCanvas(candles: feed.candles, interval: interval, symbol: symbol, overlay: overlay, analysis: analysis)
                         .id("\(symbol)|\(interval)")
                 } else if let err = feed.errorMessage {
                     VStack(spacing: 8) {
@@ -906,7 +958,7 @@ struct ChartsTabView: View {
 
                 Text(activeSignal != nil
                      ? "ناحیه رنگی = OTE سیگنال فعال · خطوط زرد = فیبو ۰.۶۱۸ و ۰.۷۸۶"
-                     : "با دو انگشت زوم کن و با کشیدن، چارت را جابه‌جا کن · به‌روزرسانی هر ۵ ثانیه")
+                     : "با دو انگشت زوم کن و با کشیدن، چارت را جابه‌جا کن")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)

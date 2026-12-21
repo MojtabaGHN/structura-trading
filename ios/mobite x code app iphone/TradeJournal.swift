@@ -22,9 +22,10 @@ struct TradePlan {
                      manualStop: Double? = nil) throws -> TradePlan {
         guard signal.direction == "bullish" || signal.direction == "bearish",
               let f618 = signal.fib618, let f786 = signal.fib786,
-              f618.isFinite, f786.isFinite, entry.isFinite, entry > 0,
-              ratio.isFinite, ratio > 0, waveBuffer.isFinite, waveBuffer >= 0,
-              priceBuffer.isFinite, priceBuffer >= 0 else { throw PlanError.missingData }
+              f618.isFinite, f786.isFinite else { throw PlanError.missingData }
+        guard entry.isFinite, entry > 0 else { throw PlanError.invalidEntry }
+        guard ratio.isFinite, ratio > 0, waveBuffer.isFinite, waveBuffer >= 0,
+              priceBuffer.isFinite, priceBuffer >= 0 else { throw PlanError.invalidSettings }
         let isBuy = signal.direction == "bullish"
         guard isBuy ? f618 > f786 : f786 > f618 else { throw PlanError.missingData }
         let span = abs(f618 - f786) / 0.168
@@ -49,10 +50,12 @@ struct TradePlan {
     }
 
     enum PlanError: LocalizedError {
-        case missingData, invalidated, invalidStop
+        case missingData, invalidated, invalidStop, invalidSettings, invalidEntry
         var errorDescription: String? {
             switch self {
-            case .missingData: return "اطلاعات موج یا تنظیمات معتبر نیست."
+            case .missingData: return "اطلاعات فیبوناچی این سیگنال از سرور کامل دریافت نشده است؛ فعلاً تأیید ممکن نیست."
+            case .invalidEntry: return "قیمت ورود معتبر از سرور دریافت نشده است."
+            case .invalidSettings: return "در قوانین معامله، نسبت سود به ریسک باید مثبت و بافرها نامنفی باشند."
             case .invalidated: return "پیوت مبدأ نقض شده است."
             case .invalidStop: return "حد ضرر یا تارگت معتبر نیست."
             }
@@ -75,7 +78,7 @@ enum TradeStatus: String, Codable {
     case open, target, stop
 }
 
-struct ConfirmedTrade: Identifiable, Codable {
+struct ConfirmedTrade: Identifiable, Codable, Equatable {
     var id: String { signalId }
     let signalId: String
     let symbol: String
@@ -126,7 +129,14 @@ final class TradeStore: ObservableObject {
             // A lost response may follow a successful write. Check the journal before allowing another attempt.
             journalRevision += 1
             lastServerSync = nil
-            await refresh()
+            let refreshed = await refresh()
+            if refreshed, let saved = trades.first(where: { $0.signalId == trade.signalId }),
+               saved.symbol == trade.symbol, saved.timeframe == trade.timeframe,
+               saved.direction == trade.direction, saved.entryPrice == trade.entryPrice,
+               saved.stopLoss == trade.stopLoss, saved.takeProfit == trade.takeProfit,
+               saved.rrRatio == trade.rrRatio {
+                return
+            }
             throw error
         }
         let confirmed = try displayTrade(record)
@@ -138,6 +148,21 @@ final class TradeStore: ObservableObject {
             trades.insert(confirmed, at: 0)
         }
         serverSyncError = nil
+    }
+
+    func delete(_ trade: ConfirmedTrade) async -> String? {
+        journalRevision += 1
+        do {
+            try await ForwardServerClient.delete(signalID: trade.signalId, token: accessToken())
+            journalRevision += 1
+            trades.removeAll { $0.signalId == trade.signalId }
+            serverSyncError = nil
+            return nil
+        } catch {
+            journalRevision += 1
+            serverSyncError = error.localizedDescription
+            return error.localizedDescription
+        }
     }
 
     func monitor() async {
@@ -165,22 +190,10 @@ final class TradeStore: ObservableObject {
                 guard seen.insert(record.signalId).inserted else { throw ForwardServerClient.ServerError.invalidResponse }
                 return try displayTrade(record)
             }.sorted { $0.confirmedAt > $1.confirmedAt }
-            let previous = Dictionary(uniqueKeysWithValues: trades.map { ($0.signalId, $0.status) })
             journalRevision += 1
-            trades = updated
+            if trades != updated { trades = updated }
             lastServerSync = Date()
             serverSyncError = nil
-            for trade in updated where !AppNotificationDelegate.receivesForwardPush &&
-                previous[trade.signalId] == .open && trade.status != .open {
-                let content = UNMutableNotificationContent()
-                content.title = trade.status == .target
-                    ? String(localized: "تارگت در سرور ثبت شد")
-                    : String(localized: "حد ضرر در سرور ثبت شد")
-                content.body = trade.ticker
-                content.sound = .default
-                try? await UNUserNotificationCenter.current().add(UNNotificationRequest(
-                    identifier: "trade-server-\(trade.signalId)", content: content, trigger: nil))
-            }
             return true
         } catch {
             if !Task.isCancelled { serverSyncError = error.localizedDescription }
@@ -313,10 +326,13 @@ struct TradeReportDocument: FileDocument {
 struct TradesJournalView: View {
     @ObservedObject var store: TradeStore
     let chartBaseURL: String
+    let onTradeDeleted: (String) async -> String?
     @State private var reportDocument = TradeReportDocument()
     @State private var showExport = false
     @State private var isExporting = false
     @State private var exportError: String?
+    @State private var tradeToDelete: ConfirmedTrade?
+    @State private var deleteError: String?
 
     var body: some View {
         NavigationStack {
@@ -374,6 +390,34 @@ struct TradesJournalView: View {
             .fileExporter(isPresented: $showExport, document: reportDocument,
                           contentType: .commaSeparatedText, defaultFilename: "Structura-Forward") { result in
                 if case .failure(let error) = result { exportError = error.localizedDescription }
+            }
+            .confirmationDialog("حذف معامله از فوروارد تست؟", isPresented: Binding(
+                get: { tradeToDelete != nil },
+                set: { if !$0 { tradeToDelete = nil } }
+            ), titleVisibility: .visible) {
+                Button("حذف معامله", role: .destructive) {
+                    if let trade = tradeToDelete {
+                        Task {
+                            if let error = await store.delete(trade) {
+                                deleteError = error
+                            } else {
+                                deleteError = await onTradeDeleted(trade.signalId)
+                            }
+                        }
+                    }
+                    tradeToDelete = nil
+                }
+                Button("انصراف", role: .cancel) { tradeToDelete = nil }
+            } message: {
+                Text("معامله از ژورنال حذف و وضعیت سیگنال به انتظار برگردانده می‌شود؛ پیام تلگرام حذف نمی‌شود.")
+            }
+            .alert("وضعیت حذف معامله", isPresented: Binding(
+                get: { deleteError != nil },
+                set: { if !$0 { deleteError = nil } }
+            )) {
+                Button("باشه") { deleteError = nil }
+            } message: {
+                Text(deleteError ?? "")
             }
             .alert("خروجی ذخیره نشد", isPresented: Binding(
                 get: { exportError != nil },
@@ -439,6 +483,9 @@ struct TradesJournalView: View {
             tradeSummary(trade)
         }
         .accessibilityHint("چارت معامله را باز می‌کند")
+        .swipeActions(edge: .trailing) {
+            Button("حذف", role: .destructive) { tradeToDelete = trade }
+        }
     }
 
     private func tradeSummary(_ trade: ConfirmedTrade) -> some View {
@@ -453,6 +500,7 @@ struct TradesJournalView: View {
             Text(trade.label).font(.caption).foregroundStyle(.secondary)
             if trade.serverStatus == "unresolved" { Text("ترتیب برخورد یا تاریخچه مشخص نیست.") .font(.caption).foregroundStyle(.orange) }
             LabeledContent("جهت", value: trade.direction == "bullish" ? "خرید" : "فروش")
+            LabeledContent("نسبت ثبت‌شده", value: "1 : \(trade.rrRatio.formatted(.number.precision(.fractionLength(0...2))))")
             LabeledContent("ورود", value: PriceFormatterHelper.format(trade.entryPrice, reference: trade.priceReference))
             LabeledContent("حد ضرر", value: PriceFormatterHelper.format(trade.stopLoss, reference: trade.priceReference))
             LabeledContent("تارگت", value: PriceFormatterHelper.format(trade.takeProfit, reference: trade.priceReference))

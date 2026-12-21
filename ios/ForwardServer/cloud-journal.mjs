@@ -32,7 +32,9 @@ export function createCloudJournal({ projectURL, secretKey, marketURL, sendPush 
       signal: AbortSignal.timeout(10_000),
     });
     if (!response.ok) throw new Error(`Journal database returned ${response.status}`);
-    return response.status === 204 ? undefined : response.json();
+    // PostgREST can return an empty body with either 201 or 204 for return=minimal.
+    const text = await response.text();
+    return text.trim() ? JSON.parse(text) : undefined;
   }
 
   async function registerDevice(request) {
@@ -110,6 +112,18 @@ export function createCloudJournal({ projectURL, secretKey, marketURL, sendPush 
     return json({ ok: true, trade: record(row) });
   }
 
+  async function remove(request) {
+    const input = await request.json().catch(() => null);
+    if (typeof input?.signalId !== 'string' || !input.signalId.length || input.signalId.length > 512) {
+      return json({ ok: false, error: 'Invalid signal ID' }, 400);
+    }
+    await database('forward_trades', {
+      method: 'DELETE', query: { owner: `eq.${owner}`, signal_id: `eq.${input.signalId}` },
+      prefer: 'return=minimal',
+    });
+    return json({ ok: true });
+  }
+
   async function candlesFor(symbol, time) {
     const url = new URL('/api/klines', marketURL);
     url.search = new URLSearchParams({ symbol, interval: '5m', refresh: '1' }).toString();
@@ -173,7 +187,7 @@ export function createCloudJournal({ projectURL, secretKey, marketURL, sendPush 
   return async request => {
     const path = new URL(request.url).pathname;
     const scheduled = path.endsWith('/monitor') && request.method === 'POST';
-    const journal = path.endsWith('/api/forward/trades') && ['GET', 'POST'].includes(request.method);
+    const journal = path.endsWith('/api/forward/trades') && ['GET', 'POST', 'DELETE'].includes(request.method);
     const device = path.endsWith('/api/forward/push-device') && request.method === 'POST';
     if (!scheduled && !journal && !device) return json({ ok: false, error: 'Not found' }, 404);
     const token = request.headers.get('Authorization')?.match(/^Bearer ([a-f0-9]{64})$/)?.[1];
@@ -191,6 +205,7 @@ export function createCloudJournal({ projectURL, secretKey, marketURL, sendPush 
         }
       }
       if (device) return await registerDevice(request);
+      if (request.method === 'DELETE') return await remove(request);
       if (request.method === 'POST') return await create(request);
       return json({ ok: true, trades: await list() });
     } catch (error) {

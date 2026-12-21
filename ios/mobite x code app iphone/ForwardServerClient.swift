@@ -170,6 +170,20 @@ enum ForwardServerClient {
         return trade
     }
 
+    static func delete(signalID: String, token: String) async throws {
+        var request = try request(baseURL: ForwardServerAddress.cloud, token: token, method: "DELETE")
+        request.httpBody = try JSONEncoder().encode(["signalId": signalID])
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw ServerError.invalidResponse }
+        if http.statusCode == 404 || http.statusCode == 405 { throw ServerError.deleteUnavailable }
+        if http.statusCode == 401 { throw ServerError.unauthorized }
+        if http.statusCode == 403 { throw ServerError.forbidden }
+        if http.statusCode == 400 { throw ServerError.invalidResponse }
+        guard (200...299).contains(http.statusCode),
+              let decoded = try? JSONDecoder().decode(ForwardResponse.self, from: data),
+              decoded.ok else { throw ServerError.unavailable }
+    }
+
     static func registerPushDevice(deviceToken: String, environment: String, token: String) async throws {
         var request = try request(baseURL: ForwardServerAddress.cloud, token: token, method: "POST", resource: "push-device")
         request.httpBody = try JSONEncoder().encode(["token": deviceToken, "environment": environment])
@@ -180,6 +194,8 @@ enum ForwardServerClient {
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw ServerError.invalidResponse }
         if http.statusCode == 401 { throw ServerError.unauthorized }
+        if http.statusCode == 403 { throw ServerError.forbidden }
+        if http.statusCode == 400 { throw ServerError.invalidTrade }
         guard (200...299).contains(http.statusCode),
               let decoded = try? JSONDecoder().decode(ForwardResponse.self, from: data),
               decoded.ok else { throw ServerError.unavailable }
@@ -187,13 +203,16 @@ enum ForwardServerClient {
     }
 
     enum ServerError: LocalizedError {
-        case invalidURL, unauthorized, unavailable, invalidResponse
+        case invalidURL, unauthorized, unavailable, invalidResponse, deleteUnavailable, invalidTrade, forbidden
         var errorDescription: String? {
             switch self {
             case .invalidURL: return "اتصال به سرور فوروارد به آدرس HTTPS معتبر نیاز دارد."
             case .unauthorized: return "کلید دسترسی سرور فوروارد پذیرفته نشد."
-            case .unavailable: return "سرویس فوروارد سرور در دسترس نیست یا معامله را نپذیرفت."
+            case .forbidden: return "سرور اجازه انجام این عملیات را نداد."
+            case .invalidTrade: return "سرور اطلاعات معامله را نامعتبر تشخیص داد؛ قیمت ورود، حد ضرر و تارگت را بررسی کنید."
+            case .unavailable: return "سرویس ژورنال پاسخ معتبر نداد؛ اتصال یا وضعیت سرور را بررسی کنید."
             case .invalidResponse: return "پاسخ سرویس فوروارد معتبر نیست."
+            case .deleteUnavailable: return "حذف هنوز در سرور فوروارد فعال نشده است؛ معامله حذف نشد."
             }
         }
     }

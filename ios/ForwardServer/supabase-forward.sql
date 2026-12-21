@@ -14,7 +14,7 @@ create table if not exists public.forward_trades (
 
 alter table public.forward_trades enable row level security;
 revoke all on public.forward_trades from public, anon, authenticated;
-grant select, insert, update on public.forward_trades to service_role;
+grant select, insert, update, delete on public.forward_trades to service_role;
 
 create or replace function public.sync_forward_trades(trades jsonb)
 returns void

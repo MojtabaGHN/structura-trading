@@ -34,6 +34,12 @@ test('one online confirmation survives retries and the scheduled worker records 
         }
         Object.assign(row, body);
       }
+      if (options.method === 'DELETE') {
+        assert.equal(url.searchParams.get('owner'), 'eq.private-journal');
+        assert.equal(url.searchParams.get('signal_id'), 'eq.example');
+        row = undefined;
+      }
+      if (options.method === 'POST') return new Response(null, { status: 201 });
       if (options.method !== 'GET') return new Response(null, { status: 204 });
       return Response.json(row ? [row] : []);
     },
@@ -71,4 +77,8 @@ test('one online confirmation survives retries and the scheduled worker records 
   assert.equal(report.trades[0].outcomeCandle, entry + CANDLE_MS);
   const retried = await (await invoke(journal, 'POST', access, { ...trade, note: 'Retry' })).json();
   assert.deepEqual(retried.trade, report.trades[0]);
+  assert.equal((await invoke(journal, 'DELETE', scheduler, { signalId: 'example' })).status, 401);
+  assert.equal((await invoke(journal, 'DELETE', access, {})).status, 400);
+  assert.equal((await invoke(journal, 'DELETE', access, { signalId: 'example' })).status, 200);
+  assert.deepEqual((await (await invoke(journal, 'GET', access)).json()).trades, []);
 });
