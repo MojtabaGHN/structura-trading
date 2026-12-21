@@ -5,15 +5,28 @@ nonisolated struct SignalAnalysisResponse: Decodable {
     let ok: Bool
     let schemaVersion: String
     let timestampUnit: String
+    let source: String?
+    let isFrozenSnapshot: Bool?
+    let confirmedAtMs: Double?
     let signal: AnalysisSignal
     let witness: AnalysisWitness?
 }
 
+nonisolated struct AnalysisConfluence: Decodable {
+    let marketSummaryFa: String?
+    let noteFa: String?
+}
+
 nonisolated struct AnalysisSignal: Decodable {
+    let confluenceSummary: AnalysisConfluence?
     let signalId: String
     let stableZoneId: String?
     let symbol: String
+    let ticker: String?
     let timeframe: String
+    let tfLabel: String?
+    let direction: String?
+    let label: String?
     let status: String
     let zoneMatchStatus: String?
     let geometry: AnalysisGeometry?
@@ -40,6 +53,14 @@ nonisolated struct AnalysisGeometry: Decodable {
     let powerCallouts: AnalysisCallouts?
     let renderRules: AnalysisRules?
     let liveCandle: AnalysisLiveCandle?
+    let powerComparison: AnalysisPower?
+}
+
+nonisolated struct AnalysisPower: Decodable {
+    let impulsePower: Double?
+    let pullbackPower: Double?
+    let powerRatio: Double?
+    let grade: String?
 }
 
 nonisolated struct AnalysisViewport: Decodable {
@@ -47,8 +68,17 @@ nonisolated struct AnalysisViewport: Decodable {
     let toTime: Double
     let visibleBarCount: Int?
     let rightPadBars: Int?
+    let zoom: String?
+    let paddedMinPrice: Double?
+    let paddedMaxPrice: Double?
+    let yPaddingRatio: Double?
 }
-nonisolated struct AnalysisLiveCandle: Decodable { let time: Double }
+nonisolated struct AnalysisLiveCandle: Decodable {
+    let time: Double
+    let close: Double?
+    let retracementPct: Double?
+    let touchLevelCode: String?
+}
 nonisolated struct AnalysisAnchor: Decodable {
     let time: Double
     let price: Double
@@ -66,6 +96,7 @@ nonisolated struct AnalysisGuideStyle: Decodable {
 nonisolated struct AnalysisZone: Decodable {
     let stableZoneId: String?
     let label: String?
+    let direction: String?
     let boxStartTime: Double
     let boxEndTime: Double
     let extendRightBars: Int?
@@ -103,6 +134,7 @@ nonisolated struct AnalysisPivot: Decodable {
     let time: Double
     let price: Double
     let label: String?
+    let type: String?
     let colorHex: String?
 }
 nonisolated struct AnalysisLeg: Decodable {
@@ -110,6 +142,9 @@ nonisolated struct AnalysisLeg: Decodable {
     let endTime: Double
     let startPrice: Double
     let endPrice: Double
+    let power: Double?
+    let isSignalImpulse: Bool?
+    let isSignalPullback: Bool?
     let colorHex: String?
 }
 nonisolated struct AnalysisCallouts: Decodable {
@@ -124,20 +159,32 @@ nonisolated struct AnalysisCallout: Decodable {
     let endPrice: Double
     let textHex: String?
     let bgHex: String?
+    let borderHex: String?
 }
 nonisolated struct AnalysisRules: Decodable {
     let showMidLevel705: Bool?
+    let hideWaveLegPowerWhenCalloutPresent: Bool?
+    let liveCandleHighlightColorHex: String?
+    let palette: AnalysisPalette?
+}
+nonisolated struct AnalysisPalette: Decodable {
+    let text: String?
+    let line: String?
+    let fillHex: String?
+    let pillBg: String?
+    let pillBorder: String?
 }
 
 enum SignalAnalysisService {
-    static func load(baseURL: String, signal: OteSignal) async throws -> SignalAnalysisResponse {
+    static func loadLive(baseURL: String, signalID: String, symbol: String, timeframe: String, wide: Bool) async throws -> SignalAnalysisResponse {
         guard var components = URLComponents(string: baseURL),
-              let encodedID = signal.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))) else {
+              let encodedID = signalID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))) else {
             throw AnalysisError.unavailable
         }
-        components.percentEncodedPath = components.percentEncodedPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        components.percentEncodedPath = "/" + components.percentEncodedPath + (components.percentEncodedPath.isEmpty ? "" : "/") + "api/v1/signals/" + encodedID + "/analysis"
-        components.queryItems = [URLQueryItem(name: "mode", value: "auto")]
+        let prefix = components.percentEncodedPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        components.percentEncodedPath = (prefix.isEmpty ? "" : "/" + prefix) + "/api/v1/signals/" + encodedID + "/analysis"
+        components.queryItems = [URLQueryItem(name: "mode", value: "live")]
+        if wide { components.queryItems?.append(URLQueryItem(name: "zoom", value: "out")) }
         guard let url = components.url else { throw AnalysisError.unavailable }
         var request = URLRequest(url: url)
         request.timeoutInterval = 15
@@ -146,14 +193,58 @@ enum SignalAnalysisService {
         guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
               let result = try? JSONDecoder().decode(SignalAnalysisResponse.self, from: data),
               result.ok, result.schemaVersion == "1.0", result.timestampUnit == "unix_seconds",
-              result.signal.signalId == signal.id, result.signal.symbol == signal.symbol,
-              result.signal.timeframe == signal.timeframe,
+              result.isFrozenSnapshot != true, result.signal.signalId == signalID,
+              result.signal.symbol == symbol, result.signal.timeframe == timeframe,
               result.signal.status == "available", result.signal.zoneMatchStatus == "exact",
               let id = result.signal.stableZoneId, !id.isEmpty,
-              let geometry = result.signal.geometry, geometry.oteZone?.stableZoneId == id else {
+              let geometry = result.signal.geometry, geometry.oteZone?.stableZoneId == id,
+              !wide || geometry.viewport?.zoom == "out" else {
             throw AnalysisError.unavailable
         }
         return result
+    }
+
+    /// Analysis frozen by the server when the signal was confirmed. Frozen data never changes,
+    /// so a validated copy is kept in the caches directory in case the server later drops it.
+    static func loadFrozen(baseURL: String, signalID: String) async throws -> SignalAnalysisResponse {
+        if let data = try? Data(contentsOf: cacheFile(for: signalID)),
+           let cached = validatedFrozen(data, signalID: signalID) {
+            return cached
+        }
+        guard var components = URLComponents(string: baseURL),
+              let encodedID = signalID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))) else {
+            throw AnalysisError.unavailable
+        }
+        let prefix = components.percentEncodedPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        components.percentEncodedPath = (prefix.isEmpty ? "" : "/" + prefix) + "/api/v1/signals/" + encodedID + "/analysis"
+        components.queryItems = [URLQueryItem(name: "mode", value: "auto")]
+        guard let url = components.url else { throw AnalysisError.unavailable }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 15
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+              let result = validatedFrozen(data, signalID: signalID) else {
+            throw AnalysisError.unavailable
+        }
+        let file = cacheFile(for: signalID)
+        try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? data.write(to: file, options: .atomic)
+        return result
+    }
+
+    private static func validatedFrozen(_ data: Data, signalID: String) -> SignalAnalysisResponse? {
+        guard let result = try? JSONDecoder().decode(SignalAnalysisResponse.self, from: data),
+              result.ok, result.schemaVersion == "1.0", result.timestampUnit == "unix_seconds",
+              result.isFrozenSnapshot == true, result.signal.signalId == signalID,
+              result.signal.status == "available", result.signal.geometry != nil else { return nil }
+        return result
+    }
+
+    private static func cacheFile(for signalID: String) -> URL {
+        let name = signalID.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "signal"
+        return URL.cachesDirectory.appending(path: "FrozenAnalysis", directoryHint: .isDirectory)
+            .appending(path: name + ".json")
     }
 
     enum AnalysisError: LocalizedError {
@@ -162,7 +253,7 @@ enum SignalAnalysisService {
     }
 }
 
-private nonisolated func analysisColor(_ hex: String?, fallback: Color) -> Color {
+nonisolated func analysisColor(_ hex: String?, fallback: Color) -> Color {
     guard let hex, hex.hasPrefix("#"), hex.count == 7,
           let value = UInt64(hex.dropFirst(), radix: 16) else { return fallback }
     return Color(red: Double((value >> 16) & 255) / 255,
@@ -170,6 +261,39 @@ private nonisolated func analysisColor(_ hex: String?, fallback: Color) -> Color
                  blue: Double(value & 255) / 255)
 }
 
+/// Rounded label in the server chart style (white pill with a coloured border, or a solid badge).
+private nonisolated func drawPill(_ context: inout GraphicsContext, _ text: String, at point: CGPoint,
+                                  anchor: UnitPoint = .center, textColor: Color, fill: Color, border: Color?,
+                                  size fontSize: CGFloat = 9, within bounds: CGRect? = nil,
+                                  avoiding occupied: inout [CGRect]) {
+    let resolved = context.resolve(Text(verbatim: text).font(ServerChartFonts.mono(fontSize, bold: true))
+        .foregroundColor(textColor))
+    let measured = resolved.measure(in: CGSize(width: 400, height: 40))
+    let size = CGSize(width: measured.width + 10, height: measured.height + 4)
+    var origin = CGPoint(x: point.x - size.width * anchor.x, y: point.y - size.height * anchor.y)
+    if let bounds {
+        if bounds.width > size.width { origin.x = min(max(origin.x, bounds.minX), bounds.maxX - size.width) }
+        if bounds.height > size.height { origin.y = min(max(origin.y, bounds.minY), bounds.maxY - size.height) }
+    }
+    let rect = CGRect(origin: origin, size: size)
+    if occupied.contains(where: { $0.intersects(rect.insetBy(dx: -2, dy: -2)) }) { return }
+    occupied.append(rect)
+    let path = Path(roundedRect: rect, cornerRadius: 4)
+    context.fill(path, with: .color(fill))
+    if let border { context.stroke(path, with: .color(border), lineWidth: 1) }
+    context.draw(resolved, at: CGPoint(x: rect.midX, y: rect.midY), anchor: .center)
+}
+
+private nonisolated func analysisDash(_ style: String?) -> [CGFloat] {
+    switch style {
+    case "dashed": return [4, 3]
+    case "dotted": return [1.5, 3]
+    default: return []
+    }
+}
+
+/// Draws the server analysis in the same visual language as the server's chart image.
+/// `aboveCandles == false` draws the layers that sit behind the candles; `true` draws the rest.
 nonisolated func drawSignalAnalysis(_ context: inout GraphicsContext, geometry: AnalysisGeometry,
                                     layout: ChartLayout, plot: CGRect, step: CGFloat, intervalSeconds: Double,
                                     priceY: (Double) -> CGFloat, aboveCandles: Bool) {
@@ -177,6 +301,14 @@ nonisolated func drawSignalAnalysis(_ context: inout GraphicsContext, geometry: 
     guard !candles.isEmpty else { return }
     var clipped = context
     clipped.clip(to: Path(plot))
+    let serverStyle = layout.serverStyle
+    var occupiedLabels: [CGRect] = []
+
+    let palette = geometry.renderRules?.palette
+    let purple = analysisColor(palette?.line, fallback: Color(red: 0.576, green: 0.2, blue: 0.918))
+    let purpleText = analysisColor(palette?.text, fallback: Color(red: 0.494, green: 0.133, blue: 0.808))
+    let pillFill = serverStyle ? Color.white : analysisColor(palette?.pillBg, fallback: .white)
+    let tint = analysisColor(geometry.oteZone?.colors?.fillHex ?? palette?.fillHex, fallback: purple)
 
     // Use an actual candle only, with at most half an interval tolerance for a gap.
     func x(_ time: Double) -> CGFloat? {
@@ -193,88 +325,263 @@ nonisolated func drawSignalAnalysis(_ context: inout GraphicsContext, geometry: 
         return (CGFloat(index + layout.pad) + 0.5) * step
     }
 
-    if !aboveCandles, let zone = geometry.oteZone {
+    struct ZoneBox { let left: CGFloat; let right: CGFloat; let upper: CGFloat; let lower: CGFloat }
+    func zoneBox(_ zone: AnalysisZone) -> ZoneBox? {
         let left: CGFloat? = x(zone.boxStartTime) ?? (zone.boxStartTime < candles[0].time ? plot.minX : nil)
-        if let left, zone.boxStartTime <= candles[candles.count - 1].time {
-            let latest = geometry.liveCandle?.time ?? zone.boxEndTime
-            let right = min(plot.maxX, (x(latest) ?? plot.maxX) + CGFloat(max(0, zone.extendRightBars ?? 0)) * step)
-            let upper = priceY(max(zone.fib618, zone.fib786))
-            let lower = priceY(min(zone.fib618, zone.fib786))
-            let tint = analysisColor(zone.colors?.fillHex, fallback: .teal)
-            if right > left {
-                let box = CGRect(x: left, y: upper, width: right - left, height: lower - upper)
-                clipped.fill(Path(box), with: .color(tint.opacity(0.12)))
-                clipped.stroke(Path(box), with: .color(tint), style: StrokeStyle(lineWidth: 1, dash: zone.borderStyle == "dashed" ? [4, 3] : []))
-                var fallbackLevels = [AnalysisLevel(tag: "0.618", price: zone.fib618, isHitLevel: false, lineStyle: "solid")]
-                if let middle = zone.fib705, geometry.renderRules?.showMidLevel705 != false {
-                    fallbackLevels.append(AnalysisLevel(tag: "0.705", price: middle, isHitLevel: false, lineStyle: "dashed"))
-                }
-                fallbackLevels.append(AnalysisLevel(tag: "0.786", price: zone.fib786, isHitLevel: false, lineStyle: "solid"))
-                let levels = zone.levels ?? fallbackLevels
-                for level in levels where level.price.isFinite {
-                    if level.tag == "0.705" && geometry.renderRules?.showMidLevel705 == false { continue }
-                    let y = priceY(level.price)
-                    var line = Path()
-                    line.move(to: CGPoint(x: left, y: y))
-                    line.addLine(to: CGPoint(x: right, y: y))
-                    clipped.stroke(line, with: .color(analysisColor(zone.colors?.line, fallback: tint)),
-                                   style: StrokeStyle(lineWidth: level.isHitLevel == true ? 2 : 1,
-                                                      dash: level.lineStyle == "dashed" ? [4, 3] : []))
-                    clipped.draw(Text(level.tag).font(.system(size: 9, weight: .semibold)).foregroundColor(tint),
-                                 at: CGPoint(x: right - 4, y: y - 6), anchor: .trailing)
-                }
-            }
-        }
+        guard let left, zone.boxStartTime <= candles[candles.count - 1].time else { return nil }
+        let latest = geometry.liveCandle?.time ?? zone.boxEndTime
+        let right = min(plot.maxX - (serverStyle ? 20 : 0),
+                        (x(latest) ?? plot.maxX) + CGFloat(max(0, zone.extendRightBars ?? 0)) * step)
+        guard right > left else { return nil }
+        return ZoneBox(left: left, right: right,
+                       upper: priceY(max(zone.fib618, zone.fib786)), lower: priceY(min(zone.fib618, zone.fib786)))
     }
 
     var breaks = geometry.breaks ?? []
     if let trigger = geometry.triggerBreak, !breaks.contains(where: { $0.id == trigger.id }) { breaks.append(trigger) }
-    for item in breaks where (item.isTrigger == true || item.drawLayer == "above_candles") == aboveCandles {
-        guard item.level.isFinite, let start = x(item.startTime), let end = x(item.endTime) else { continue }
+
+    func drawBreakLine(_ item: AnalysisBreak) {
+        guard item.level.isFinite, let start = x(item.startTime), let end = x(item.endTime) else { return }
         let color = analysisColor(item.colorHex, fallback: .green)
         let y = priceY(item.level)
         var line = Path()
         line.move(to: CGPoint(x: start, y: y))
         line.addLine(to: CGPoint(x: end, y: y))
-        clipped.stroke(line, with: .color(color), style: StrokeStyle(lineWidth: item.isTrigger == true ? 2 : 1, dash: item.lineStyle == "dashed" ? [4, 3] : []))
-        if let label = item.badgeText ?? item.shortLabel {
-            clipped.draw(Text(label).font(.system(size: 9, weight: .bold)).foregroundColor(color),
-                         at: CGPoint(x: (start + end) / 2, y: y - 8))
+        if item.isTrigger == true {
+            clipped.fill(Path(CGRect(x: start, y: y - 3, width: end - start, height: 6)), with: .color(color.opacity(0.14)))
+            clipped.stroke(line, with: .color(color), style: StrokeStyle(lineWidth: 2.5, dash: [5, 3]))
+        } else {
+            clipped.stroke(line, with: .color(color), style: StrokeStyle(lineWidth: 1, dash: analysisDash(item.lineStyle ?? "dotted")))
         }
     }
 
-    guard aboveCandles else { return }
+    if !aboveCandles {
+        if let zone = geometry.oteZone, let box = zoneBox(zone) {
+            let rect = CGRect(x: box.left, y: box.upper, width: box.right - box.left, height: box.lower - box.upper)
+            clipped.fill(Path(rect), with: .color(tint.opacity(0.12)))
+            clipped.stroke(Path(rect), with: .color(tint), style: StrokeStyle(lineWidth: 1.5, dash: zone.borderStyle == "dashed" ? [4, 3] : []))
+        }
+        for item in breaks where item.isTrigger != true && item.drawLayer != "above_candles" { drawBreakLine(item) }
+        return
+    }
+
+    for item in breaks where item.isTrigger == true || item.drawLayer == "above_candles" { drawBreakLine(item) }
+
+    // Break labels: white pills on the line, a solid badge below the trigger break.
+    for item in breaks {
+        guard item.level.isFinite, let start = x(item.startTime), let end = x(item.endTime),
+              let label = item.badgeText ?? item.shortLabel else { continue }
+        let color = analysisColor(item.colorHex, fallback: .green)
+        let y = priceY(item.level)
+        let mid = (start + end) / 2
+        if item.isTrigger == true {
+            drawPill(&clipped, label, at: CGPoint(x: mid, y: y + (serverStyle ? -15 : 16)), textColor: .white, fill: color, border: nil, within: plot, avoiding: &occupiedLabels)
+            for cx in [start, end] {
+                let ring = Path(ellipseIn: CGRect(x: cx - 4, y: y - 4, width: 8, height: 8))
+                clipped.fill(ring, with: .color(.white))
+                clipped.stroke(ring, with: .color(color), lineWidth: 2)
+            }
+        } else {
+            drawPill(&clipped, label, at: CGPoint(x: mid, y: y - 11), textColor: color, fill: pillFill,
+                     border: color.opacity(0.5), within: plot, avoiding: &occupiedLabels)
+        }
+    }
+
+    // Wave power on each leg, hidden when the impulse/pullback callouts already show it.
+    let hasCallouts = geometry.powerCallouts?.impulse != nil || geometry.powerCallouts?.pullback != nil
+    let hidesSignalLegs = geometry.renderRules?.hideWaveLegPowerWhenCalloutPresent == true && hasCallouts
+    for leg in geometry.waveLegs ?? [] {
+        guard let power = leg.power, leg.startPrice.isFinite, leg.endPrice.isFinite else { continue }
+        if hidesSignalLegs, leg.isSignalImpulse == true || leg.isSignalPullback == true { continue }
+        // Legs whose middle is outside the visible candles are skipped instead of piling up at the edge.
+        guard let midX = x((leg.startTime + leg.endTime) / 2) else { continue }
+        let color = analysisColor(leg.colorHex, fallback: .secondary)
+        drawPill(&clipped, power.formatted(.number.locale(Locale(identifier: "en_US_POSIX")).precision(.fractionLength(1))),
+                 at: CGPoint(x: midX, y: priceY((leg.startPrice + leg.endPrice) / 2)),
+                 textColor: color, fill: pillFill, border: color.opacity(0.35), within: plot, avoiding: &occupiedLabels)
+    }
+
+    // Pivot dots sit just outside the swing extreme.
+    for pivot in geometry.pivots ?? [] {
+        guard pivot.price.isFinite, let px = x(pivot.time) else { continue }
+        let isHigh = pivot.type == "high" || (pivot.type == nil && (pivot.label?.contains("H") ?? false))
+        let cy = priceY(pivot.price) + (isHigh ? -7 : 7)
+        let color = analysisColor(pivot.colorHex, fallback: isHigh ? .red : .green)
+        clipped.fill(Path(ellipseIn: CGRect(x: px - 2.5, y: cy - 2.5, width: 5, height: 5)), with: .color(color))
+    }
+
+    // Impulse guide with ring anchors and the origin badge.
     if let wave = geometry.wave, let start = x(wave.origin.time), let end = x(wave.extreme.time) {
-        let color = analysisColor(wave.impulseGuideStyle?.colorHex, fallback: .teal)
+        let color = analysisColor(wave.impulseGuideStyle?.colorHex, fallback: purple)
         var line = Path()
         line.move(to: CGPoint(x: start, y: priceY(wave.origin.price)))
         line.addLine(to: CGPoint(x: end, y: priceY(wave.extreme.price)))
-        clipped.stroke(line, with: .color(color), style: StrokeStyle(lineWidth: 1, dash: wave.impulseGuideStyle?.dashed == false ? [] : [4, 3]))
-        for anchor in [wave.origin, wave.extreme] {
+        clipped.stroke(line, with: .color(color), style: StrokeStyle(lineWidth: 1.5, dash: wave.impulseGuideStyle?.dashed == false ? [] : [5, 4]))
+        let originIsHigh = wave.origin.price > wave.extreme.price
+        for (anchor, isOrigin) in [(wave.origin, true), (wave.extreme, false)] {
             guard let cx = x(anchor.time) else { continue }
             let cy = priceY(anchor.price)
-            clipped.stroke(Path(ellipseIn: CGRect(x: cx - 4, y: cy - 4, width: 8, height: 8)), with: .color(color), lineWidth: 1.5)
+            let ring = Path(ellipseIn: CGRect(x: cx - 5, y: cy - 5, width: 10, height: 10))
+            clipped.fill(ring, with: .color(.white))
+            clipped.stroke(ring, with: .color(color), lineWidth: 2)
             if let label = anchor.badgeText {
-                clipped.draw(Text(label).font(.system(size: 9, weight: .bold)).foregroundColor(color), at: CGPoint(x: cx, y: cy - 12))
+                let above = isOrigin ? originIsHigh : !originIsHigh
+                drawPill(&clipped, label, at: CGPoint(x: cx, y: cy + (above ? -16 : 16)), textColor: .white,
+                         fill: color, border: nil, within: plot, avoiding: &occupiedLabels)
             }
         }
     }
-    for leg in geometry.waveLegs ?? [] {
-        guard let start = x(leg.startTime), let end = x(leg.endTime),
-              leg.startPrice.isFinite, leg.endPrice.isFinite else { continue }
-        var line = Path()
-        line.move(to: CGPoint(x: start, y: priceY(leg.startPrice)))
-        line.addLine(to: CGPoint(x: end, y: priceY(leg.endPrice)))
-        clipped.stroke(line, with: .color(analysisColor(leg.colorHex, fallback: .secondary).opacity(0.7)), lineWidth: 1)
-    }
-    for pivot in geometry.pivots ?? [] {
-        guard let px = x(pivot.time), let label = pivot.label else { continue }
-        clipped.draw(Text(label).font(.system(size: 9, weight: .semibold)).foregroundColor(analysisColor(pivot.colorHex, fallback: .secondary)),
-                     at: CGPoint(x: px, y: priceY(pivot.price) - 10))
-    }
+
+    // Impulse / pullback power callouts, coloured by the server.
     for callout in [geometry.powerCallouts?.impulse, geometry.powerCallouts?.pullback].compactMap({ $0 }) {
         guard let start = x(callout.startTime), let end = x(callout.endTime) else { continue }
-        clipped.draw(Text(callout.label).font(.system(size: 9, weight: .bold)).foregroundColor(analysisColor(callout.textHex, fallback: .primary)),
-                     at: CGPoint(x: (start + end) / 2, y: (priceY(callout.startPrice) + priceY(callout.endPrice)) / 2))
+        let border = analysisColor(callout.borderHex, fallback: .secondary)
+        drawPill(&clipped, callout.label,
+                 at: CGPoint(x: (start + end) / 2, y: (priceY(callout.startPrice) + priceY(callout.endPrice)) / 2),
+                 textColor: analysisColor(callout.textHex, fallback: .primary),
+                 fill: analysisColor(callout.bgHex, fallback: pillFill), border: border, within: plot, avoiding: &occupiedLabels)
+    }
+
+    // OTE levels, their pills, the zone label and the axis price tags.
+    if let zone = geometry.oteZone, let box = zoneBox(zone) {
+        var fallbackLevels = [AnalysisLevel(tag: "0.618", price: zone.fib618, isHitLevel: false, lineStyle: "solid")]
+        if let middle = zone.fib705 {
+            fallbackLevels.append(AnalysisLevel(tag: "0.705", price: middle, isHitLevel: false, lineStyle: "dashed"))
+        }
+        fallbackLevels.append(AnalysisLevel(tag: "0.786", price: zone.fib786, isHitLevel: false, lineStyle: "solid"))
+        let levels = zone.levels ?? fallbackLevels
+        for level in levels where level.price.isFinite {
+            if level.tag == "0.705" && geometry.renderRules?.showMidLevel705 == false { continue }
+            let y = priceY(level.price)
+            let isHit = level.isHitLevel == true
+            var line = Path()
+            line.move(to: CGPoint(x: box.left, y: y))
+            line.addLine(to: CGPoint(x: box.right, y: y))
+            clipped.stroke(line, with: .color(isHit ? tint : tint.opacity(0.75)),
+                           style: StrokeStyle(lineWidth: isHit ? 2 : 1, dash: analysisDash(level.lineStyle == "dashed" ? "dashed" : nil)))
+            drawPill(&clipped, level.tag, at: CGPoint(x: box.right - 3, y: y), anchor: UnitPoint(x: 1, y: 0.5),
+                     textColor: isHit ? .white : purpleText, fill: isHit ? tint : pillFill, border: tint.opacity(0.7),
+                     avoiding: &occupiedLabels)
+        }
+
+        let arrow = zone.direction == "bearish" ? "\u{2198}" : "\u{2197}"
+        let liveX = geometry.liveCandle.flatMap { x($0.time) }
+        let labelBounds = CGRect(x: box.left + 2, y: plot.minY, width: max(0, box.right - box.left - 52), height: plot.height)
+        drawPill(&clipped, arrow + " " + (zone.label ?? "OTE"),
+                 at: CGPoint(x: (liveX ?? box.left) + 12, y: (box.upper + box.lower) / 2),
+                 anchor: UnitPoint(x: 0, y: 0.5), textColor: purpleText, fill: pillFill, border: tint, size: 10, within: labelBounds, avoiding: &occupiedLabels)
+
+        // Axis price tags for the 0.618 and 0.786 levels, drawn over the price axis.
+        for price in [zone.fib618, zone.fib786] where price.isFinite {
+            let y = priceY(price)
+            guard y >= 9, y <= plot.height - 9 else { continue }
+            if serverStyle, abs(y - priceY(layout.lastPrice)) < 18 { continue }
+            let isHit = levels.contains { $0.isHitLevel == true && abs($0.price - price) < abs(price) * 1e-9 + 1e-15 }
+            let tag = Path(roundedRect: CGRect(x: plot.maxX + 1, y: y - 8, width: serverStyle ? 108 : 62, height: 16), cornerRadius: 3)
+            context.fill(tag, with: .color(isHit ? tint : tint.opacity(0.1)))
+            context.stroke(tag, with: .color(tint.opacity(0.6)), lineWidth: 1)
+            context.draw(Text(layout.priceText(price)).font(ServerChartFonts.mono(9, bold: true))
+                            .foregroundColor(isHit ? .white : purpleText),
+                         at: CGPoint(x: plot.maxX + (serverStyle ? 7 : 32), y: y),
+                         anchor: serverStyle ? .leading : .center)
+        }
+    }
+
+    // Orange ring on the live (signal) candle.
+    if let live = geometry.liveCandle, let close = live.close, close.isFinite, let lx = x(live.time) {
+        let ring = Path(ellipseIn: CGRect(x: lx - 7, y: priceY(close) - 7, width: 14, height: 14))
+        clipped.stroke(ring, with: .color(analysisColor(geometry.renderRules?.liveCandleHighlightColorHex,
+                                                        fallback: Color(red: 0.96, green: 0.62, blue: 0.04))), lineWidth: 2)
+    }
+}
+
+nonisolated func serverChartDateFormatter(_ format: String) -> DateFormatter {
+    let formatter = DateFormatter()
+    formatter.locale = Locale(identifier: "en_US_POSIX")
+    formatter.timeZone = TimeZone(secondsFromGMT: 0)
+    formatter.dateFormat = format
+    return formatter
+}
+
+nonisolated struct ServerTradeChartHeader {
+    let ticker: String
+    let timeframe: String
+    let priceReference: String?
+    let label: String
+    let direction: String
+    let analysis: AnalysisGeometry?
+
+    private static let timestampFormatter = serverChartDateFormatter("yyyy-MM-dd HH:mm 'UTC'")
+
+    func draw(in context: inout GraphicsContext, layout: ChartLayout) {
+        let background = Path(CGRect(x: 0, y: 0, width: 1280, height: 720))
+        context.fill(background, with: .color(.white))
+        context.fill(Path(CGRect(x: 0, y: 0, width: 1280, height: 58)), with: .color(ServerChartStyle.header))
+        let rule = Path { path in
+            path.move(to: CGPoint(x: 0, y: 58))
+            path.addLine(to: CGPoint(x: 1280, y: 58))
+        }
+        context.stroke(rule, with: .color(ServerChartStyle.border), lineWidth: 1)
+
+        let ink = ServerChartStyle.axis
+        let symbol = context.resolve(Text(verbatim: ticker).font(ServerChartFonts.heading(20)).foregroundColor(ink))
+        context.draw(symbol, at: CGPoint(x: 18, y: 28), anchor: .leading)
+        var nextX = 28 + symbol.measure(in: CGSize(width: 400, height: 32)).width
+
+        func badge(_ text: String, ink: Color, fill: Color, border: Color? = nil, minWidth: CGFloat = 0) {
+            let label = context.resolve(Text(verbatim: text)
+                .font(ServerChartFonts.mono(11.5, bold: true)).foregroundColor(ink))
+            let width = max(minWidth, label.measure(in: CGSize(width: 400, height: 24)).width + 18)
+            let box = CGRect(x: nextX, y: 15, width: width, height: 26)
+            let shape = Path(roundedRect: box, cornerRadius: 5)
+            context.fill(shape, with: .color(fill))
+            if let border { context.stroke(shape, with: .color(border), lineWidth: 1) }
+            context.draw(label, at: CGPoint(x: box.midX, y: box.midY), anchor: .center)
+            nextX = box.maxX + 8
+        }
+
+        let bearish = direction == "bearish"
+        let side = bearish ? ServerChartStyle.down : ServerChartStyle.up
+        let palette = analysis?.renderRules?.palette
+        let zoneColor = analysisColor(palette?.line, fallback: .blue)
+        badge(timeframe, ink: .white, fill: ink, minWidth: 52)
+        badge("\(bearish ? "↘" : "↗")  \(label)", ink: zoneColor,
+              fill: analysisColor(palette?.pillBg, fallback: .blue.opacity(0.06)),
+              border: analysisColor(palette?.pillBorder, fallback: .blue.opacity(0.45)))
+        badge(bearish ? "SELL" : "BUY", ink: side, fill: side.opacity(0.08), border: side.opacity(0.4), minWidth: 58)
+        if let touched = analysis?.liveCandle?.touchLevelCode {
+            let color = Color(red: 0.58, green: 0.25, blue: 0.05)
+            badge(touched, ink: color, fill: .yellow.opacity(0.13), border: .orange.opacity(0.5), minWidth: 104)
+        }
+        if let power = analysis?.powerComparison, let impulse = power.impulsePower, let pullback = power.pullbackPower {
+            let decimals = FloatingPointFormatStyle<Double>.number.locale(Locale(identifier: "en_US_POSIX"))
+                .precision(.fractionLength(1))
+            let ratio = power.powerRatio.map { " (\($0.formatted(decimals))x)" } ?? ""
+            let grade = power.grade.map { " · \($0)" } ?? ""
+            badge("IMP \(impulse.formatted(decimals)) vs PB \(pullback.formatted(decimals))\(ratio)\(grade)",
+                  ink: side, fill: side.opacity(0.06), border: side.opacity(0.4))
+        }
+
+        guard let latest = layout.slice.last else { return }
+        let stamp = Self.timestampFormatter.string(from: Date(timeIntervalSince1970: latest.time))
+        let price = layout.priceText(latest.close)
+        let numberFormat = FloatingPointFormatStyle<Double>.number.locale(Locale(identifier: "en_US_POSIX"))
+            .precision(.fractionLength(1))
+        let retracement: String
+        if let live = analysis?.liveCandle, live.time == latest.time, live.close == latest.close,
+           let percentage = live.retracementPct {
+            retracement = " (\(percentage.formatted(numberFormat))%)"
+        } else if let wave = analysis?.wave, wave.extreme.price != wave.origin.price {
+            let ratio = (wave.extreme.price - latest.close) / (wave.extreme.price - wave.origin.price) * 100
+            retracement = " (\(ratio.formatted(numberFormat))%)"
+        } else {
+            retracement = ""
+        }
+        context.draw(Text(verbatim: price + retracement)
+            .font(ServerChartFonts.mono(15, bold: true)).foregroundColor(ink),
+                     at: CGPoint(x: 1259, y: 21), anchor: .trailing)
+        context.draw(Text(verbatim: "Structura | \(stamp) | \(layout.slice.count) bars")
+            .font(ServerChartFonts.mono(10.5)).foregroundColor(ink.opacity(0.85)),
+                     at: CGPoint(x: 1259, y: 42), anchor: .trailing)
     }
 }

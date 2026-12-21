@@ -693,6 +693,34 @@ final class SignalsViewModel: ObservableObject {
 
 // MARK: - Main View
 
+struct CryptoWeekendReminder: View {
+    private static let calendar: Calendar = {
+        var calendar = Calendar(identifier: .gregorian)
+        if let tehran = TimeZone(identifier: "Asia/Tehran") {
+            calendar.timeZone = tehran
+        }
+        return calendar
+    }()
+
+    var body: some View {
+        TimelineView(.everyMinute) { context in
+            switch Self.calendar.component(.weekday, from: context.date) {
+            case 7:
+                Label("کریپتو · شنبه‌ها ممنوع", systemImage: "exclamationmark.circle")
+                    .foregroundStyle(.red)
+            case 1:
+                Label("کریپتو · یکشنبه‌ها احتیاط بیشتر", systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange)
+            default:
+                EmptyView()
+            }
+        }
+        .font(.caption.weight(.semibold))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal)
+    }
+}
+
 struct SignalsListView: View {
     @ObservedObject var vm: SignalsViewModel
     @ObservedObject var tradeStore: TradeStore
@@ -702,6 +730,8 @@ struct SignalsListView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
+                CryptoWeekendReminder()
+
                 // Filter Segmented Control
                 Picker("فیلتر", selection: $vm.selectedFilter) {
                     ForEach(SignalFilter.allCases) { filter in
@@ -1049,7 +1079,7 @@ struct SignalBrowserSheet: View {
 }
 
 @MainActor
-private final class SignalChartCache {
+final class SignalChartCache {
     static let shared = SignalChartCache()
     private final class Entry {
         let image: UIImage
@@ -1135,6 +1165,11 @@ struct SignalDetailSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
+                    if signal.category == "crypto" || signal.category == "crypto_btc" ||
+                        (signal.category == nil && (signal.symbol.hasSuffix("USDT") || signal.ticker.hasSuffix("/BTC"))) {
+                        CryptoWeekendReminder()
+                    }
+
                     // Header Info
                     HStack {
                         VStack(alignment: .leading, spacing: 4) {
@@ -1198,7 +1233,14 @@ struct SignalDetailSheet: View {
                     }
                     .buttonStyle(.bordered)
 
-                    if case .failure(let error) = plan(for: signal.price) {
+                    let registeredTrade = tradeStore.trades.first { $0.signalId == signal.id }
+                    let preview = plan(for: signal.price)
+                    let levels = registeredTrade.map(TradePositionLevels.init(trade:))
+                        ?? (try? preview.get()).map(TradePositionLevels.init(plan:))
+                    if let levels {
+                        SignalPositionChart(signal: signal, baseURL: vm.cleanedBaseURL, levels: levels, trade: registeredTrade)
+                            .id(signal.id)
+                    } else if case .failure(let error) = preview {
                         Text(error.localizedDescription).font(.footnote).foregroundStyle(.red)
                     }
                     if let confirmError {
@@ -1314,7 +1356,9 @@ struct SignalDetailSheet: View {
                 }
             }
             .fullScreenCover(isPresented: $showFullscreenChart) {
-                FullscreenChartSheet(signal: signal, imageURL: chartImageURL)
+                if let chartImage {
+                    FullscreenChartSheet(title: "\(signal.ticker) · \(signal.tfLabel)", image: chartImage)
+                }
             }
             .navigationTitle("جزئیات سیگنال")
             .interactiveDismissDisabled(isPreparingTrade || vm.isSubmitting)
@@ -1406,6 +1450,38 @@ struct SignalDetailSheet: View {
             Spacer()
             Text(value)
                 .font(.footnote.weight(.semibold))
+        }
+    }
+}
+
+private struct SignalPositionChart: View {
+    let signal: OteSignal
+    let baseURL: String
+    let levels: TradePositionLevels
+    let trade: ConfirmedTrade?
+
+    @State private var analysis: AnalysisGeometry?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if trade == nil {
+                Text("پیش‌نمایش پوزیشن سیگنال").font(.headline)
+            } else {
+                Text("پوزیشن ثبت‌شدهٔ معامله").font(.headline)
+            }
+            TradePositionLevelsView(levels: levels, reference: signal.priceFormatted)
+            LiveChartPanel(
+                baseURL: baseURL, symbol: signal.symbol, interval: signal.timeframe,
+                overlay: signal.chartOverlay, fixedHeight: 255, analysis: analysis,
+                signal: signal, tradeLevels: levels, registeredTrade: trade
+            )
+        }
+        .task(id: baseURL) {
+            let response = try? await SignalAnalysisService.loadLive(
+                baseURL: baseURL, signalID: signal.id, symbol: signal.symbol, timeframe: signal.timeframe, wide: false
+            )
+            guard !Task.isCancelled else { return }
+            analysis = response?.signal.geometry
         }
     }
 }
@@ -1549,8 +1625,8 @@ struct SettingsSheet: View {
 // MARK: - Fullscreen Zoomable Chart Viewer
 
 struct FullscreenChartSheet: View {
-    let signal: OteSignal
-    let imageURL: URL?
+    let title: String
+    let image: UIImage
     @Environment(\.dismiss) private var dismiss
 
     @State private var scale: CGFloat = 1.0
@@ -1567,90 +1643,65 @@ struct FullscreenChartSheet: View {
                 ZStack {
                     Color.black.ignoresSafeArea()
 
-                    if let url = imageURL {
-                        AsyncImage(url: url) { phase in
-                            switch phase {
-                            case .empty:
-                                ProgressView("بارگذاری چارت...")
-                                    .tint(.white)
-                                    .foregroundStyle(.white)
-                            case .success(let image):
-                                image
-                                    .resizable()
-                                    .scaledToFit()
-                                    .frame(width: geometry.size.width, height: geometry.size.height)
-                                    .scaleEffect(scale)
-                                    .offset(offset)
-                                    .contentShape(Rectangle())
-                                    .gesture(
-                                        MagnifyGesture()
-                                            .onChanged { value in
-                                                let updated = min(max(lastScale * value.magnification, minScale), maxScale)
-                                                scale = updated
-                                                if updated <= 1.01 {
-                                                    offset = .zero
-                                                    lastOffset = .zero
-                                                }
-                                            }
-                                            .onEnded { _ in
-                                                lastScale = scale
-                                                if scale <= 1.01 {
-                                                    resetZoom()
-                                                } else {
-                                                    offset = clampedOffset(offset, in: geometry.size, for: scale)
-                                                    lastOffset = offset
-                                                }
-                                            }
-                                    )
-                                    .simultaneousGesture(
-                                        DragGesture()
-                                            .onChanged { value in
-                                                guard scale > 1.01 else { return }
-                                                let proposed = CGSize(
-                                                    width: lastOffset.width + value.translation.width,
-                                                    height: lastOffset.height + value.translation.height
-                                                )
-                                                offset = clampedOffset(proposed, in: geometry.size, for: scale)
-                                            }
-                                            .onEnded { _ in
-                                                guard scale > 1.01 else { return }
-                                                lastOffset = offset
-                                            }
-                                    )
-                                    .onTapGesture(count: 2) {
-                                        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
-                                            if scale > 1.1 {
-                                                scale = 1.0
-                                                lastScale = 1.0
-                                                offset = .zero
-                                                lastOffset = .zero
-                                            } else {
-                                                scale = 2.5
-                                                lastScale = 2.5
-                                                offset = .zero
-                                                lastOffset = .zero
-                                            }
-                                        }
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: geometry.size.width, height: geometry.size.height)
+                        .scaleEffect(scale)
+                        .offset(offset)
+                        .contentShape(Rectangle())
+                        .gesture(
+                            MagnifyGesture()
+                                .onChanged { value in
+                                    let updated = min(max(lastScale * value.magnification, minScale), maxScale)
+                                    scale = updated
+                                    if updated <= 1.01 {
+                                        offset = .zero
+                                        lastOffset = .zero
                                     }
-                            case .failure:
-                                VStack(spacing: 10) {
-                                    Image(systemName: "photo.badge.exclamationmark")
-                                        .font(.largeTitle)
-                                        .foregroundStyle(.secondary)
-                                    Text("تصویر چارت در دسترس نیست")
-                                        .font(.subheadline)
-                                        .foregroundStyle(.secondary)
                                 }
-                            @unknown default:
-                                EmptyView()
+                                .onEnded { _ in
+                                    lastScale = scale
+                                    if scale <= 1.01 {
+                                        resetZoom()
+                                    } else {
+                                        offset = clampedOffset(offset, in: geometry.size, for: scale)
+                                        lastOffset = offset
+                                    }
+                                }
+                        )
+                        .simultaneousGesture(
+                            DragGesture()
+                                .onChanged { value in
+                                    guard scale > 1.01 else { return }
+                                    let proposed = CGSize(
+                                        width: lastOffset.width + value.translation.width,
+                                        height: lastOffset.height + value.translation.height
+                                    )
+                                    offset = clampedOffset(proposed, in: geometry.size, for: scale)
+                                }
+                                .onEnded { _ in
+                                    guard scale > 1.01 else { return }
+                                    lastOffset = offset
+                                }
+                        )
+                        .onTapGesture(count: 2) {
+                            withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                                if scale > 1.1 {
+                                    scale = 1.0
+                                    lastScale = 1.0
+                                    offset = .zero
+                                    lastOffset = .zero
+                                } else {
+                                    scale = 2.5
+                                    lastScale = 2.5
+                                    offset = .zero
+                                    lastOffset = .zero
+                                }
                             }
                         }
-                    } else {
-                        Text("تصویر چارت در دسترس نیست")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    }
                 }
+                .clipped()
                 .overlay(alignment: .bottom) {
                     Text(scale > 1.05
                          ? String(format: "بزرگ‌نمایی %.1fx · دوبار ضربه برای بازگشت", scale)
@@ -1663,7 +1714,7 @@ struct FullscreenChartSheet: View {
                         .padding(.bottom, 18)
                 }
             }
-            .navigationTitle("\(signal.ticker) · \(signal.tfLabel)")
+            .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbarColorScheme(.dark, for: .navigationBar)
             .toolbarBackground(.visible, for: .navigationBar)

@@ -1,5 +1,7 @@
 import SwiftUI
+import CoreText
 import UIKit
+import WebKit
 import Combine
 
 // MARK: - Candle Models
@@ -113,6 +115,38 @@ final class CandleFeed: ObservableObject {
     }
 }
 
+struct TradeOutcomePlot: View {
+    let candles: [Candle]
+    let position: ForwardChartPosition
+    let priceReference: String?
+
+    private static let timeFormatter = serverChartDateFormatter("dd HH:mm")
+
+    var body: some View {
+        Canvas { context, size in
+            guard let last = candles.last else { return }
+            let frame = CandleChartFrame(size: size, serverStyle: true)
+            let low = min(candles.map(\.low).min() ?? position.stop, position.entry, position.stop, position.target)
+            let high = max(candles.map(\.high).max() ?? position.target, position.entry, position.stop, position.target)
+            let margin = max((high - low) * 0.12, 1e-12)
+            let labels = stride(from: 0, to: candles.count, by: max(1, candles.count / 5)).map { index in
+                ChartTimeLabel(index: index, text: Self.timeFormatter.string(from: Date(timeIntervalSince1970: candles[index].time)))
+            }
+            let layout = ChartLayout(
+                slice: candles, pad: 0, slots: candles.count + 3,
+                lo: low - margin, hi: high + margin,
+                lastPrice: last.close, lastIsUp: last.isUp, timeLabels: labels, overlay: nil,
+                position: position, serverStyle: true, priceReference: priceReference
+            )
+            context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(.white))
+            context.scaleBy(x: frame.scale, y: frame.scale)
+            context.translateBy(x: frame.origin.x, y: frame.origin.y / 3)
+            drawCandleChart(&context, frame: frame, layout: layout)
+        }
+        .aspectRatio(ServerChartStyle.aspectRatio, contentMode: .fit)
+    }
+}
+
 // MARK: - Drawing
 
 nonisolated enum ChartPalette {
@@ -120,8 +154,8 @@ nonisolated enum ChartPalette {
         traits.userInterfaceStyle == .dark ? UIColor(red: 0.075, green: 0.09, blue: 0.133, alpha: 1) : .systemBackground
     })
     static let grid = Color.primary.opacity(0.10)
-    static let up = Color(red: 0.149, green: 0.651, blue: 0.604)
-    static let down = Color(red: 0.937, green: 0.325, blue: 0.314)
+    static let up = Color(red: 0.031, green: 0.6, blue: 0.506)
+    static let down = Color(red: 0.949, green: 0.212, blue: 0.271)
     static let text = Color.primary.opacity(0.65)
     static let fib = Color(red: 1.0, green: 0.76, blue: 0.2)
 }
@@ -139,6 +173,15 @@ nonisolated struct ForwardChartPosition {
     let exitTime: TimeInterval?
     let exitPrice: Double?
     let candleDuration: TimeInterval
+    var isProjection = false
+    var reportedExitPrice: Double? = nil
+    var keepsEntryFrame = false
+
+    func withEntryFrame(_ enabled: Bool) -> Self {
+        var position = self
+        position.keepsEntryFrame = enabled
+        return position
+    }
 
     func candleIndex(at time: TimeInterval, in candles: [Candle]) -> Int? {
         guard let index = candles.lastIndex(where: { $0.time <= time }),
@@ -160,38 +203,125 @@ nonisolated struct ChartLayout {
     var position: ForwardChartPosition? = nil
     var analysis: AnalysisGeometry? = nil
     var intervalSeconds: Double = 300
+    var serverStyle = false
+    var priceReference: String?
+
+    func priceText(_ price: Double) -> String {
+        guard serverStyle, let priceReference else { return chartFormatPrice(price) }
+        let fraction = priceReference.split(separator: ".", omittingEmptySubsequences: false).dropFirst().first
+        let decimals = min(fraction?.prefix(while: \.isNumber).count ?? 0, 15)
+        return price.formatted(.number.locale(Locale(identifier: "en_US_POSIX"))
+            .grouping(decimals >= 6 ? .never : .automatic).precision(.fractionLength(decimals)))
+    }
 }
 
-nonisolated func drawCandleChart(_ ctx: inout GraphicsContext, size: CGSize, layout: ChartLayout) {
-    let axisW: CGFloat = 64
-    let axisH: CGFloat = 20
+nonisolated enum ServerChartFonts {
+    private static let filenames = ["DejaVuSansMono", "DejaVuSansMono-Bold", "NotoSans-Bold"]
+    private static let available = Set(filenames.filter { name in
+        guard let url = Bundle.main.url(forResource: name, withExtension: "ttf") else { return false }
+        return CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
+    })
+
+    static func mono(_ size: CGFloat, bold: Bool = false) -> Font {
+        let name = bold ? "DejaVuSansMono-Bold" : "DejaVuSansMono"
+        if available.contains(name) { return .custom(name, fixedSize: size) }
+        return .system(size: size, weight: bold ? .bold : .regular, design: .monospaced)
+    }
+
+    static func heading(_ size: CGFloat) -> Font {
+        if available.contains("NotoSans-Bold") { return .custom("NotoSans-Bold", fixedSize: size) }
+        return .system(size: size, weight: .bold)
+    }
+}
+
+nonisolated enum ServerChartStyle {
+    static let aspectRatio: CGFloat = 1280.0 / 720.0
+    static let up = Color(red: 0.247, green: 0.58, blue: 0.498)
+    static let down = Color(red: 0.851, green: 0.263, blue: 0.29)
+    static let grid = Color(red: 0.94, green: 0.96, blue: 0.98)
+    static let axis = Color(red: 0.16, green: 0.21, blue: 0.29)
+    static let border = Color(red: 0.89, green: 0.91, blue: 0.94)
+    static let header = Color(red: 0.96, green: 0.97, blue: 0.98)
+}
+
+private nonisolated struct CandleChartFrame {
+    let scale: CGFloat
+    let origin: CGPoint
+    let size: CGSize
+    let axisWidth: CGFloat
+    let axisHeight: CGFloat
+
+    init(size: CGSize, serverStyle: Bool) {
+        if serverStyle {
+            scale = max(size.width / 1280, 0.001)
+            origin = CGPoint(x: 16, y: 68)
+            self.size = CGSize(width: 1264, height: 652)
+            axisWidth = 112
+            axisHeight = 32
+        } else {
+            scale = 1
+            origin = .zero
+            self.size = size
+            axisWidth = 64
+            axisHeight = 20
+        }
+    }
+
+    var plotSize: CGSize {
+        CGSize(width: max(1, size.width - axisWidth), height: max(1, size.height - axisHeight))
+    }
+
+    func local(_ point: CGPoint) -> CGPoint {
+        CGPoint(x: point.x / scale - origin.x, y: point.y / scale - origin.y)
+    }
+}
+
+private nonisolated func drawCandleChart(_ ctx: inout GraphicsContext, frame: CandleChartFrame, layout: ChartLayout) {
+    let size = frame.size
+    let axisW = frame.axisWidth
+    let axisH = frame.axisHeight
+    let serverStyle = layout.serverStyle
+    let grid = serverStyle ? ServerChartStyle.grid : ChartPalette.grid
+    let up = serverStyle ? ServerChartStyle.up : ChartPalette.up
+    let down = serverStyle ? ServerChartStyle.down : ChartPalette.down
     let plot = CGRect(x: 0, y: 0, width: max(1, size.width - axisW), height: max(1, size.height - axisH))
     let span = layout.hi - layout.lo
     guard span > 0 else { return }
-    let mono = Font.system(size: 9, design: .monospaced)
+    let mono = serverStyle ? ServerChartFonts.mono(10.5) : Font.system(size: 9, design: .monospaced)
+    let axisText = serverStyle ? ServerChartStyle.axis : ChartPalette.text
+    let tickCount = serverStyle ? 7 : 8
 
     func yPos(_ price: Double) -> CGFloat {
         plot.height * CGFloat(1 - (price - layout.lo) / span)
     }
 
-    ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(ChartPalette.background))
+    ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(serverStyle ? .white : ChartPalette.background))
 
     // Horizontal grid + price axis
-    for i in 0...4 {
-        let price = layout.lo + span * Double(i) / 4
+    for i in 0...tickCount {
+        let price = layout.lo + span * Double(i) / Double(tickCount)
         let y = yPos(price)
         var line = Path()
         line.move(to: CGPoint(x: 0, y: y))
         line.addLine(to: CGPoint(x: plot.width, y: y))
-        ctx.stroke(line, with: .color(ChartPalette.grid), lineWidth: 0.5)
+        ctx.stroke(line, with: .color(grid), lineWidth: serverStyle ? 1 : 0.5)
         ctx.draw(
-            Text(chartFormatPrice(price)).font(mono).foregroundColor(ChartPalette.text),
+            Text(layout.priceText(price)).font(mono).foregroundColor(axisText),
             at: CGPoint(x: plot.width + 6, y: y),
             anchor: .leading
         )
     }
 
     // OTE zone + Fibonacci levels
+    let gridStep = plot.width / CGFloat(max(layout.slots, 1))
+    for label in layout.timeLabels {
+        let gx = (CGFloat(label.index + layout.pad) + 0.5) * gridStep
+        guard gx > 0, gx < plot.width else { continue }
+        var line = Path()
+        line.move(to: CGPoint(x: gx, y: 0))
+        line.addLine(to: CGPoint(x: gx, y: plot.height))
+        ctx.stroke(line, with: .color(grid.opacity(0.6)), lineWidth: serverStyle ? 1 : 0.5)
+    }
     if layout.analysis == nil, let o = layout.overlay {
         if let zl = o.zoneLow, let zh = o.zoneHigh, zh >= zl {
             let top = min(max(yPos(zh), 0), plot.height)
@@ -233,7 +363,7 @@ nonisolated func drawCandleChart(_ ctx: inout GraphicsContext, size: CGSize, lay
         drawSignalAnalysis(&ctx, geometry: analysis, layout: layout, plot: plot, step: step,
                            intervalSeconds: layout.intervalSeconds, priceY: yPos, aboveCandles: false)
     }
-    let bodyW = max(1, step * 0.7)
+    let bodyW = serverStyle ? min(max(2, step * 0.68), 9.5) : max(1, step * 0.7)
     var candleContext = ctx
     candleContext.clip(to: Path(plot))
     var upWicks = Path()
@@ -260,41 +390,45 @@ nonisolated func drawCandleChart(_ ctx: inout GraphicsContext, size: CGSize, lay
             downBodies.addRect(body)
         }
     }
-    candleContext.stroke(upWicks, with: .color(ChartPalette.up), lineWidth: 1)
-    candleContext.stroke(downWicks, with: .color(ChartPalette.down), lineWidth: 1)
-    candleContext.fill(upBodies, with: .color(ChartPalette.up))
-    candleContext.fill(downBodies, with: .color(ChartPalette.down))
+    candleContext.stroke(upWicks, with: .color(up), lineWidth: serverStyle ? 1.25 : 1)
+    candleContext.stroke(downWicks, with: .color(down), lineWidth: serverStyle ? 1.25 : 1)
+    candleContext.fill(upBodies, with: .color(up))
+    candleContext.fill(downBodies, with: .color(down))
 
     if let analysis = layout.analysis {
         drawSignalAnalysis(&ctx, geometry: analysis, layout: layout, plot: plot, step: step,
                            intervalSeconds: layout.intervalSeconds, priceY: yPos, aboveCandles: true)
     }
     if let position = layout.position {
-        drawForwardPosition(&ctx, position: position, layout: layout, plot: plot, step: step, priceY: yPos)
+        drawForwardPosition(&ctx, position: position, layout: layout, plot: plot, step: step, axisWidth: axisW, priceY: yPos)
     }
 
     // Last price line + tag
-    if layout.position == nil && layout.lastPrice >= layout.lo && layout.lastPrice <= layout.hi {
+    if (serverStyle || layout.position == nil || layout.analysis != nil) && layout.lastPrice >= layout.lo && layout.lastPrice <= layout.hi {
         let y = yPos(layout.lastPrice)
-        let tint = layout.lastIsUp ? ChartPalette.up : ChartPalette.down
+        let tint = layout.lastIsUp ? up : down
         var line = Path()
         line.move(to: CGPoint(x: 0, y: y))
         line.addLine(to: CGPoint(x: plot.width, y: y))
         ctx.stroke(line, with: .color(tint.opacity(0.8)), style: StrokeStyle(lineWidth: 0.8, dash: [2, 3]))
-        let tag = CGRect(x: plot.width, y: y - 8, width: axisW, height: 16)
-        ctx.fill(Path(tag), with: .color(tint))
+        let tagY = serverStyle ? min(max(y, 11), plot.height - 11) : y
+        let tag = CGRect(x: plot.width + (serverStyle ? 1 : 0), y: tagY - (serverStyle ? 11 : 8),
+                         width: axisW - (serverStyle ? 4 : 0), height: serverStyle ? 22 : 16)
+        ctx.fill(Path(roundedRect: tag, cornerRadius: serverStyle ? 3 : 0), with: .color(tint))
         ctx.draw(
-            Text(chartFormatPrice(layout.lastPrice)).font(mono).foregroundColor(.white),
-            at: CGPoint(x: plot.width + axisW / 2, y: y),
-            anchor: .center
+            Text(layout.priceText(layout.lastPrice)).font(serverStyle ? ServerChartFonts.mono(10.5, bold: true) : mono.bold())
+                .foregroundColor(.white),
+            at: CGPoint(x: serverStyle ? tag.minX + 7 : tag.midX, y: tagY),
+            anchor: serverStyle ? .leading : .center
         )
     }
 
     // Time axis
     for label in layout.timeLabels {
-        let x = min(max((CGFloat(label.index + layout.pad) + 0.5) * step, 24), plot.width - 24)
+        let x = (CGFloat(label.index + layout.pad) + 0.5) * step
+        guard x >= 24, x <= plot.width - 24 else { continue }
         ctx.draw(
-            Text(label.text).font(mono).foregroundColor(ChartPalette.text),
+            Text(label.text).font(mono).foregroundColor(axisText),
             at: CGPoint(x: x, y: plot.height + axisH / 2),
             anchor: .center
         )
@@ -305,7 +439,8 @@ nonisolated func drawCandleChart(_ ctx: inout GraphicsContext, size: CGSize, lay
     border.move(to: CGPoint(x: plot.width, y: 0))
     border.addLine(to: CGPoint(x: plot.width, y: plot.height))
     border.addLine(to: CGPoint(x: 0, y: plot.height))
-    ctx.stroke(border, with: .color(ChartPalette.grid.opacity(2)), lineWidth: 0.5)
+    ctx.stroke(border, with: .color(serverStyle ? ServerChartStyle.border : ChartPalette.grid.opacity(2)),
+               lineWidth: serverStyle ? 1.5 : 0.5)
 }
 
 private nonisolated func drawForwardPosition(
@@ -314,6 +449,7 @@ private nonisolated func drawForwardPosition(
     layout: ChartLayout,
     plot: CGRect,
     step: CGFloat,
+    axisWidth: CGFloat,
     priceY: (Double) -> CGFloat
 ) {
     let candles = layout.slice
@@ -327,20 +463,34 @@ private nonisolated func drawForwardPosition(
     }
 
     let entryX = x(for: position.entryTime)
-    let exitX = position.exitTime.flatMap { x(for: $0) }
-    let left = entryX ?? (position.entryTime < firstCandle.time ? plot.minX : plot.maxX)
-    let right = exitX ?? (position.exitTime.map { $0 < firstCandle.time } == true
-                         ? plot.minX : min(plot.maxX, CGFloat(layout.pad + candles.count) * step))
+    let exitX = position.exitTime.flatMap { position.candleIndex(at: $0, in: candles) }
+        .map { (CGFloat($0 + layout.pad) + 0.5) * step }
+    // The entry candle can be missing from the feed; anchor to the next available candle instead of hiding the tool.
+    let anchoredX: CGFloat? = entryX ?? (position.entryTime >= firstCandle.time
+        ? candles.firstIndex(where: { $0.time >= position.entryTime }).map { CGFloat($0 + layout.pad) * step }
+        : nil)
+    let lastVisibleEdge = min(plot.maxX, CGFloat(layout.pad + candles.count) * step)
+    // A confirmation can follow the final candle in its frozen analysis.
+    let entryNearSnapshotEnd = position.keepsEntryFrame && position.entryTime >= lastCandle.time
+        && position.entryTime < lastCandle.time + 2 * position.candleDuration
+    let left = anchoredX ?? (entryNearSnapshotEnd ? lastVisibleEdge
+                             : position.entryTime < firstCandle.time ? plot.minX : plot.maxX)
+    let right: CGFloat
+    if position.isProjection || position.keepsEntryFrame {
+        right = min(plot.maxX, max(lastVisibleEdge, left + step * 12))
+    } else {
+        right = exitX ?? (position.exitTime.map { $0 < firstCandle.time } == true ? plot.minX : lastVisibleEdge)
+    }
     var plotContext = context
     plotContext.clip(to: Path(plot))
 
     let levels: [(price: Double, color: Color)] = [
         (position.stop, ChartPalette.down),
         (position.target, ChartPalette.up),
-        (position.entry, .primary)
+        (position.entry, .blue)
     ]
     let entryY = priceY(position.entry)
-    if right > left && position.entryTime < lastCandle.time + position.candleDuration {
+    if right > left && (position.entryTime < lastCandle.time + position.candleDuration || entryNearSnapshotEnd) {
         for level in levels.prefix(2) {
             let y = priceY(level.price)
             let rect = CGRect(x: left, y: min(entryY, y), width: right - left, height: abs(entryY - y))
@@ -365,9 +515,48 @@ private nonisolated func drawForwardPosition(
         plotContext.stroke(dot, with: .color(ChartPalette.background), lineWidth: 1.5)
     }
 
-    if let entryX { drawMarker(x: entryX, y: entryY, color: .primary) }
+    if let entryX { drawMarker(x: entryX, y: entryY, color: .blue) }
     if let exitX, let exitPrice = position.exitPrice {
         drawMarker(x: exitX, y: priceY(exitPrice), color: exitPrice == position.target ? ChartPalette.up : ChartPalette.down)
+    }
+
+    // Labels on the lines plus price tags on the axis, so entry, stop and target are identifiable.
+    let isLong = position.target > position.entry
+    let font = layout.serverStyle ? ServerChartFonts.mono(11, bold: true) : Font.system(size: 9, weight: .bold, design: .monospaced)
+    let labels: [(price: Double, color: Color, name: String, above: Bool)] = [
+        (position.target, ChartPalette.up, "TP", isLong),
+        (position.stop, ChartPalette.down, "SL", !isLong),
+        (position.entry, .blue, isLong ? "LONG ▲ ENTRY" : "SHORT ▼ ENTRY", true)
+    ]
+    for item in labels {
+        let y = priceY(item.price)
+        guard y >= 0, y <= plot.height else { continue }
+        if right > left {
+            let wasHit = position.reportedExitPrice == item.price
+            if wasHit {
+                let badgeText = plotContext.resolve(Text(verbatim: item.name + " HIT")
+                    .font(layout.serverStyle ? ServerChartFonts.mono(14, bold: true) : font)
+                    .foregroundColor(.white))
+                let badgeSize = badgeText.measure(in: CGSize(width: 140, height: 25))
+                let width = badgeSize.width + 12
+                let height = badgeSize.height + 6
+                let badgeX = max(plot.minX, min(right - width, plot.maxX - width))
+                let badgeY = min(max(y - height / 2, plot.minY), plot.maxY - height)
+                let badge = CGRect(x: badgeX, y: badgeY, width: width, height: height)
+                plotContext.fill(Path(roundedRect: badge, cornerRadius: 4), with: .color(item.color))
+                plotContext.draw(badgeText, at: CGPoint(x: badge.midX, y: badge.midY))
+            } else {
+                let x = min(max(left, plot.minX) + 6, plot.maxX - (layout.serverStyle ? 115 : 75))
+                plotContext.draw(Text(item.name).font(font).foregroundColor(item.color),
+                                 at: CGPoint(x: max(plot.minX, x), y: y + (item.above ? -7 : 7)), anchor: .leading)
+            }
+        }
+        // Position labels stay on the plot so the original price tags remain unobstructed.
+        if layout.serverStyle { continue }
+        let tag = CGRect(x: plot.maxX, y: y - 8, width: axisWidth, height: 16)
+        context.fill(Path(tag), with: .color(item.color))
+        context.draw(Text(chartFormatPrice(item.price)).font(.system(size: 9, design: .monospaced)).foregroundColor(.white),
+                     at: CGPoint(x: plot.maxX + axisWidth / 2, y: y), anchor: .center)
     }
 }
 
@@ -378,13 +567,15 @@ nonisolated struct DrawingAnchor: Codable {
 }
 
 nonisolated enum DrawingTool: String, Codable, CaseIterable {
-    case pan, trend, horizontal, fibonacci, fibonacciExtension
+    case pan, trend, horizontal, vertical, rectangle, fibonacci, fibonacciExtension
 
-    var title: String {
+    var title: LocalizedStringResource {
         switch self {
         case .pan: return "جابجایی"
         case .trend: return "خط روند"
         case .horizontal: return "خط افقی"
+        case .vertical: return "خط عمودی"
+        case .rectangle: return "مستطیل"
         case .fibonacci: return "فیبوناچی اصلاحی"
         case .fibonacciExtension: return "فیبوناچی گسترشی"
         }
@@ -408,12 +599,32 @@ struct CandleChartCanvas: View {
     var position: ForwardChartPosition? = nil
     var focusTime: TimeInterval? = nil
     var analysis: AnalysisGeometry? = nil
+    /// The signals screen frames the server viewport; the forward chart frames the trade time instead.
+    var framesAnalysisViewport = true
+    var drawingContext: String? = nil
+    var snapshotEndTime: Double? = nil
+    var wideServerViewport = false
+    var serverHeader: ServerTradeChartHeader? = nil
+    var latestCandles: [Candle]? = nil
 
-    @State private var framedAnalysis = false
+    private var serverStyle: Bool { serverHeader != nil }
+
+    @State private var viewportAdjusted = false
+    @State private var isBrowsingTime = false
+    @State private var followsLatest = false
+    @State private var showsLatestCandles = false
+
+    private var chartCandles: [Candle] {
+        showsLatestCandles ? latestCandles ?? candles : candles
+    }
     @State private var drawings: [ChartDrawing] = []
     @State private var selectedTool: DrawingTool = .pan
     @State private var firstAnchor: DrawingAnchor?
-    private let trailingSlots = 15
+    private var trailingSlots: Int {
+        guard serverStyle else { return 15 }
+        if wideServerViewport, analysis?.viewport?.zoom != "out" { return 24 }
+        return min(50, max(0, analysis?.viewport?.rightPadBars ?? 14))
+    }
 
     @State private var visibleCount: Double = 70
     @State private var pinchBase: Double?
@@ -428,56 +639,87 @@ struct CandleChartCanvas: View {
         case pan, drawing, priceAxis, timeAxis, ignored
     }
 
-    private func dragMode(at point: CGPoint, size: CGSize) -> ChartDragMode {
-        if point.y >= size.height - 20 {
-            return point.x < size.width - 64 ? .timeAxis : .ignored
+    private func dragMode(at point: CGPoint, frame: CandleChartFrame) -> ChartDragMode {
+        let location = frame.local(point)
+        guard location.x >= 0, location.y >= 0 else { return .ignored }
+        if location.y >= frame.plotSize.height {
+            return location.x < frame.plotSize.width ? .timeAxis : .ignored
         }
-        if point.x >= size.width - 64 { return .priceAxis }
+        if location.x >= frame.plotSize.width { return .priceAxis }
         return selectedTool == .pan ? .pan : .drawing
     }
 
     var body: some View {
+        if serverStyle {
+            VStack(spacing: 8) {
+                chartCanvas
+                    .aspectRatio(ServerChartStyle.aspectRatio, contentMode: .fit)
+                    .clipShape(.rect(cornerRadius: 12))
+                if drawingContext != nil { historyControls }
+                HStack(spacing: 8) {
+                    zoomControls
+                    Spacer(minLength: 0)
+                    drawingControls
+                }
+            }
+        } else {
+            chartCanvas
+        }
+    }
+
+    private var chartCanvas: some View {
         GeometryReader { geo in
             let layout = makeLayout()
-            Canvas { ctx, size in
-                if let layout {
-                    drawCandleChart(&ctx, size: size, layout: layout)
-                    drawAnnotations(&ctx, size: size, layout: layout)
+            let frame = CandleChartFrame(size: geo.size, serverStyle: serverStyle)
+            Canvas { ctx, _ in
+                guard let layout else { return }
+                ctx.scaleBy(x: frame.scale, y: frame.scale)
+                if let serverHeader {
+                    serverHeader.draw(in: &ctx, layout: layout)
                 }
+                ctx.translateBy(x: frame.origin.x, y: frame.origin.y)
+                drawCandleChart(&ctx, frame: frame, layout: layout)
+                drawAnnotations(&ctx, plot: frame.plotSize, layout: layout)
             }
             .accessibilityHidden(position != nil)
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: selectedTool == .pan ? 4 : 0)
                     .onChanged { value in
-                        let mode = activeDrag ?? dragMode(at: value.startLocation, size: geo.size)
-                        if activeDrag == nil { activeDrag = mode }
+                        let mode = activeDrag ?? dragMode(at: value.startLocation, frame: frame)
+                        if activeDrag == nil {
+                            if drawingContext != nil, mode == .pan,
+                               abs(value.translation.height) > abs(value.translation.width) { return }
+                            activeDrag = mode
+                        }
                         switch mode {
                         case .priceAxis:
+                            viewportAdjusted = true
                             let base = priceScaleBase ?? priceScale
                             priceScaleBase = base
                             priceScale = min(max(base * exp(Double(value.translation.height) / 180), 0.2), 5)
                         case .timeAxis:
+                            viewportAdjusted = true
                             let base = timeScaleBase ?? visibleCount
                             timeScaleBase = base
                             let updated = min(max(base * exp(Double(value.translation.width) / 180), 15), 400).rounded()
                             if visibleCount != updated { visibleCount = updated }
                         case .pan:
+                            viewportAdjusted = true
                             let base = dragBase ?? scrollBack
                             dragBase = base
-                            let slots = min(max(visibleCount, 15), 400) + Double(trailingSlots)
-                            let step = max(1, (geo.size.width - 64) / CGFloat(slots))
+                            let slots = Double(layout?.slots ?? (Int(visibleCount.rounded()) + trailingSlots))
+                            let step = max(0.1, frame.plotSize.width * frame.scale / CGFloat(slots))
                             let proposed = base + Double(value.translation.width / step)
-                            let updated = min(max(proposed, 0), Double(max(0, candles.count - 10))).rounded()
-                            if scrollBack != updated { scrollBack = updated }
+                            moveViewport(to: proposed)
                         case .drawing, .ignored:
                             break
                         }
                     }
                     .onEnded { value in
-                        let mode = activeDrag ?? dragMode(at: value.startLocation, size: geo.size)
+                        let mode = activeDrag ?? dragMode(at: value.startLocation, frame: frame)
                         if mode == .drawing, let layout {
-                            addAnchor(at: value.location, size: geo.size, layout: layout)
+                            addAnchor(at: frame.local(value.location), plot: frame.plotSize, layout: layout)
                         }
                         activeDrag = nil
                         dragBase = nil
@@ -488,6 +730,7 @@ struct CandleChartCanvas: View {
             .simultaneousGesture(
                 MagnifyGesture()
                     .onChanged { value in
+                        viewportAdjusted = true
                         let base = pinchBase ?? visibleCount
                         pinchBase = base
                         let updated = min(max(base / Double(value.magnification), 15), 400).rounded()
@@ -496,50 +739,142 @@ struct CandleChartCanvas: View {
                     .onEnded { _ in pinchBase = nil }
             )
             .overlay(alignment: .bottomLeading) {
-                if position == nil {
-                    drawingControls
-                        .padding(8)
-                }
+                if !serverStyle { drawingControls.padding(8) }
             }
             .onAppear {
-                if position == nil { loadDrawings() }
-                if let focusTime, let index = candles.lastIndex(where: { $0.time <= focusTime }) {
-                    scrollBack = Double(max(0, candles.count - min(candles.count, index + 35)))
+                loadDrawings()
+                resetViewport()
+            }
+            .onChange(of: analysis?.viewport?.visibleBarCount, initial: true) {
+                if framesAnalysisViewport, !viewportAdjusted { resetViewport() }
+            }
+            .onChange(of: snapshotEndTime) {
+                if !viewportAdjusted { resetViewport() }
+            }
+            .onChange(of: chartCandles.last?.time) { oldTime, _ in
+                guard serverStyle, !followsLatest, scrollBack > 0 || focusTime != nil,
+                      let oldTime, let index = chartCandles.lastIndex(where: { $0.time <= oldTime }) else { return }
+                if viewportAdjusted {
+                    scrollBack = min(maximumScrollBack, scrollBack + Double(chartCandles.count - index - 1))
+                } else {
+                    resetViewport()
                 }
             }
-            .onChange(of: analysis?.viewport?.fromTime, initial: true) {
-                guard !framedAnalysis, let viewport = analysis?.viewport else { return }
-                visibleCount = Double(min(400, max(15, viewport.visibleBarCount ?? 70)))
-                framedAnalysis = true
-            }
-            .onChange(of: symbol) { if position == nil { loadDrawings() } }
+            .onChange(of: storageKey) { loadDrawings() }
             .onChange(of: selectedTool) { firstAnchor = nil }
             .overlay(alignment: .topLeading) {
-                HStack(spacing: 6) {
-                    zoomButton("plus.magnifyingglass") { visibleCount = max(15, visibleCount * 0.7) }
-                    zoomButton("minus.magnifyingglass") { visibleCount = min(400, visibleCount * 1.4) }
-                    if abs(priceScale - 1) > 0.01 {
-                        zoomButton("arrow.up.left.and.arrow.down.right") { priceScale = 1 }
-                    }
-                    if scrollBack > 0.5 {
-                        zoomButton("forward.end.fill") { scrollBack = 0 }
-                    }
-                }
-                .padding(8)
+                if !serverStyle { zoomControls.padding(8) }
             }
         }
     }
 
-    private var storageKey: String { "chart_drawings_v1_" + symbol.uppercased() }
+    private var zoomControls: some View {
+        HStack(spacing: 6) {
+            zoomButton("plus.magnifyingglass", title: "بزرگ‌نمایی") {
+                viewportAdjusted = true
+                visibleCount = max(15, visibleCount * (serverStyle ? 0.75 : 0.7))
+            }
+            zoomButton("minus.magnifyingglass", title: "کوچک‌نمایی") {
+                viewportAdjusted = true
+                visibleCount = min(400, visibleCount * (serverStyle ? 1.32 : 1.4))
+            }
+            if serverStyle {
+                zoomButton("arrow.counterclockwise", title: "بازنشانی نمای چارت") { resetViewport() }
+            } else {
+                if abs(priceScale - 1) > 0.01 {
+                    zoomButton("arrow.up.left.and.arrow.down.right", title: "بازنشانی محور قیمت") { priceScale = 1 }
+                }
+                if abs(scrollBack) > 0.5 {
+                    zoomButton("forward.end.fill", title: "آخرین کندل") { scrollBack = 0 }
+                }
+            }
+        }
+    }
+
+    private var historyControls: some View {
+        HStack(spacing: 8) {
+            Button("قدیمی‌تر", systemImage: "chevron.left") {
+                moveViewport(to: scrollBack + max(5, (visibleCount / 2).rounded()))
+            }
+            .disabled(scrollBack >= maximumScrollBack)
+
+            Spacer(minLength: 0)
+
+            Button(followsLatest ? "زنده" : "آخرین کندل", systemImage: "dot.radiowaves.left.and.right") {
+                showsLatestCandles = true
+                isBrowsingTime = true
+                viewportAdjusted = true
+                followsLatest = true
+                scrollBack = 0
+            }
+            .disabled((latestCandles ?? candles).count < 2)
+
+            Spacer(minLength: 0)
+
+            Button {
+                moveViewport(to: max(0, scrollBack - max(5, (visibleCount / 2).rounded())))
+            } label: {
+                HStack(spacing: 4) {
+                    Text("جدیدتر")
+                    Image(systemName: "chevron.right")
+                }
+            }
+            .disabled(abs(scrollBack) < 0.5)
+        }
+        .buttonStyle(.bordered)
+        .font(.caption)
+    }
+
+    private var maximumScrollBack: Double {
+        Double(max(0, chartCandles.count - (serverStyle ? 2 : 10)))
+    }
+
+    private func moveViewport(to barsBack: Double) {
+        let updated = min(max(barsBack, -futureLimit), maximumScrollBack).rounded()
+        guard scrollBack != updated else { return }
+        scrollBack = updated
+        if drawingContext != nil {
+            viewportAdjusted = true
+            isBrowsingTime = true
+            followsLatest = updated == 0 && (latestCandles == nil || showsLatestCandles)
+        }
+    }
+
+    private func resetViewport() {
+        showsLatestCandles = false
+        followsLatest = drawingContext != nil && snapshotEndTime == nil && focusTime == nil
+        isBrowsingTime = false
+        viewportAdjusted = false
+        let viewport = framesAnalysisViewport ? analysis?.viewport : nil
+        let usualCount = viewport?.visibleBarCount ?? (serverStyle ? 105 : 70)
+        let count = wideServerViewport && viewport?.zoom != "out" ? max(220, usualCount * 2) : usualCount
+        visibleCount = Double(min(400, max(15, count)))
+        priceScale = 1
+        scrollBack = 0
+        if let snapshotEndTime, let index = chartCandles.lastIndex(where: { $0.time <= snapshotEndTime }) {
+            scrollBack = Double(chartCandles.count - index - 1)
+        } else if let focusTime, let index = chartCandles.lastIndex(where: { $0.time <= focusTime }) {
+            let afterFocus = serverStyle ? max(8, Int(visibleCount * 0.24)) : 35
+            scrollBack = Double(max(0, chartCandles.count - min(chartCandles.count, index + afterFocus)))
+        }
+    }
+
+    private var storageKey: String {
+        if let drawingContext { return "trade_chart_drawings_v1_" + drawingContext }
+        return "chart_drawings_v1_" + symbol.uppercased()
+    }
+
+    /// How far (in candle slots) the chart can be dragged past the latest candle to reveal empty space.
+    private var futureLimit: Double { min(max(visibleCount, 15), 400) * 0.5 }
 
     private var drawingControls: some View {
         HStack(spacing: 8) {
             Menu {
-                ForEach(DrawingTool.allCases.filter { $0 != .fibonacciExtension }, id: \.self) { tool in
-                    Button(tool.title) { selectedTool = tool }
+                ForEach(DrawingTool.allCases, id: \.self) { tool in
+                    Button(String(localized: tool.title)) { selectedTool = tool }
                 }
             } label: {
-                Label(selectedTool.title, systemImage: "pencil.tip.crop.circle")
+                Label { Text(selectedTool.title) } icon: { Image(systemName: "pencil.tip.crop.circle") }
             }
             if selectedTool != .pan {
                 Text(firstAnchor == nil ? "نقطه اول" : "نقطه دوم")
@@ -574,9 +909,9 @@ struct CandleChartCanvas: View {
         UserDefaults.standard.set(data, forKey: storageKey)
     }
 
-    private func addAnchor(at point: CGPoint, size: CGSize, layout: ChartLayout) {
-        let plotWidth = size.width - 64
-        let plotHeight = size.height - 20
+    private func addAnchor(at point: CGPoint, plot: CGSize, layout: ChartLayout) {
+        let plotWidth = plot.width
+        let plotHeight = plot.height
         guard plotWidth > 0, plotHeight > 0, point.x >= 0, point.x <= plotWidth,
               point.y >= 0, point.y <= plotHeight else { return }
         let step = plotWidth / CGFloat(layout.slots)
@@ -584,7 +919,7 @@ struct CandleChartCanvas: View {
         guard layout.slice.indices.contains(index) else { return }
         let price = layout.hi - Double(point.y / plotHeight) * (layout.hi - layout.lo)
         let anchor = DrawingAnchor(time: layout.slice[index].time, price: price)
-        if selectedTool == .horizontal {
+        if selectedTool == .horizontal || selectedTool == .vertical {
             drawings.append(ChartDrawing(tool: selectedTool, first: anchor, second: anchor))
             saveDrawings()
         } else if let firstAnchor {
@@ -596,9 +931,9 @@ struct CandleChartCanvas: View {
         }
     }
 
-    private func drawAnnotations(_ context: inout GraphicsContext, size: CGSize, layout: ChartLayout) {
-        let width = size.width - 64
-        let height = size.height - 20
+    private func drawAnnotations(_ context: inout GraphicsContext, plot: CGSize, layout: ChartLayout) {
+        let width = plot.width
+        let height = plot.height
         guard width > 0, height > 0, let first = layout.slice.first,
               let last = layout.slice.last, layout.slice.count > 1 else { return }
         // Map actual candle times, including market closures, to their plotted slots.
@@ -633,6 +968,16 @@ struct CandleChartCanvas: View {
                 line.move(to: CGPoint(x: 0, y: y(a.price)))
                 line.addLine(to: CGPoint(x: width, y: y(a.price)))
                 clipped.stroke(line, with: .color(.cyan), lineWidth: 1)
+            case .vertical:
+                var line = Path()
+                line.move(to: CGPoint(x: x(a.time), y: 0))
+                line.addLine(to: CGPoint(x: x(a.time), y: height))
+                clipped.stroke(line, with: .color(.cyan), lineWidth: 1)
+            case .rectangle:
+                let box = CGRect(x: min(x(a.time), x(b.time)), y: min(y(a.price), y(b.price)),
+                                 width: abs(x(a.time) - x(b.time)), height: abs(y(a.price) - y(b.price)))
+                clipped.fill(Path(box), with: .color(.cyan.opacity(0.12)))
+                clipped.stroke(Path(box), with: .color(.cyan), lineWidth: 1)
             case .trend:
                 var line = Path()
                 line.move(to: CGPoint(x: x(a.time), y: y(a.price)))
@@ -658,31 +1003,40 @@ struct CandleChartCanvas: View {
         }
     }
 
-    private func zoomButton(_ icon: String, action: @escaping () -> Void) -> some View {
+    private func zoomButton(_ icon: String, title: LocalizedStringKey, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: icon)
                 .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(.white)
+                .foregroundStyle(.primary)
                 .frame(width: 30, height: 28)
-                .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 7))
+                .background(Color.primary.opacity(0.12), in: RoundedRectangle(cornerRadius: 7))
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(title)
     }
 
     private func makeLayout() -> ChartLayout? {
-        guard candles.count >= 2 else { return nil }
+        guard chartCandles.count >= 2 else { return nil }
         let visibleSlots = Int(min(max(visibleCount, 15), 400).rounded())
-        let slots = visibleSlots + trailingSlots
-        let maxBack = max(0, candles.count - 10)
-        let back = Int(min(max(scrollBack, 0), Double(maxBack)).rounded())
-        let end = candles.count - back
+        let back = Int(min(max(scrollBack, -futureLimit), maximumScrollBack).rounded())
+        // Negative `back` drags the chart past the latest candle: the candles shift left, leaving empty space.
+        let future = max(0, -back)
+        let end = chartCandles.count - max(back, 0)
         let start = max(0, end - visibleSlots)
-        let slice = Array(candles[start..<end])
+        let slice = Array(chartCandles[start..<end])
         guard slice.count >= 2 else { return nil }
+        let hiddenLeft = min(future, slice.count - 2)
+        let visiblePosition = position.flatMap { trade -> ForwardChartPosition? in
+            guard isBrowsingTime else { return trade }
+            let first = slice[hiddenLeft].time
+            let last = slice[slice.count - 1].time + trade.candleDuration
+            guard trade.entryTime < last, (trade.exitTime ?? .infinity) >= first else { return nil }
+            return trade.withEntryFrame(false)
+        }
 
-        var lo = slice[0].low
-        var hi = slice[0].high
-        for candle in slice.dropFirst() {
+        var lo = slice[hiddenLeft].low
+        var hi = slice[hiddenLeft].high
+        for candle in slice.dropFirst(hiddenLeft + 1) {
             lo = min(lo, candle.low)
             hi = max(hi, candle.high)
         }
@@ -700,46 +1054,75 @@ struct CandleChartCanvas: View {
             range = max(hi - lo, 1e-12)
         }
         if let analysis {
-            let values = [analysis.wave?.origin.price, analysis.wave?.extreme.price,
-                          analysis.oteZone?.fib618, analysis.oteZone?.fib786].compactMap { $0 }
+            let firstTime = slice[hiddenLeft].time
+            let lastTime = slice[slice.count - 1].time
+            var values: [Double] = []
+            if let wave = analysis.wave {
+                for anchor in [wave.origin, wave.extreme] where !serverStyle || (firstTime...lastTime).contains(anchor.time) {
+                    values.append(anchor.price)
+                }
+            }
+            if let zone = analysis.oteZone, !serverStyle || (zone.boxStartTime <= lastTime && (analysis.liveCandle?.time ?? zone.boxEndTime) >= firstTime) {
+                values.append(contentsOf: [zone.fib618, zone.fib786])
+            }
             for value in values where value.isFinite {
                 lo = min(lo, value)
                 hi = max(hi, value)
             }
             range = max(hi - lo, 1e-12)
         }
-        if let position {
-            lo = min(lo, position.entry, position.stop, position.target)
-            hi = max(hi, position.entry, position.stop, position.target)
+        if let visiblePosition {
+            lo = min(lo, visiblePosition.entry, visiblePosition.stop, visiblePosition.target)
+            hi = max(hi, visiblePosition.entry, visiblePosition.stop, visiblePosition.target)
             range = max(hi - lo, 1e-12)
         }
-        let midpoint = (lo + hi) / 2
-        let halfRange = range * 0.56 * priceScale
-        lo = midpoint - halfRange
-        hi = midpoint + halfRange
+        let viewport = analysis?.viewport
+        if serverStyle, !viewportAdjusted, position == nil, future == 0,
+           !wideServerViewport || viewport?.zoom == "out",
+           viewport?.fromTime == slice.first?.time, viewport?.toTime == slice.last?.time,
+           let low = viewport?.paddedMinPrice, let high = viewport?.paddedMaxPrice,
+           low.isFinite, high.isFinite, high > low {
+            lo = low
+            hi = high
+        } else {
+            let midpoint = (lo + hi) / 2
+            let serverPadding = min(0.5, max(0, viewport?.yPaddingRatio ?? 0.12))
+            let halfRange = range * (serverStyle ? 0.5 + serverPadding : 0.56) * priceScale
+            lo = midpoint - halfRange
+            hi = midpoint + halfRange
+        }
 
         var labels: [ChartTimeLabel] = []
-        if slice.count >= 4 {
-            for k in 0..<4 {
-                let idx = k * (slice.count - 1) / 3
+        let visibleCountInSlice = slice.count - hiddenLeft
+        if serverStyle, visibleCountInSlice >= 6 {
+            let tickStep = max(3, Int((Double(visibleCountInSlice) / 7).rounded()))
+            for index in stride(from: hiddenLeft + tickStep / 2, to: slice.count, by: tickStep) {
+                labels.append(ChartTimeLabel(index: index, text: timeText(slice[index].time)))
+            }
+        } else if visibleCountInSlice >= 6 {
+            // Evenly spaced inner labels (20%...80%) so none is clamped against the plot edge.
+            for k in 1...4 {
+                let idx = hiddenLeft + k * (visibleCountInSlice - 1) / 5
                 labels.append(ChartTimeLabel(index: idx, text: timeText(slice[idx].time)))
             }
         }
 
-        let latest = candles[candles.count - 1]
+        let latest = serverStyle ? slice[slice.count - 1] : chartCandles[chartCandles.count - 1]
         return ChartLayout(
             slice: slice,
-            pad: max(0, visibleSlots - slice.count),
-            slots: slots,
+            pad: (serverStyle ? 0 : max(0, visibleSlots - slice.count)) - future,
+            slots: (serverStyle ? slice.count : visibleSlots) + trailingSlots,
             lo: lo,
             hi: hi,
             lastPrice: latest.close,
             lastIsUp: latest.isUp,
             timeLabels: labels,
             overlay: overlay,
-            position: position,
+            position: visiblePosition,
             analysis: analysis,
-            intervalSeconds: intervalDuration
+            intervalSeconds: intervalDuration,
+            serverStyle: serverStyle,
+            priceReference: serverHeader?.priceReference
         )
     }
 
@@ -758,6 +1141,10 @@ struct CandleChartCanvas: View {
 
     private func timeText(_ t: Double) -> String {
         let date = Date(timeIntervalSince1970: t)
+        if serverStyle {
+            if interval == "1d" { return Self.serverDailyFormatter.string(from: date) }
+            return Self.serverIntradayFormatter.string(from: date)
+        }
         let locale = Locale(identifier: "en_GB")
         switch interval {
         case "1d":
@@ -765,9 +1152,20 @@ struct CandleChartCanvas: View {
         case "4h":
             return date.formatted(.dateTime.month(.twoDigits).day(.twoDigits).hour(.twoDigits(amPM: .omitted)).minute(.twoDigits).locale(locale))
         default:
-            return date.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits).locale(locale))
+            return Self.intradayFormatter.string(from: date)
         }
     }
+
+    private static let serverDailyFormatter = serverChartDateFormatter("MMM dd")
+    private static let serverIntradayFormatter = serverChartDateFormatter("dd HH:mm")
+
+    /// Day and time, like the server chart axis (e.g. "21 01:15").
+    private static let intradayFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_GB")
+        formatter.dateFormat = "dd HH:mm"
+        return formatter
+    }()
 }
 
 // MARK: - Live Chart Panel (header + chart + auto refresh every 5s)
@@ -781,18 +1179,47 @@ struct LiveChartPanel: View {
     var fixedHeight: CGFloat? = 320
     var isActive = true
     var analysis: AnalysisGeometry? = nil
+    var signal: OteSignal? = nil
+    var tradeLevels: TradePositionLevels? = nil
+    var registeredTrade: ConfirmedTrade? = nil
 
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var feed = CandleFeed()
 
+    private var position: ForwardChartPosition? {
+        guard let tradeLevels, let last = feed.candles.last else { return nil }
+        let duration: TimeInterval = switch interval {
+        case "1m": 60
+        case "15m": 900
+        case "30m": 1800
+        case "1h": 3600
+        case "4h": 14400
+        case "1d": 86400
+        default: 300
+        }
+        return ForwardChartPosition(
+            entryTime: registeredTrade?.confirmedAt.timeIntervalSince1970 ?? last.time,
+            entry: tradeLevels.entry, stop: tradeLevels.stop, target: tradeLevels.target,
+            exitTime: registeredTrade?.serverCandleAt?.timeIntervalSince1970,
+            exitPrice: nil, candleDuration: duration, isProjection: registeredTrade == nil
+        )
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            header
+            if signal == nil { header }
             ZStack {
                 ChartPalette.background
                 if feed.candles.count >= 2 {
-                    CandleChartCanvas(candles: feed.candles, interval: interval, symbol: symbol, overlay: overlay, analysis: analysis)
-                        .id("\(symbol)|\(interval)")
+                    CandleChartCanvas(
+                        candles: feed.candles, interval: interval, symbol: symbol, overlay: overlay,
+                        position: position, analysis: analysis,
+                        serverHeader: signal.map {
+                            ServerTradeChartHeader(ticker: $0.ticker, timeframe: $0.tfLabel, priceReference: $0.priceFormatted,
+                                                   label: $0.label, direction: $0.direction, analysis: analysis)
+                        }
+                    )
+                    .id("\(symbol)|\(interval)")
                 } else if let err = feed.errorMessage {
                     VStack(spacing: 8) {
                         Image(systemName: "exclamationmark.triangle")
@@ -855,15 +1282,95 @@ struct LiveChartPanel: View {
     }
 }
 
-// MARK: - Charts Tab (TradingView-like)
+// MARK: - Charts Tab
 
 struct ChartsTabView: View {
     @ObservedObject var vm: SignalsViewModel
     var isActive = true
 
+    @State private var showNativeChart = false
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if showNativeChart {
+                    NativeChartsView(vm: vm, tradeStore: vm.tradeStore, isActive: isActive)
+                } else if let url = URL(string: vm.cleanedBaseURL) {
+                    ServerLiveChart(url: url)
+                        .id(url)
+                } else {
+                    ContentUnavailableView("آدرس چارت سرور معتبر نیست", systemImage: "chart.xyaxis.line")
+                }
+            }
+            .safeAreaInset(edge: .top, spacing: 0) {
+                CryptoWeekendReminder()
+                    .background(.background)
+            }
+            .navigationTitle(showNativeChart ? "چارت داخل اپ" : "چارت سرور")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu("نمای چارت", systemImage: "chart.xyaxis.line") {
+                        Picker("نمای چارت", selection: $showNativeChart) {
+                            Text("چارت سرور").tag(false)
+                            Text("چارت داخل اپ با پوزیشن").tag(true)
+                        }
+                    }
+                }
+            }
+        }
+        .environment(\.layoutDirection, .rightToLeft)
+    }
+}
+
+private struct ServerLiveChart: View {
+    let url: URL
+
+    @State private var page = WebPage()
+    @State private var didLoad = false
+    @State private var loadFailed = false
+    @State private var retryCount = 0
+
+    var body: some View {
+        WebView(page)
+            .overlay {
+                if loadFailed {
+                    ContentUnavailableView {
+                        Label("چارت سرور در دسترس نیست", systemImage: "chart.xyaxis.line")
+                    } actions: {
+                        Button("تلاش دوباره") { retryCount += 1 }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(.background)
+                } else if !didLoad {
+                    ProgressView("در حال دریافت چارت…")
+                        .allowsHitTesting(false)
+                }
+            }
+            .task(id: retryCount) {
+                guard !didLoad else { return }
+                loadFailed = false
+                do {
+                    for try await _ in page.load(url) {}
+                    guard !Task.isCancelled else { return }
+                    didLoad = true
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    loadFailed = true
+                }
+            }
+    }
+}
+
+private struct NativeChartsView: View {
+    @ObservedObject var vm: SignalsViewModel
+    @ObservedObject var tradeStore: TradeStore
+    var isActive = true
+
     @State private var symbol: String = "BTCUSDT"
     @State private var interval: String = "1d"
     @State private var customSymbol: String = ""
+    @State private var selectedSignalID: String?
     @AppStorage("chart_watchlist") private var watchlistData = "BTCUSDT,ETHUSDT,SOLUSDT,BNBUSDT,XRPUSDT,XAUUSD,EURUSD,GBPUSD,AAPL,NVDA,TSLA"
     @State private var showWatchlist = true
     @State private var editingWatchlist = false
@@ -879,96 +1386,133 @@ struct ChartsTabView: View {
         vm.signals.first(where: { $0.symbol == sym })?.ticker ?? sym
     }
 
+    @AppStorage("trade_rr_ratio") private var rrRatio = 1.0
+    @AppStorage("trade_wave_buffer_pct") private var waveBuffer = 2.0
+    @AppStorage("trade_price_buffer_pct") private var priceBuffer = 0.05
+
+    private var positionSignals: [OteSignal] {
+        vm.signals.filter { signal in
+            vm.effectiveDecision(for: signal) != "reject" &&
+                (tradeStore.trades.contains { $0.signalId == signal.id } ||
+                 (try? TradePlan.make(signal: signal, entry: signal.price, ratio: rrRatio,
+                                      waveBuffer: waveBuffer, priceBuffer: priceBuffer)) != nil)
+        }
+    }
+
     private var activeSignal: OteSignal? {
-        vm.signals.first(where: { $0.symbol == symbol && $0.timeframe == interval })
+        let matches = vm.signals.filter {
+            $0.symbol == symbol && $0.timeframe == interval && vm.effectiveDecision(for: $0) != "reject"
+        }
+        return matches.first { $0.id == selectedSignalID } ?? matches.first
     }
 
     var body: some View {
-        NavigationStack {
-            VStack(spacing: 10) {
-                HStack {
-                    Button(showWatchlist ? "بستن فهرست نمادها" : "باز کردن فهرست نمادها") {
-                        withAnimation { showWatchlist.toggle() }
-                    }
-                    Spacer()
-                    if showWatchlist {
-                        Button(editingWatchlist ? "پایان" : "ویرایش") { editingWatchlist.toggle() }
-                    }
+        VStack(spacing: 10) {
+            HStack {
+                Button(showWatchlist ? "بستن فهرست نمادها" : "باز کردن فهرست نمادها") {
+                    withAnimation { showWatchlist.toggle() }
                 }
-                .font(.caption)
-
-                if showWatchlist {
-                HStack(spacing: 8) {
-                    TextField("نماد دلخواه (مثلاً SOLUSDT یا AAPL)", text: $customSymbol)
-                        .textInputAutocapitalization(.characters)
-                        .autocorrectionDisabled()
-                        .textFieldStyle(.roundedBorder)
-                        .environment(\.layoutDirection, .leftToRight)
-                        .onSubmit(applyCustomSymbol)
-                    Button("افزودن", action: applyCustomSymbol)
-                        .buttonStyle(.borderedProminent)
-                        .disabled(customSymbol.trimmingCharacters(in: .whitespaces).isEmpty)
-                }
-
-                // Symbol chips
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(symbolOptions, id: \.self) { sym in
+                Spacer()
+                if !positionSignals.isEmpty {
+                    Menu("پوزیشن سیگنال‌ها", systemImage: "chart.line.uptrend.xyaxis") {
+                        ForEach(positionSignals) { signal in
                             Button {
-                                if editingWatchlist {
-                                    watchlistData = symbolOptions.filter { $0 != sym }.joined(separator: ",")
-                                } else {
-                                    symbol = sym
-                                }
+                                selectedSignalID = signal.id
+                                symbol = signal.symbol
+                                interval = signal.timeframe
                             } label: {
-                                HStack(spacing: 4) {
-                                    Text(displayName(sym))
-                                    if editingWatchlist { Image(systemName: "minus.circle.fill") }
-                                }
-                                    .font(.system(.caption, design: .monospaced).bold())
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 6)
-                                    .background(symbol == sym ? Color.accentColor : Color.secondary.opacity(0.15))
-                                    .foregroundStyle(symbol == sym ? Color.white : Color.primary)
-                                    .clipShape(Capsule())
+                                Label("\(signal.ticker) · \(signal.tfLabel)", systemImage: signal.isBuy ? "arrow.up.right" : "arrow.down.right")
                             }
-                            .buttonStyle(.plain)
                         }
                     }
                 }
-
+                if showWatchlist {
+                    Button(editingWatchlist ? "پایان" : "ویرایش") { editingWatchlist.toggle() }
                 }
+            }
+            .font(.caption)
 
-                // Timeframe picker
-                Picker("تایم‌فریم", selection: $interval) {
-                    ForEach(intervals, id: \.id) { item in
-                        Text(item.label).tag(item.id)
+            if showWatchlist {
+            HStack(spacing: 8) {
+                TextField("نماد دلخواه (مثلاً SOLUSDT یا AAPL)", text: $customSymbol)
+                    .textInputAutocapitalization(.characters)
+                    .autocorrectionDisabled()
+                    .textFieldStyle(.roundedBorder)
+                    .environment(\.layoutDirection, .leftToRight)
+                    .onSubmit(applyCustomSymbol)
+                Button("افزودن", action: applyCustomSymbol)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(customSymbol.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+
+            // Symbol chips
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(symbolOptions, id: \.self) { sym in
+                        Button {
+                            if editingWatchlist {
+                                watchlistData = symbolOptions.filter { $0 != sym }.joined(separator: ",")
+                            } else {
+                                symbol = sym
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(displayName(sym))
+                                if editingWatchlist { Image(systemName: "minus.circle.fill") }
+                            }
+                                .font(.system(.caption, design: .monospaced).bold())
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(symbol == sym ? Color.accentColor : Color.secondary.opacity(0.15))
+                                .foregroundStyle(symbol == sym ? Color.white : Color.primary)
+                                .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
                     }
                 }
-                .pickerStyle(.segmented)
-
-                LiveChartPanel(
-                    baseURL: vm.cleanedBaseURL,
-                    symbol: symbol,
-                    interval: interval,
-                    overlay: activeSignal?.chartOverlay,
-                    fixedHeight: nil,
-                    isActive: isActive
-                )
-
-                Text(activeSignal != nil
-                     ? "ناحیه رنگی = OTE سیگنال فعال · خطوط زرد = فیبو ۰.۶۱۸ و ۰.۷۸۶"
-                     : "با دو انگشت زوم کن و با کشیدن، چارت را جابه‌جا کن")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
             }
-            .padding(.horizontal)
-            .padding(.bottom, 8)
-            .navigationTitle("چارت زنده")
-            .navigationBarTitleDisplayMode(.inline)
+
+            }
+
+            // Timeframe picker
+            Picker("تایم‌فریم", selection: $interval) {
+                ForEach(intervals, id: \.id) { item in
+                    Text(item.label).tag(item.id)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            let signal = activeSignal
+            let trade = tradeStore.trades.first { $0.signalId == signal?.id }
+            let plan = signal.flatMap {
+                try? TradePlan.make(signal: $0, entry: $0.price, ratio: rrRatio, waveBuffer: waveBuffer, priceBuffer: priceBuffer)
+            }
+            let levels = trade.map(TradePositionLevels.init(trade:)) ?? plan.map(TradePositionLevels.init(plan:))
+
+            if let levels {
+                TradePositionLevelsView(levels: levels, reference: signal?.priceFormatted)
+            }
+            LiveChartPanel(
+                baseURL: vm.cleanedBaseURL,
+                symbol: symbol,
+                interval: interval,
+                overlay: signal?.chartOverlay,
+                fixedHeight: nil,
+                isActive: isActive,
+                signal: signal,
+                tradeLevels: levels,
+                registeredTrade: trade
+            )
+
+            Text(activeSignal != nil
+                 ? "ناحیه رنگی = OTE سیگنال فعال · خطوط زرد = فیبو ۰.۶۱۸ و ۰.۷۸۶"
+                 : "با دو انگشت زوم کن و با کشیدن، چارت را جابه‌جا کن")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
         }
-        .environment(\.layoutDirection, .rightToLeft)
+        .padding(.horizontal)
+        .padding(.bottom, 8)
     }
 
     private func applyCustomSymbol() {

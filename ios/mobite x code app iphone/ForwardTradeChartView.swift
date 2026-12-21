@@ -1,40 +1,80 @@
 import SwiftUI
 
-private struct TradeAnalysisImageZoom: View {
+private struct TradeServerChartImage: View {
     let url: URL
-    @Environment(\.dismiss) private var dismiss
-    @State private var scale: CGFloat = 1
-    @State private var baseScale: CGFloat = 1
-    @State private var offset: CGSize = .zero
-    @State private var baseOffset: CGSize = .zero
+    let title: String
+
+    @State private var image: UIImage?
+    @State private var loadedURL: URL?
+    @State private var errorMessage: String?
+    @Binding var showWideChart: Bool
+    @State private var showFullscreen = false
+    @State private var retryCount = 0
+
+    private var imageURL: URL {
+        guard showWideChart, var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return url
+        }
+        var items = components.queryItems ?? []
+        items.removeAll { $0.name == "zoom" }
+        items.append(URLQueryItem(name: "zoom", value: "out"))
+        components.queryItems = items
+        return components.url ?? url
+    }
 
     var body: some View {
-        NavigationStack {
-            GeometryReader { geometry in
-                AsyncImage(url: url) { image in
-                    image.resizable().scaledToFit()
-                        .frame(width: geometry.size.width, height: geometry.size.height)
-                        .scaleEffect(scale)
-                        .offset(offset)
-                        .gesture(MagnifyGesture().onChanged { value in
-                            scale = min(max(baseScale * value.magnification, 1), 5)
-                        }.onEnded { _ in
-                            baseScale = scale
-                            if scale <= 1 { offset = .zero; baseOffset = .zero }
-                        })
-                        .simultaneousGesture(DragGesture().onChanged { value in
-                            guard scale > 1 else { return }
-                            offset = CGSize(width: baseOffset.width + value.translation.width,
-                                            height: baseOffset.height + value.translation.height)
-                        }.onEnded { _ in baseOffset = offset })
-                } placeholder: {
-                    ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+        VStack(alignment: .leading, spacing: 8) {
+            Text("تصویر تحلیل سرور").font(.headline)
+            if let image, loadedURL == imageURL {
+                Button {
+                    showFullscreen = true
+                } label: {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFit()
+                        .clipShape(.rect(cornerRadius: 12))
                 }
-                .clipped()
+                .buttonStyle(.plain)
+                .accessibilityLabel("نمایش تمام‌صفحهٔ تصویر تحلیل")
+            } else if let errorMessage {
+                Text(errorMessage).foregroundStyle(.secondary)
+                Button("تلاش دوباره") { retryCount += 1 }
+            } else {
+                ProgressView("در حال دریافت تصویر تحلیل…")
+                    .frame(maxWidth: .infinity, minHeight: 160)
             }
-            .navigationTitle("تصویر تحلیل سرور")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("بستن") { dismiss() } } }
+
+            Button {
+                showWideChart.toggle()
+            } label: {
+                Label(showWideChart ? "نمای معمولی" : "نمای بازتر", systemImage: "minus.magnifyingglass")
+            }
+            .buttonStyle(.bordered)
+
+            Text("این تصویر از سرور دریافت می‌شود و ممکن است مربوط به وضعیت فعلی سیگنال باشد.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .task(id: "\(imageURL.absoluteString)|\(retryCount)") {
+            let requestedURL = imageURL
+            image = nil
+            loadedURL = nil
+            errorMessage = nil
+            do {
+                let result = try await SignalChartCache.shared.image(for: requestedURL, requireWide: showWideChart)
+                guard !Task.isCancelled, requestedURL == imageURL else { return }
+                image = result
+                loadedURL = requestedURL
+            } catch {
+                guard !Task.isCancelled, requestedURL == imageURL else { return }
+                errorMessage = (error as? SignalChartCache.ImageError)?.errorDescription
+                    ?? String(localized: "تصویر این سیگنال از سرور در دسترس نیست.")
+            }
+        }
+        .fullScreenCover(isPresented: $showFullscreen) {
+            if let image {
+                FullscreenChartSheet(title: title, image: image)
+            }
         }
     }
 }
@@ -47,12 +87,17 @@ struct ForwardTradeChartView: View {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var feed = CandleFeed()
     @StateObject private var verificationFeed = CandleFeed()
-    @State private var focus = TimeFocus.entry
+    @State private var focus = TimeFocus.live
+    @State private var showTradePosition = true
+    @State private var cachedOutcomeCandles: [Candle] = []
+    @State private var fullscreenOutcome: UIImage?
+    @State private var showWideChart = false
     @State private var showFiveMinute = false
-    @State private var showAnalysisImage = false
-
+    @State private var frozenAnalysis: SignalAnalysisResponse?
+    @State private var liveAnalysis: SignalAnalysisResponse?
+    @State private var analysisLoadFinished = false
     private enum TimeFocus: Hashable {
-        case entry, result
+        case live, entry, result
     }
 
     private var trade: ConfirmedTrade? {
@@ -62,35 +107,73 @@ struct ForwardTradeChartView: View {
     var body: some View {
         Group {
             if let trade {
-                let interval = showFiveMinute ? "5m" : supportedInterval(trade.timeframe)
+                let interval = focus == .result && showFiveMinute ? "5m" : supportedInterval(trade.timeframe)
                 let position = position(for: trade, interval: interval)
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
                         tradeHeader(trade)
-                        serverAnalysisImage(trade)
-                        if position.exitTime != nil {
-                            Picker("زمان چارت", selection: $focus) {
-                                Text("ورود به معامله").tag(TimeFocus.entry)
-                                Text("نتیجهٔ معامله").tag(TimeFocus.result)
-                            }
-                            .pickerStyle(.segmented)
+                        Text("چارت معامله").font(.headline)
+                        Picker("زمان چارت", selection: $focus) {
+                            if trade.status == .open { Text("زنده").tag(TimeFocus.live) }
+                            Text("ورود").tag(TimeFocus.entry)
+                            if position.exitTime != nil { Text("نتیجه").tag(TimeFocus.result) }
                         }
-                        if supportedInterval(trade.timeframe) != "5m" {
+                        .pickerStyle(.segmented)
+                        if focus == .result, supportedInterval(trade.timeframe) != "5m" {
                             Toggle("نمایش کندل‌های ۵ دقیقه‌ای برای بررسی نتیجه", isOn: $showFiveMinute)
                         }
+                        Toggle(isOn: $showTradePosition) {
+                            Label("ابزار سود و ریسک معامله", systemImage: "slider.horizontal.3")
+                        }
                         chart(trade: trade, interval: interval, position: position)
+                        if showTradePosition { tradeLevels(trade) }
+                        if focus == .result, trade.status != .open {
+                            tradeResult(trade)
+                        }
+                        if let url = analysisURL(for: trade) {
+                            DisclosureGroup("تصویر تحلیل سرور") {
+                                TradeServerChartImage(
+                                    url: url, title: "\(trade.ticker) · \(trade.tfLabel)", showWideChart: $showWideChart
+                                )
+                            }
+                        }
                         outcomeDetails(trade)
                     }
                     .padding()
                 }
-                .refreshable { await loadCandles(trade, interval: interval) }
-                .task(id: "\(tradeID)|\(baseURL)|\(interval)|\(scenePhase == .active)|\(trade.serverStatus ?? "")") {
+                .onChange(of: interval) {
+                    feed.reset()
+                }
+                .onChange(of: trade.status, initial: true) {
+                    if trade.status != .open, focus == .live {
+                        focus = .entry
+                    }
+                }
+                .onChange(of: position.exitTime) {
+                    if position.exitTime == nil, focus == .result {
+                        focus = .entry
+                    }
+                }
+                .task(id: trade.serverCandleAt) {
+                    cachedOutcomeCandles = readOutcomeCandles(trade)
+                    cacheOutcomeCandles(trade)
+                }
+                .onChange(of: verificationFeed.candles) {
+                    cacheOutcomeCandles(trade)
+                }
+                .refreshable {
+                    await store.refresh()
+                    await loadCandles(trade, interval: interval)
+                    if frozenAnalysis == nil { await loadAnalysis() }
+                }
+                .task(id: "\(tradeID)|\(baseURL)") { await loadAnalysis() }
+                .task(id: "\(tradeID)|\(baseURL)|\(interval)|\(focus)|\(showWideChart)|\(scenePhase == .active)|\(trade.status)|\(trade.serverStatus ?? "")") {
                     guard scenePhase == .active else { return }
                     await loadCandles(trade, interval: interval)
-                    while !Task.isCancelled && trade.status == .open && trade.serverStatus != "unresolved" {
+                    while !Task.isCancelled {
                         do { try await Task.sleep(for: .seconds(30)) }
                         catch { return }
-                        await loadCandles(trade, interval: interval)
+                        await loadCandles(trade, interval: interval, refreshVerification: trade.status == .open)
                     }
                 }
             } else {
@@ -99,9 +182,12 @@ struct ForwardTradeChartView: View {
         }
         .navigationTitle("چارت معامله")
         .navigationBarTitleDisplayMode(.inline)
-        .sheet(isPresented: $showAnalysisImage) {
-            if let trade, let url = analysisURL(for: trade) {
-                TradeAnalysisImageZoom(url: url)
+        .fullScreenCover(isPresented: Binding(
+            get: { fullscreenOutcome != nil },
+            set: { if !$0 { fullscreenOutcome = nil } }
+        )) {
+            if let fullscreenOutcome {
+                FullscreenChartSheet(title: String(localized: "تصویر نتیجهٔ معامله"), image: fullscreenOutcome)
             }
         }
     }
@@ -113,31 +199,6 @@ struct ForwardTradeChartView: View {
         let prefix = components.percentEncodedPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         components.percentEncodedPath = (prefix.isEmpty ? "" : "/" + prefix) + "/api/signals/" + encoded + "/chart.png"
         return components.url
-    }
-
-    private func serverAnalysisImage(_ trade: ConfirmedTrade) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("تصویر تحلیل سرور").font(.headline)
-            if let url = analysisURL(for: trade) {
-                AsyncImage(url: url) { phase in
-                    switch phase {
-                    case .empty:
-                        ProgressView("در حال دریافت تصویر تحلیل…").frame(maxWidth: .infinity, minHeight: 160)
-                    case .success(let image):
-                        image.resizable().scaledToFit()
-                            .clipShape(.rect(cornerRadius: 12))
-                            .contentShape(Rectangle())
-                            .onTapGesture { showAnalysisImage = true }
-                    case .failure:
-                        Text("تصویر این سیگنال از سرور در دسترس نیست.").foregroundStyle(.secondary)
-                    @unknown default:
-                        EmptyView()
-                    }
-                }
-                Text("این تصویر از سرور دریافت می‌شود و ممکن است مربوط به وضعیت فعلی سیگنال باشد.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-        }
     }
 
     private func tradeHeader(_ trade: ConfirmedTrade) -> some View {
@@ -186,30 +247,105 @@ struct ForwardTradeChartView: View {
         }
     }
 
+    private func loadAnalysis() async {
+        analysisLoadFinished = false
+        frozenAnalysis = try? await SignalAnalysisService.loadFrozen(baseURL: baseURL, signalID: tradeID)
+        analysisLoadFinished = true
+    }
+
+    /// Frozen analysis is used only when it describes this exact trade's market and timeframe.
+    private func matchedAnalysis(for trade: ConfirmedTrade) -> SignalAnalysisResponse? {
+        guard let frozenAnalysis, frozenAnalysis.signal.signalId == trade.signalId,
+              frozenAnalysis.signal.symbol == trade.symbol,
+              frozenAnalysis.signal.timeframe == trade.timeframe else { return nil }
+        return frozenAnalysis
+    }
+
+    private func analysisCaption(_ trade: ConfirmedTrade) -> some View {
+        Group {
+            if let analysis = matchedAnalysis(for: trade) {
+                if let confirmed = analysis.confirmedAtMs {
+                    Text("تحلیل سرور در لحظهٔ تأیید (\(Date(timeIntervalSince1970: confirmed / 1000), format: .dateTime.month().day().hour().minute())) روی چارت رسم شده است.")
+                } else {
+                    Text("تحلیل ثبت‌شدهٔ سرور در لحظهٔ تأیید روی چارت رسم شده است.")
+                }
+            } else if analysisLoadFinished {
+                Text("تحلیل لحظهٔ تأیید این سیگنال از سرور در دسترس نیست؛ فقط ورود، حد ضرر و تارگت نمایش داده می‌شود.")
+            } else {
+                Text("در حال دریافت تحلیل سرور…")
+            }
+        }
+        .font(.caption).foregroundStyle(.secondary)
+    }
+
     private func chart(trade: ConfirmedTrade, interval: String, position: ForwardChartPosition) -> some View {
-        let time = focus == .result ? position.exitTime ?? position.entryTime : position.entryTime
-        let candles = feed.candles
+        let time: TimeInterval? = switch focus {
+        case .live: nil
+        case .entry: position.entryTime
+        case .result: position.exitTime ?? position.entryTime
+        }
+        let chartFeed = interval == "5m" ? verificationFeed : feed
+        let hasExitInFeed = position.exitTime.map { position.candleIndex(at: $0, in: chartFeed.candles) != nil } ?? false
+        let resultCandles = focus == .result && interval == "5m" && !hasExitInFeed ? outcomeCandles(for: trade) : []
+        let candles = resultCandles.count >= 2 ? resultCandles : chartFeed.candles
 
         return VStack(alignment: .leading, spacing: 8) {
             if candles.count >= 2 {
-                CandleChartCanvas(candles: candles, interval: interval, symbol: trade.symbol, position: position, focusTime: time)
-                    .id("\(interval)|\(focus)")
-                    .environment(\.layoutDirection, .leftToRight)
-                    .frame(height: 340)
-                    .background(ChartPalette.background)
-                    .clipShape(.rect(cornerRadius: 12))
+                let liveSignal = focus == .live ? matchedLiveAnalysis(for: trade)?.signal : nil
+                let signal = interval == supportedInterval(trade.timeframe)
+                    ? liveSignal ?? matchedAnalysis(for: trade)?.signal : nil
+                let geometry = signal?.geometry
+                let entryWindow = geometry?.viewport
+                let snapshotEndTime: Double? = switch focus {
+                case .live: nil
+                case .entry: entryWindow?.toTime
+                case .result:
+                    if let entryWindow, let exit = position.exitTime,
+                       exit >= entryWindow.fromTime, exit < entryWindow.toTime + position.candleDuration {
+                        entryWindow.toTime
+                    } else {
+                        nil
+                    }
+                }
+                let chartPosition = position.withEntryFrame(focus == .entry || snapshotEndTime != nil)
+                CandleChartCanvas(
+                    candles: candles,
+                    interval: interval,
+                    symbol: trade.symbol,
+                    position: showTradePosition ? chartPosition : nil,
+                    focusTime: time,
+                    analysis: geometry,
+                    drawingContext: trade.signalId,
+                    snapshotEndTime: snapshotEndTime,
+                    wideServerViewport: showWideChart,
+                    serverHeader: ServerTradeChartHeader(
+                        ticker: signal?.ticker ?? trade.ticker,
+                        timeframe: signal?.tfLabel ?? chartIntervalLabel(interval),
+                        priceReference: trade.priceReference,
+                        label: signal?.label ?? trade.label,
+                        direction: trade.direction,
+                        analysis: geometry
+                    ),
+                    latestCandles: resultCandles.count >= 2 ? chartFeed.candles : nil
+                )
+                .id("\(interval)|\(focus)|\(showWideChart)")
+                .environment(\.layoutDirection, .leftToRight)
+                .clipShape(.rect(cornerRadius: 12))
+                if signal != nil, liveSignal == nil, interval == supportedInterval(trade.timeframe) {
+                    analysisCaption(trade)
+                }
 
-                if position.candleIndex(at: time, in: candles) == nil {
-                    Text("کندل این زمان در تاریخچهٔ در دسترس نیست. خطوط قیمت از ژورنال معامله خوانده شده‌اند.")
+                if let time, position.candleIndex(at: time, in: candles) == nil {
+                    Text("کندل این زمان در تاریخچهٔ در دسترس نیست.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-                if feed.errorMessage != nil {
+                if chartFeed.errorMessage != nil {
                     Text("به‌روزرسانی کندل‌ها ناموفق بود.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-            } else if feed.errorMessage != nil {
+            } else if chartFeed.errorMessage != nil {
                 ContentUnavailableView {
                     Label("کندل‌های چارت در دسترس نیستند", systemImage: "chart.xyaxis.line")
                 } actions: {
@@ -226,7 +362,7 @@ struct ForwardTradeChartView: View {
 
     private func isOutcomeVerified(_ trade: ConfirmedTrade) -> Bool {
         guard trade.status != .open, let time = trade.serverCandleAt?.timeIntervalSince1970,
-              let candle = verificationFeed.candles.first(where: { abs($0.time - time) < 1 }),
+              let candle = outcomeCandles(for: trade).first(where: { abs($0.time - time) < 1 }),
               time >= trade.confirmedAt.timeIntervalSince1970 else { return false }
         let targetHit = trade.direction == "bullish" ? candle.high >= trade.takeProfit : candle.low <= trade.takeProfit
         let stopHit = trade.direction == "bullish" ? candle.low <= trade.stopLoss : candle.high >= trade.stopLoss
@@ -238,8 +374,20 @@ struct ForwardTradeChartView: View {
         VStack(alignment: .leading, spacing: 8) {
             Text("دلیل سیگنال").font(.headline)
             Text(trade.label)
-            Text("جزئیات کامل دلیل تولید سیگنال در این معامله ذخیره نشده است.")
-                .font(.caption).foregroundStyle(.secondary)
+            if let analysis = matchedAnalysis(for: trade) {
+                if let reason = analysis.witness?.reasonFa, !reason.isEmpty {
+                    Text(reason)
+                }
+                if let summary = analysis.signal.confluenceSummary?.marketSummaryFa, !summary.isEmpty {
+                    Text(summary)
+                }
+                if let note = analysis.signal.confluenceSummary?.noteFa, !note.isEmpty {
+                    Text(note).font(.caption).foregroundStyle(.secondary)
+                }
+            } else {
+                Text("جزئیات کامل دلیل تولید سیگنال در این معامله ذخیره نشده است.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             if trade.status != .open {
                 Text("نتیجه ثبت‌شده توسط سرور").font(.headline)
                 if isOutcomeVerified(trade) {
@@ -250,8 +398,8 @@ struct ForwardTradeChartView: View {
                     Text("برخورد با داده‌های موجود تأیید نشد؛ نتیجه را بررسی کنید.")
                         .foregroundStyle(.orange)
                 }
-            } else if let reason = trade.serverReason, !reason.isEmpty {
-                Text("دلیل ثبت‌شده: \(reason)")
+            } else if trade.serverStatus == "unresolved" {
+                Text(trade.unresolvedExplanation)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -266,8 +414,16 @@ struct ForwardTradeChartView: View {
             level("تارگت", color: ChartPalette.up, price: trade.takeProfit, reference: trade.priceReference)
             Divider()
             LabeledContent("نسبت سود به ریسک") {
-                Text(trade.rrRatio, format: .number.precision(.fractionLength(0...2)))
+                Text("1 : \(trade.rrRatio, format: .number.precision(.fractionLength(0...2)))")
                     .monospacedDigit()
+                    .environment(\.layoutDirection, .leftToRight)
+            }
+            if trade.entryPrice > 0 {
+                LabeledContent("ریسک قیمت تا حد ضرر") {
+                    Text(abs(trade.entryPrice - trade.stopLoss) / trade.entryPrice,
+                         format: .percent.precision(.fractionLength(0...2)))
+                        .monospacedDigit()
+                }
             }
         }
         .padding(14)
@@ -290,13 +446,97 @@ struct ForwardTradeChartView: View {
         }
     }
 
-    private func candles(near time: TimeInterval) -> [Candle] {
-        let data = feed.candles
-        guard !data.isEmpty else { return [] }
-        let pivot = data.lastIndex(where: { $0.time <= time }) ?? data.startIndex
-        let count = 66
-        let start = min(max(0, pivot - 30), max(0, data.count - count))
-        return Array(data[start..<min(start + count, data.count)])
+    private func tradeResult(_ trade: ConfirmedTrade) -> some View {
+        let candles = outcomeCandles(for: trade)
+        let result = trade.status == .target ? trade.rrRatio : -1
+        return VStack(alignment: .leading, spacing: 8) {
+            LabeledContent {
+                Text("\(result, format: .number.precision(.fractionLength(0...2))) R")
+                    .monospacedDigit()
+                    .environment(\.layoutDirection, .leftToRight)
+            } label: {
+                if trade.status == .target {
+                    Label("تارگت ثبت شد", systemImage: "checkmark.circle")
+                } else {
+                    Label("حد ضرر ثبت شد", systemImage: "exclamationmark.circle")
+                }
+            }
+            .font(.headline)
+            .foregroundStyle(trade.status == .target ? ChartPalette.up : ChartPalette.down)
+
+            if let date = trade.serverCandleAt {
+                Text("کندل پنج‌دقیقه‌ای برخورد: \(date, format: .dateTime.month().day().hour().minute())")
+                    .font(.caption)
+            }
+
+            if candles.count >= 2 {
+                let plot = TradeOutcomePlot(candles: candles, position: position(for: trade, interval: "5m"),
+                                            priceReference: trade.priceReference)
+                Button {
+                    let renderer = ImageRenderer(content: VStack(spacing: 0) {
+                        Text("\(trade.ticker) · \(trade.status == .target ? "TP" : "SL") · \(result, format: .number.precision(.fractionLength(0...2))) R")
+                            .font(.headline)
+                            .foregroundStyle(.black)
+                            .padding(.top, 12)
+                        plot
+                        TradePositionLevelsView(levels: TradePositionLevels(trade: trade), reference: trade.priceReference)
+                            .padding(12)
+                    }
+                    .frame(width: 540)
+                    .background(.white)
+                    .environment(\.colorScheme, .light)
+                    .environment(\.layoutDirection, .rightToLeft))
+                    renderer.scale = 2
+                    fullscreenOutcome = renderer.uiImage
+                } label: {
+                    plot.clipShape(.rect(cornerRadius: 10))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("باز کردن تصویر نتیجهٔ معامله")
+            } else if trade.serverCandleAt == nil {
+                Text("زمان کندل نتیجه در ژورنال موجود نیست.")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if verificationFeed.candles.isEmpty, verificationFeed.errorMessage == nil {
+                ProgressView("در حال دریافت کندل نتیجه…").font(.caption)
+            } else {
+                Text("تصویر نتیجه فعلاً در دسترس نیست. کندل‌های این زمان دریافت نشدند.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .padding(12)
+        .background(.secondary.opacity(0.08), in: .rect(cornerRadius: 12))
+    }
+
+    private func outcomeCandles(for trade: ConfirmedTrade) -> [Candle] {
+        guard trade.status != .open, let time = trade.serverCandleAt?.timeIntervalSince1970 else { return [] }
+        let candles = verificationFeed.candles
+        if let index = candles.firstIndex(where: { $0.time == time }) {
+            return Array(candles[max(0, index - 24)..<min(candles.count, index + 5)])
+        }
+        guard cachedOutcomeCandles.contains(where: { $0.time == time }) else { return [] }
+        return cachedOutcomeCandles
+    }
+
+    private func outcomeCacheURL(_ trade: ConfirmedTrade) -> URL? {
+        guard trade.status != .open, let date = trade.serverCandleAt,
+              let id = "\(trade.signalId)|\(trade.confirmedAt.timeIntervalSince1970)|\(date.timeIntervalSince1970)"
+                .addingPercentEncoding(withAllowedCharacters: .alphanumerics) else { return nil }
+        return URL.cachesDirectory.appending(path: "TradeOutcomeCandles", directoryHint: .isDirectory)
+            .appending(path: id + ".json")
+    }
+
+    private func readOutcomeCandles(_ trade: ConfirmedTrade) -> [Candle] {
+        guard let url = outcomeCacheURL(trade), let data = try? Data(contentsOf: url) else { return [] }
+        return (try? JSONDecoder().decode([Candle].self, from: data)) ?? []
+    }
+
+    private func cacheOutcomeCandles(_ trade: ConfirmedTrade) {
+        let candles = outcomeCandles(for: trade)
+        guard candles.count >= 2, candles != cachedOutcomeCandles,
+              let url = outcomeCacheURL(trade), let data = try? JSONEncoder().encode(candles) else { return }
+        cachedOutcomeCandles = candles
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? data.write(to: url, options: .atomic)
     }
 
     private func supportedInterval(_ timeframe: String) -> String {
@@ -324,13 +564,43 @@ struct ForwardTradeChartView: View {
             target: trade.takeProfit,
             exitTime: trade.serverCandleAt?.timeIntervalSince1970,
             exitPrice: isOutcomeVerified(trade) ? exitPrice : nil,
-            candleDuration: duration
+            candleDuration: duration,
+            reportedExitPrice: exitPrice,
+            keepsEntryFrame: focus == .entry
         )
     }
 
-    private func loadCandles(_ trade: ConfirmedTrade, interval: String) async {
-        async let chartLoad: Void = feed.load(baseURL: baseURL, symbol: trade.symbol, interval: interval, includeHistory: true)
-        async let checkLoad: Void = verificationFeed.load(baseURL: baseURL, symbol: trade.symbol, interval: "5m", includeHistory: true)
-        _ = await (chartLoad, checkLoad)
+    private func matchedLiveAnalysis(for trade: ConfirmedTrade) -> SignalAnalysisResponse? {
+        guard let liveAnalysis,
+              liveAnalysis.signal.signalId == trade.signalId,
+              liveAnalysis.signal.symbol == trade.symbol,
+              liveAnalysis.signal.timeframe == trade.timeframe,
+              (liveAnalysis.signal.geometry?.viewport?.zoom == "out") == showWideChart else { return nil }
+        if let zone = matchedAnalysis(for: trade)?.signal.stableZoneId,
+           liveAnalysis.signal.stableZoneId != zone { return nil }
+        return liveAnalysis
+    }
+
+    private func loadLiveAnalysis(_ trade: ConfirmedTrade, interval: String) async {
+        guard focus == .live, interval == supportedInterval(trade.timeframe) else { return }
+        let analysis = try? await SignalAnalysisService.loadLive(
+            baseURL: baseURL, signalID: trade.signalId, symbol: trade.symbol, timeframe: trade.timeframe, wide: showWideChart
+        )
+        guard !Task.isCancelled else { return }
+        liveAnalysis = analysis
+    }
+
+    private func loadCandles(_ trade: ConfirmedTrade, interval: String, refreshVerification: Bool = true) async {
+        async let analysisLoad: Void = loadLiveAnalysis(trade, interval: interval)
+        if interval == "5m" {
+            await verificationFeed.load(baseURL: baseURL, symbol: trade.symbol, interval: interval, includeHistory: true)
+        } else {
+            async let chartLoad: Void = feed.load(baseURL: baseURL, symbol: trade.symbol, interval: interval, includeHistory: true)
+            if refreshVerification {
+                await verificationFeed.load(baseURL: baseURL, symbol: trade.symbol, interval: "5m", includeHistory: true)
+            }
+            await chartLoad
+        }
+        await analysisLoad
     }
 }

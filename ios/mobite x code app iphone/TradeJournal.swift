@@ -99,6 +99,15 @@ struct ConfirmedTrade: Identifiable, Codable, Equatable {
     var serverStatus: String? = nil
     var serverReason: String? = nil
     var serverCandleAt: Date? = nil
+
+    var unresolvedExplanation: LocalizedStringResource {
+        switch serverReason {
+        case "confirmation_candle": "یکی از سطوح داخل کندل تأیید دیده شد. زمان برخورد نسبت به ورود مشخص نیست."
+        case "both_levels": "حد ضرر و تارگت هر دو در یک کندل دیده شدند. ترتیب برخورد مشخص نیست."
+        case "missing_candle": "تاریخچهٔ پنج‌دقیقه‌ای این معامله کامل نیست."
+        default: "نتیجهٔ معامله نیاز به بررسی دارد."
+        }
+    }
     var serverUpdatedAt: Int64? = nil
 }
 
@@ -220,6 +229,70 @@ final class TradeStore: ObservableObject {
         trade.serverCandleAt = record.outcomeCandle.map { Date(timeIntervalSince1970: Double($0) / 1000) }
         trade.status = TradeStatus(rawValue: record.status) ?? .open
         return trade
+    }
+}
+
+struct TradePositionLevels {
+    let entry: Double
+    let stop: Double
+    let target: Double
+    let ratio: Double
+
+    init(plan: TradePlan) {
+        entry = plan.entryPrice
+        stop = plan.stopLoss
+        target = plan.takeProfit
+        ratio = plan.rrRatio
+    }
+
+    init(trade: ConfirmedTrade) {
+        entry = trade.entryPrice
+        stop = trade.stopLoss
+        target = trade.takeProfit
+        ratio = trade.rrRatio
+    }
+
+    var isLong: Bool { target > entry }
+}
+
+struct TradePositionLevelsView: View {
+    let levels: TradePositionLevels
+    let reference: String?
+
+    var body: some View {
+        VStack(spacing: 6) {
+            HStack {
+                if levels.isLong {
+                    Label("لانگ", systemImage: "arrow.up.right").foregroundStyle(ChartPalette.up)
+                } else {
+                    Label("شورت", systemImage: "arrow.down.right").foregroundStyle(ChartPalette.down)
+                }
+                Spacer()
+                Text("R:R 1 : \(levels.ratio, format: .number.precision(.fractionLength(0...2)))")
+                    .environment(\.layoutDirection, .leftToRight)
+            }
+            .fontWeight(.semibold)
+
+            HStack(spacing: 8) {
+                level("ورود", price: levels.entry, color: .primary)
+                level("حد ضرر", price: levels.stop, color: ChartPalette.down)
+                level("تارگت", price: levels.target, color: ChartPalette.up)
+            }
+        }
+        .font(.caption)
+        .monospacedDigit()
+        .padding(10)
+        .background(.secondary.opacity(0.08), in: .rect(cornerRadius: 10))
+    }
+
+    private func level(_ title: LocalizedStringKey, price: Double, color: Color) -> some View {
+        VStack(spacing: 2) {
+            Text(title).foregroundStyle(.secondary)
+            Text(PriceFormatterHelper.format(price, reference: reference))
+                .foregroundStyle(color)
+                .environment(\.layoutDirection, .leftToRight)
+        }
+        .frame(maxWidth: .infinity)
     }
 }
 
@@ -482,7 +555,7 @@ struct TradesJournalView: View {
         NavigationLink(value: TradeChartRoute(id: trade.signalId)) {
             tradeSummary(trade)
         }
-        .accessibilityHint("چارت معامله را باز می‌کند")
+        .accessibilityHint(trade.status == .open ? "چارت معامله را باز می‌کند" : "نتیجه و چارت معامله را باز می‌کند")
         .swipeActions(edge: .trailing) {
             Button("حذف", role: .destructive) { tradeToDelete = trade }
         }
@@ -498,7 +571,9 @@ struct TradesJournalView: View {
                     .font(.caption)
             }
             Text(trade.label).font(.caption).foregroundStyle(.secondary)
-            if trade.serverStatus == "unresolved" { Text("ترتیب برخورد یا تاریخچه مشخص نیست.") .font(.caption).foregroundStyle(.orange) }
+            if trade.serverStatus == "unresolved" {
+                Text(trade.unresolvedExplanation).font(.caption).foregroundStyle(.orange)
+            }
             LabeledContent("جهت", value: trade.direction == "bullish" ? "خرید" : "فروش")
             LabeledContent("نسبت ثبت‌شده", value: "1 : \(trade.rrRatio.formatted(.number.precision(.fractionLength(0...2))))")
             LabeledContent("ورود", value: PriceFormatterHelper.format(trade.entryPrice, reference: trade.priceReference))
