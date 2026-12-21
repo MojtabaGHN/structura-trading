@@ -5,7 +5,7 @@
 ## ۱. لینک‌ها و مسیرهای مهم
 - **سرور پابلیش‌شده AI Studio (فعال و عمومی):** `https://remix-remix-structura-6724.ai.studio`
 - **ادیتور AI Studio:** `https://ai.studio/apps/dcb948cf-df80-4b8b-973a-593591a42e6e`
-- **مخزن گیت‌هاب:** `https://github.com/MojtabaGHN/xcoodok` (شاخه `main`)
+- **مخزن گیت‌هاب:** `https://github.com/MojtabaGHN/structura-trading` (شاخه `main`)
 - **پروژه Xcode (داخل همین ریپو):** `ios/mobite x code app iphone.xcodeproj`
 - **فایل اصلی SwiftUI:** `ios/mobite x code app iphone/ContentView.swift`
 
@@ -29,7 +29,7 @@
 ## ۴. راهنمای ادامه کار در خانه
 1. روی مک خانه پروژه را بگیرید:
    ```bash
-   git clone https://github.com/MojtabaGHN/xcoodok.git
+   git clone https://github.com/MojtabaGHN/structura-trading.git
    ```
    (یا اگر قبلاً کلون شده: `git pull`)
 2. فایل `ios/mobite x code app iphone.xcodeproj` را در Xcode باز کرده و `Cmd + R` بزنید.

@@ -1,5 +1,14 @@
 # Structura iOS App — Project & Chat Handoff
 
+## نام جدید مخزن
+
+نام مخزن گیت‌هاب `structura-trading` است. اگر روی مک دیگری قبلاً نسخهٔ `xcoodok` را گرفته‌اید، داخل همان پوشهٔ پروژه دستورهای زیر را اجرا کنید؛ نیازی به حذف یا دانلود دوبارهٔ پروژه نیست:
+
+```bash
+git remote set-url origin https://github.com/MojtabaGHN/structura-trading.git
+git pull --ff-only origin main
+```
+
 ## وضعیت جدید فوروارد تست و ادامه در خانه
 
 - اپ iOS نسخهٔ 1.2، بیلد 3 است. تب فوروارد تست، کارت محاسبهٔ معامله، ذخیرهٔ محلی، خروجی CSV و تنظیم آدرس مستقل سرور فوروارد دارد. تأییدها معاملهٔ آزمایشی‌اند و هیچ سفارش واقعی به صرافی ارسال نمی‌شود.
@@ -18,7 +27,7 @@
 ## ۱. لینک‌ها و مسیرهای مهم
 - **سرور پابلیش‌شده AI Studio (فعال و عمومی):** `https://remix-remix-structura-6724.ai.studio`
 - **ادیتور AI Studio:** `https://ai.studio/apps/dcb948cf-df80-4b8b-973a-593591a42e6e`
-- **مخزن گیت‌هاب:** `https://github.com/MojtabaGHN/xcoodok` (شاخه `main`)
+- **مخزن گیت‌هاب:** `https://github.com/MojtabaGHN/structura-trading` (شاخه `main`)
 - **پروژه Xcode (داخل همین ریپو):** `ios/mobite x code app iphone.xcodeproj`
 - **فایل اصلی SwiftUI:** `ios/mobite x code app iphone/ContentView.swift`
 - **آیکون برنامه:** `ios/mobite x code app iphone/Assets.xcassets/App Icon.appiconset/` (در تنظیمات Xcode نام ست آیکون با فاصله و به صورت `"App Icon"` ثبت شده است — نام پوشه را تغییر ندهید).
@@ -56,6 +65,6 @@
    ```bash
    git pull origin main
    ```
-   (اگر پروژه روی آی‌مک نیست: `git clone https://github.com/MojtabaGHN/xcoodok.git`)
+   (اگر پروژه روی آی‌مک نیست: `git clone https://github.com/MojtabaGHN/structura-trading.git`)
 2. فایل `ios/mobite x code app iphone.xcodeproj` را در Xcode باز کرده و با **`Cmd + R`** روی آیفون اجرا کنید.
 3. در چت جدید دستیار Xcode بنویسید: **«فایل HANDOFF.md را بخوان و از همین‌جا ادامه بده»**.
