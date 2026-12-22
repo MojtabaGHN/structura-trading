@@ -121,11 +121,24 @@ final class CandleFeed: ObservableObject {
         req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
 
         do {
-            let (data, _) = try await URLSession.shared.data(for: req)
+            let (data, response) = try await URLSession.shared.data(for: req)
             if Task.isCancelled { return }
+            guard let http = response as? HTTPURLResponse else {
+                errorMessage = "پاسخ سرور چارت معتبر نیست."
+                return
+            }
+            guard (200...299).contains(http.statusCode) else {
+                errorMessage = "دریافت کندل‌ها ناموفق بود (HTTP \(http.statusCode))."
+                return
+            }
             let decoded = try JSONDecoder().decode(KlinesResponse.self, from: data)
             if let err = decoded.error {
-                errorMessage = "نماد یا تایم‌فریم پشتیبانی نمی‌شود (\(err))"
+                errorMessage = "سرور کندل‌ها را برنگرداند: \(err)"
+                return
+            }
+            guard (decoded.symbol == nil || decoded.symbol?.uppercased() == symbol.uppercased()),
+                  (decoded.interval == nil || decoded.interval == interval) else {
+                errorMessage = "نماد یا تایم‌فریم دادهٔ سرور با چارت مطابقت ندارد."
                 return
             }
             guard let list = decoded.candles, !list.isEmpty else {
@@ -1253,6 +1266,7 @@ struct LiveChartPanel: View {
 
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var feed = CandleFeed()
+    @State private var retryCount = 0
 
     private var position: ForwardChartPosition? {
         guard let tradeLevels, let last = feed.candles.last else { return nil }
@@ -1277,7 +1291,7 @@ struct LiveChartPanel: View {
         VStack(alignment: .leading, spacing: 8) {
             if signal == nil && customServerHeader == nil { header }
             ZStack {
-                if customServerHeader != nil { Color.white } else { ChartPalette.background }
+                ChartPalette.background
                 if feed.candles.count >= 2 {
                     CandleChartCanvas(
                         candles: feed.candles, interval: interval, symbol: symbol, overlay: overlay,
@@ -1300,6 +1314,8 @@ struct LiveChartPanel: View {
                             .multilineTextAlignment(.center)
                             .foregroundStyle(.primary.opacity(0.75))
                             .padding(.horizontal, 16)
+                        Button("تلاش دوباره") { retryCount += 1 }
+                            .buttonStyle(.bordered)
                     }
                 } else {
                     ProgressView("در حال دریافت چارت...")
@@ -1331,7 +1347,7 @@ struct LiveChartPanel: View {
         .onChange(of: "\(baseURL)|\(symbol)|\(interval)", initial: true) {
             feed.reset()
         }
-        .task(id: "\(baseURL)|\(symbol)|\(interval)|\(isActive)|\(scenePhase == .active)") {
+        .task(id: "\(baseURL)|\(symbol)|\(interval)|\(isActive)|\(scenePhase == .active)|\(retryCount)") {
             guard isActive && scenePhase == .active else { return }
             while !Task.isCancelled {
                 let crypto = signal?.category == "crypto" || signal?.category == "crypto_btc"

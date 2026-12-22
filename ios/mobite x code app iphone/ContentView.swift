@@ -1396,6 +1396,12 @@ struct SignalDetailSheet: View {
                     SignalPositionChart(signal: signal, baseURL: vm.cleanedBaseURL, levels: levels, trade: registeredTrade, witness: $pairedAnalysis, isComparing: showChartComparison,
                                         synchronizedVisibleBars: showChartComparison ? $comparisonVisibleBars : nil)
                         .id(signal.id)
+                    if showChartComparison, let pair = pairedSymbol {
+                        PairedSignalChartSheet(baseURL: vm.cleanedBaseURL, pair: pair, timeframe: signal.timeframe,
+                                               mainDirection: signal.direction, witness: pairedAnalysis, compact: true,
+                                               synchronizedVisibleBars: $comparisonVisibleBars)
+                            .chartContent
+                    }
                     if chartImageFailed {
                         VStack(alignment: .leading, spacing: 8) {
                             Label("تصویر تحلیل در دسترس نیست", systemImage: "photo.badge.exclamationmark")
@@ -1452,12 +1458,6 @@ struct SignalDetailSheet: View {
                         .buttonStyle(.bordered)
                         .font(.subheadline)
                         }
-                    }
-                    if showChartComparison, let pair = pairedSymbol {
-                        PairedSignalChartSheet(baseURL: vm.cleanedBaseURL, pair: pair, timeframe: signal.timeframe,
-                                               mainDirection: signal.direction, witness: pairedAnalysis, compact: true,
-                                               synchronizedVisibleBars: $comparisonVisibleBars)
-                            .chartContent
                     }
 
                     if levels == nil, case .failure(let error) = preview {
@@ -1751,7 +1751,7 @@ private struct SignalPositionChart: View {
             }
             LiveChartPanel(
                 baseURL: baseURL, symbol: signal.symbol, interval: signal.timeframe,
-                overlay: nil, fixedHeight: isComparing ? 210 : 300, analysis: analysis,
+                overlay: nil, fixedHeight: 300, analysis: analysis,
                 signal: signal, tradeLevels: levels, registeredTrade: trade,
                 comparisonVisibleBars: isComparing ? 180 : nil,
                 synchronizedVisibleBars: synchronizedVisibleBars
@@ -1819,15 +1819,9 @@ private struct PairedSignalChartSheet: View {
 
     var chartContent: some View {
         VStack(alignment: .leading, spacing: 12) {
-            if verifiedGeometry != nil, let direction = witness?.actualDirection,
-               ["bullish", "bearish"].contains(direction),
-               ["bullish", "bearish"].contains(mainDirection) {
-                Text(direction == mainDirection ? "جهت دو تحلیل همسو است" : "جهت دو تحلیل مخالف است")
-                    .font(.subheadline.weight(.semibold))
-            }
             LiveChartPanel(
                 baseURL: baseURL, symbol: pair, interval: timeframe,
-                overlay: pendingOverlay, fixedHeight: compact ? 210 : 350, analysis: verifiedGeometry,
+                overlay: pendingOverlay, fixedHeight: compact ? 300 : 350, analysis: verifiedGeometry,
                 customServerHeader: ServerTradeChartHeader(
                     ticker: witness?.ticker ?? pair, timeframe: timeframe,
                     priceReference: witness?.priceFormatted,
@@ -1838,6 +1832,12 @@ private struct PairedSignalChartSheet: View {
                 comparisonVisibleBars: compact ? 180 : nil,
                 synchronizedVisibleBars: synchronizedVisibleBars
             )
+            if verifiedGeometry != nil, let direction = witness?.actualDirection,
+               ["bullish", "bearish"].contains(direction),
+               ["bullish", "bearish"].contains(mainDirection) {
+                Text(direction == mainDirection ? "جهت دو تحلیل همسو است" : "جهت دو تحلیل مخالف است")
+                    .font(.subheadline.weight(.semibold))
+            }
             if verifiedGeometry == nil {
                 if pendingOverlay != nil {
                     Text("فقط سطوح ناحیهٔ در انتظار که سرور فرستاده نمایش داده می‌شود؛ خطوط کامل تحلیل دریافت نشده است.")
