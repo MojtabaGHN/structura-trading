@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express from 'express';
+import { createSignalAlertTracker } from './src/engine/signal-alerts.mjs';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -1853,7 +1854,17 @@ function isImpulseFasterAtBar(
   return imp > pb;
 }
 
+// Automatic signal notifications use their own durable at-most-once ledger.
+let signalAlertTracker: ReturnType<typeof createSignalAlertTracker> | null = null;
+if (process.env.SIGNAL_ALERT_DB_PATH) {
+  try {
+    signalAlertTracker = createSignalAlertTracker(process.env.SIGNAL_ALERT_DB_PATH);
+  } catch (error) {
+    console.error('Automatic signal alerts disabled: durable ledger unavailable', error);
+  }
+}
 let autoScanTimer: ReturnType<typeof setInterval> | null = null;
+let lastScanCoverage: { scanAtMs: number; successfulPairs: string[] } | null = null;
 let activeScanPromise: Promise<{
   hits: OteScanHit[];
   scannedPairs: number;
@@ -2504,6 +2515,7 @@ async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
       const trendBySymTf = new Map<string, TrendDirection>();
       const witnessOtesBySymTf = new Map<string, WitnessOteSnapshot[]>();
       const witnessPendingBySymTf = new Map<string, WitnessPendingOte[]>();
+      const successfulScanPairs = new Set<string>();
       let scannedPairs = 0;
       let cursor = 0;
 
@@ -2529,7 +2541,10 @@ async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
             if (pendingOtes.length > 0) {
               witnessPendingBySymTf.set(symTfKey, pendingOtes);
             }
-            if (!analysis.oteZones.length) continue;
+            if (!analysis.oteZones.length) {
+              successfulScanPairs.add(symTfKey);
+              continue;
+            }
 
             const latestIdx = candles.length - 1;
             const latest = candles[latestIdx];
@@ -2660,6 +2675,7 @@ async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
                 priorDeepestLevel,
               });
             }
+            successfulScanPairs.add(symTfKey);
           } catch {
             // Skip transient upstream fetch failures for individual symbols
           }
@@ -2883,79 +2899,36 @@ async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
       const foundHits = foundContexts.map((c) => c.hit);
 
       let notifiedNow = 0;
-      if (shouldSendAlerts && isTelegramConfigured()) {
-        // Strictly ONCE per first touch of Level 1 (0.618), Level 2 (0.705), or Level 3 (0.786) — WITH chart PNG screenshot!
-        for (const ctx of foundContexts) {
-          const { hit, candles, analysis, zone, symDef, liveLevel, priorDeepestLevel } = ctx;
-          const prevNotified = notifiedOteLevelMap.get(hit.dedupeKey) ?? 0;
-
-          if (prevNotified >= liveLevel) {
-            hit.notifiedTelegram = true;
-            continue;
-          }
-
-          // If this zone ALREADY touched this level (or deeper) in earlier candles before now,
-          // mark it silently so we NEVER send repeated/stale alerts while price lingers inside OTE!
-          if (prevNotified === 0 && priorDeepestLevel >= liveLevel) {
-            notifiedOteLevelMap.set(hit.dedupeKey, Math.max(priorDeepestLevel, liveLevel));
-            hit.notifiedTelegram = true;
-            continue;
-          }
-
-          const captionHtml = formatSingleHitTelegramHtml(hit);
-          const inlineKeyboard = buildConfirmRejectKeyboard(buildHitActionKey(hit, liveLevel));
-          let res: { ok: true } | { ok: false; error: string; fatal?: boolean };
+      if (shouldSendAlerts && isTelegramConfigured() && signalAlertTracker) {
+        const maxGapMs = Math.max(300_000, telegramState.intervalSec * 3_000);
+        const candidates = new Set(signalAlertTracker.candidates(foundHits, Date.now(), successfulScanPairs, maxGapMs).map((hit: OteScanHit) => hit.dedupeKey));
+        for (const { hit, candles, analysis, zone, symDef, liveLevel } of foundContexts) {
+          if (!candidates.has(hit.dedupeKey)) continue;
+          // Claim before sending: an ambiguous network failure must not cause duplicates.
+          if (!signalAlertTracker.claim(hit.dedupeKey, Date.now())) continue;
+          const caption = formatSingleHitTelegramHtml(hit);
+          const keyboard = buildConfirmRejectKeyboard(buildHitActionKey(hit, liveLevel));
+          let png: Buffer | null = null;
           try {
-            const pngBuffer = renderOteChartPng({
-              candles,
-              analysis,
-              zone,
-              symDef,
-              timeframe: hit.timeframe,
-              touchLevel: liveLevel,
-              retracementPct: hit.retracementPct,
-            });
-            const safeName = `${hit.symbol.replace(/[^A-Za-z0-9_-]/g, '')}_${hit.timeframe}_L${liveLevel}.png`;
-            res = await sendTelegramPhoto(
-              telegramState.botToken,
-              telegramState.chatId,
-              pngBuffer,
-              captionHtml,
-              safeName,
-              inlineKeyboard
-            );
+            png = renderOteChartPng({ candles, analysis, zone, symDef, timeframe: hit.timeframe,
+              touchLevel: liveLevel, retracementPct: hit.retracementPct });
           } catch {
-            res = await sendTelegramMessage(
-              telegramState.botToken,
-              telegramState.chatId,
-              captionHtml,
-              inlineKeyboard
-            );
+            // A render failure occurs before network delivery, so text is safe here.
           }
-
-          if (res.ok) {
-            notifiedOteLevelMap.set(hit.dedupeKey, liveLevel);
-            hit.notifiedTelegram = true;
+          const result = png
+            ? await sendTelegramPhoto(telegramState.botToken, telegramState.chatId, png, caption,
+                `${hit.symbol}_${hit.timeframe}.png`, keyboard)
+            : await sendTelegramMessage(telegramState.botToken, telegramState.chatId, caption, keyboard);
+          if (result.ok) {
+            notifiedNow++;
             telegramState.sentCount++;
             telegramState.lastTelegramError = null;
-            notifiedNow++;
-            recordTelegramSignal(hit, liveLevel);
           } else {
-            telegramState.lastTelegramError = res.error;
-            if (res.fatal) break;
+            telegramState.lastTelegramError = result.error;
+            if (result.fatal) break;
           }
           await new Promise((r) => setTimeout(r, 400));
         }
-
-        // Keep deduplication cache bounded during 24/7 continuous live monitoring
-        if (notifiedOteLevelMap.size > 4000) {
-          const keys = Array.from(notifiedOteLevelMap.keys());
-          const toDrop = keys.length - 3000;
-          for (let i = 0; i < toDrop; i++) {
-            notifiedOteLevelMap.delete(keys[i]);
-          }
-        }
-        saveNotifiedOteCache();
       }
 
       // Atomically commit the canonical feed snapshot FIRST so Web, OTE Scanner, and iOS
@@ -3009,6 +2982,7 @@ async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
       }
 
       telegramState.lastScanAt = scanFinishedAt;
+      lastScanCoverage = { scanAtMs: scanFinishedAt, successfulPairs: [...successfulScanPairs] };
       telegramState.lastScanDurationMs = durationMs;
       telegramState.scannedPairs = scannedPairs;
       telegramState.lastHits = foundHits;
@@ -3039,9 +3013,7 @@ function rescheduleAutoScan() {
   const delayMs = Math.max(60, Math.min(3600, telegramState.intervalSec)) * 1000;
   autoScanTimer = setInterval(() => {
     if (!telegramState.isScanning) {
-      // Auto-scan keeps live signals continuously updated WITHOUT auto-sending Telegram alerts;
-      // Telegram delivery is triggered only on explicit user Confirm/Send from iOS or Web.
-      void runMarketOteScan({ sendAlerts: false });
+      void runMarketOteScan({ sendAlerts: telegramState.autoScanEnabled });
     }
   }, delayMs);
 }
@@ -3354,7 +3326,7 @@ app.post('/api/telegram/test', async (req, res) => {
 
   res.json({
     ok: true,
-    message: 'پیام تست ارسال شد. اسکن خودکار لیست سیگنال‌ها فعال است و ارسال به تلگرام فقط با تأیید/ارسال شما انجام می‌شود.',
+    message: 'پیام تست ارسال شد. اعلان خودکار به ذخیره‌سازی پایدار سرور و فعال بودن اسکن نیاز دارد.',
     config: getPublicTelegramConfig(),
   });
 });
@@ -4078,7 +4050,7 @@ app.get(
         return;
       }
 
-      res.json(payload);
+      res.json({ ...payload, scanCoverage: lastScanCoverage });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to load signal feed';
       res.status(500).json({ ok: false, error: msg });

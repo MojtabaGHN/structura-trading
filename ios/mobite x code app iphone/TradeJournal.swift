@@ -580,13 +580,22 @@ struct TradesJournalView: View {
             LabeledContent("حد ضرر", value: PriceFormatterHelper.format(trade.stopLoss, reference: trade.priceReference))
             LabeledContent("تارگت", value: PriceFormatterHelper.format(trade.takeProfit, reference: trade.priceReference))
             if let candle = trade.serverCandleAt {
-                Text("کندل برخورد: \(candle, format: .dateTime.year().month().day().hour().minute())")
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(trade.serverStatus == "unresolved" ? "زمان کندل نیازمند بررسی" : trade.status == .target ? "زمان کندل برخورد به تارگت" : "زمان کندل برخورد به حد ضرر")
+                        .font(.caption.weight(.semibold))
+                    Text(candle, format: .dateTime.year().month().day().hour().minute())
+                        .font(.subheadline.monospacedDigit())
+                    Text("شروع کندل ۵ دقیقه‌ای؛ زمان دقیق برخورد ثبت نشده است.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            } else if trade.status != .open || trade.serverStatus == "unresolved" {
+                Text("زمان کندل نتیجه در دسترس نیست.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             if trade.status != .open {
                 LabeledContent("نتیجه نظری R", value: (trade.status == .target ? trade.rrRatio : -1).formatted(.number.precision(.fractionLength(2))))
             }
-            Text(trade.confirmedAt, format: .dateTime.year().month().day().hour().minute())
+            Text("زمان ورود: \(trade.confirmedAt, format: .dateTime.year().month().day().hour().minute())")
                 .font(.caption).foregroundStyle(.secondary)
         }
         .font(.subheadline)
@@ -622,6 +631,11 @@ struct TradesJournalView: View {
                 }
             }
             return matches.sorted { lhs, rhs in
+                if self == .closed || self == .target || self == .stop {
+                    if (lhs.serverCandleAt != nil) != (rhs.serverCandleAt != nil) {
+                        return lhs.serverCandleAt != nil
+                    }
+                }
                 let left = sortDate(for: lhs)
                 let right = sortDate(for: rhs)
                 if left != right { return left > right }

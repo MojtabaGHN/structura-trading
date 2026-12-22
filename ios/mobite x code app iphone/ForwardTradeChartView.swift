@@ -240,8 +240,18 @@ struct ForwardTradeChartView: View {
                 }
             }
             if let candle = trade.serverCandleAt {
-                Text("کندل برخورد: \(candle, format: .dateTime.year().month().day().hour().minute())")
-                    .font(.subheadline)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(trade.serverStatus == "unresolved" ? "زمان کندل نیازمند بررسی" : trade.status == .target ? "زمان کندل برخورد به تارگت" : "زمان کندل برخورد به حد ضرر")
+                        .font(.subheadline.weight(.semibold))
+                    Text(candle, format: .dateTime.year().month().day().hour().minute())
+                        .font(.subheadline.monospacedDigit())
+                    Text("شروع کندل ۵ دقیقه‌ای؛ زمان دقیق برخورد ثبت نشده است.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            } else if trade.status != .open || trade.serverStatus == "unresolved" {
+                Text("زمان کندل نتیجه در دسترس نیست.")
+                    .font(.caption)
                     .foregroundStyle(.secondary)
             }
         }
