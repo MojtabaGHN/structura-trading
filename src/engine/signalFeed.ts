@@ -369,6 +369,8 @@ function computeSnapshotContentHash(
       telegramError: i.telegram.lastError,
       hasConfirmedSnapshot: i.hasConfirmedSnapshot,
       confluenceStatus: i.confluence?.status ?? null,
+      confluencePairDirection: i.confluence?.pairDirection ?? null,
+      marketWitnesses: i.confluence?.marketWitnesses ?? null,
     })),
   };
   return crypto

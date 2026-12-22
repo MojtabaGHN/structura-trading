@@ -98,6 +98,30 @@ function runTests() {
 
   console.log('Running Unified Signal Feed, Concurrency & State Invariant Tests...');
 
+  test('market witness changes update the feed version without altering signal identity', () => {
+    const store = new SignalFeedStore({ initialScannerFilters: DEFAULT_SCANNER_FILTERS });
+    const hit = makeHit({ symbol: 'ETHUSDT', ticker: 'ETH/USDT', tf: '1d', scope: 'major',
+      kind: 'BOS', label: 'OTE BOS', direction: 'bullish', startTime: 1_750_000_000,
+      endTime: 1_750_001_000, price: 2, detectedAt: 1_750_002_000_000 });
+    hit.confluence = { pairSymbol: 'ETHBTC', pairTicker: 'ETH/BTC', relation: 'same',
+      status: 'strong_ote', pairDirection: 'bullish', noteFa: '',
+      marketWitnesses: [{ symbol: 'BTCUSDT', status: 'waiting_ote' }] };
+    const commit = (seq: number) => store.commitScanResults({ hits: [hit], scanSequence: seq,
+      scannedPairs: 3, lastScanAtMs: 1_750_003_000_000 + seq, lastScanDurationMs: 50,
+      scannerFilters: DEFAULT_SCANNER_FILTERS });
+    commit(1);
+    const before = store.buildFeedResponse({ isScanning: false, telegramConfigured: true });
+    hit.confluence = { ...hit.confluence, marketWitnesses: [{ symbol: 'BTCUSDT', status: 'aligned_ote', direction: 'bullish' }] };
+    commit(2);
+    const after = store.buildFeedResponse({ isScanning: false, telegramConfigured: true, sinceVersion: before.snapshotVersion });
+    assert.equal(after.notModified, false);
+    assert.ok(after.snapshotVersion > before.snapshotVersion);
+    assert.equal(after.items?.[0].id, before.items?.[0].id);
+    assert.equal(after.items?.[0].confluence?.marketWitnesses?.[0].status, 'aligned_ote');
+    commit(3);
+    assert.equal(store.getSnapshotVersion(), after.snapshotVersion);
+  });
+
   // 1. Empty list handling (explicit empty response + version + statusCounts)
   test('Empty feed snapshot returns explicit isEmpty=true, count=0, items=[] and valid version', () => {
     const store = new SignalFeedStore({ initialScannerFilters: DEFAULT_SCANNER_FILTERS });
