@@ -6,6 +6,7 @@ import SafariServices
 // MARK: - Models
 
 struct SignalsResponse: Codable {
+    let snapshotVersion: Int?
     let ok: Bool
     let updatedAt: Double?
     let count: Int?
@@ -95,6 +96,7 @@ struct MainPageSyncConfig: Codable {
 }
 
 struct MainPageSyncResponse: Codable {
+    let snapshotVersion: Int?
     let config: MainPageSyncConfig?
     let signals: [MainPageSignalRef]?
 }
@@ -112,6 +114,22 @@ struct SignalConfluence: Codable, Hashable {
     let alignedLeaders: Int?
     let totalLeaders: Int?
     let noteFa: String?
+}
+
+struct SignalClassification: Codable, Hashable {
+    let id: String
+    let name: String
+    let nameFa: String?
+    let family: String
+    let subtype: String?
+    let scope: String?
+    let version: String
+    let classificationMode: String?
+}
+
+struct SignalReason: Codable, Hashable {
+    let summary: String?
+    let codes: [String]?
 }
 
 struct OteSignal: Codable, Identifiable, Hashable {
@@ -150,6 +168,8 @@ struct OteSignal: Codable, Identifiable, Hashable {
     var decisionSource: String?
     let chartImageUrl: String?
     var waveStartPrice: Double? = nil
+    var strategy: SignalClassification? = nil
+    var signalReason: SignalReason? = nil
 
     var isBuy: Bool { direction == "bullish" }
     var isStrongWitness: Bool { confluence?.status == "strong_ote" }
@@ -290,13 +310,33 @@ final class SignalsViewModel: ObservableObject {
         return signal.decision
     }
 
-    var filteredSignals: [OteSignal] {
-        switch selectedFilter {
-        case .all: return signals
-        case .pending: return signals.filter { effectiveDecision(for: $0) == "pending" }
-        case .confirm: return signals.filter { effectiveDecision(for: $0) == "confirm" }
-        case .reject: return signals.filter { effectiveDecision(for: $0) == "reject" }
+    private func hasPairedOte(_ signal: OteSignal) -> Bool {
+        guard let confluence = signal.confluence,
+              ["strong_ote", "conflict"].contains(confluence.status ?? ""),
+              confluence.relation == "same",
+              let pair = confluence.pairSymbol?.uppercased() else { return false }
+        let symbol = signal.symbol.uppercased()
+        if symbol.hasSuffix("USDT") {
+            let base = String(symbol.dropLast(4))
+            return !base.isEmpty && pair == base + "BTC"
         }
+        if symbol.hasSuffix("BTC") {
+            let base = String(symbol.dropLast(3))
+            return !base.isEmpty && pair == base + "USDT"
+        }
+        return false
+    }
+
+    var filteredSignals: [OteSignal] {
+        let filtered: [OteSignal]
+        switch selectedFilter {
+        case .all: filtered = signals
+        case .pending: filtered = signals.filter { effectiveDecision(for: $0) == "pending" }
+        case .confirm: filtered = signals.filter { effectiveDecision(for: $0) == "confirm" }
+        case .reject: filtered = signals.filter { effectiveDecision(for: $0) == "reject" }
+        }
+        // Stable partition: retain the server's existing order within each group.
+        return filtered.filter { hasPairedOte($0) } + filtered.filter { !hasPairedOte($0) }
     }
 
     func count(for filter: SignalFilter) -> Int {
@@ -371,6 +411,7 @@ final class SignalsViewModel: ObservableObject {
 
             var apiSignals: [OteSignal] = []
             var apiUpdatedAt: Double? = nil
+            var apiSnapshotVersion: Int? = nil
             var apiError: String? = nil
 
             switch signalsResult {
@@ -383,6 +424,7 @@ final class SignalsViewModel: ObservableObject {
                         if decoded.ok {
                             apiSignals = decoded.signals ?? []
                             apiUpdatedAt = decoded.updatedAt
+                            apiSnapshotVersion = decoded.snapshotVersion
                         } else {
                             apiError = decoded.error ?? "خطا در دریافت لیست سیگنال‌ها"
                         }
@@ -401,7 +443,8 @@ final class SignalsViewModel: ObservableObject {
 
             var incoming: [OteSignal] = []
 
-            if let mainRefs {
+            let versionsMatch = apiSnapshotVersion != nil && apiSnapshotVersion == mainSync?.snapshotVersion
+            if let mainRefs, versionsMatch {
                 // Keep the same membership and order as the website, even when it is empty.
                 var byDedupe: [String: [Int]] = [:]
                 var byID: [String: [Int]] = [:]
@@ -436,15 +479,17 @@ final class SignalsViewModel: ObservableObject {
                 }
                 listSyncWarning = nil
             } else {
-                // The signals API is usable even when the separate website endpoint times out.
+                // Never combine lists from different scans; show one complete server snapshot.
                 incoming = apiSignals
-                listSyncWarning = "اتصال به فهرست وب موقتاً برقرار نیست؛ فهرست سرور نمایش داده می‌شود."
+                listSyncWarning = mainSync == nil
+                    ? "اتصال به فهرست وب موقتاً برقرار نیست؛ فهرست سرور نمایش داده می‌شود."
+                    : "نسخهٔ فهرست وب و سرور همسان نیست؛ فهرست سرور نمایش داده می‌شود و دوباره بررسی می‌شود."
             }
 
             guard requestedRevision == signalDecisionRevision else { return }
             if signals != incoming { signals = incoming }
             if errorMessage != nil { errorMessage = nil }
-            if let ts = mainSync?.config?.lastScanAt ?? apiUpdatedAt {
+            if let ts = (versionsMatch ? mainSync?.config?.lastScanAt : nil) ?? apiUpdatedAt {
                 lastUpdated = Date(timeIntervalSince1970: ts / 1000.0)
             } else {
                 lastUpdated = Date()
@@ -721,6 +766,115 @@ struct CryptoWeekendReminder: View {
     }
 }
 
+private struct MarketSignalCounts {
+    enum Group: Hashable {
+        case bitcoin, altBitcoin, altDollar, forex, indices
+    }
+
+    struct DirectionCounts {
+        var buys = Set<String>()
+        var sells = Set<String>()
+    }
+
+    private var values: [Group: DirectionCounts] = [:]
+
+    init(signals: [OteSignal]) {
+        for signal in signals {
+            guard signal.direction == "bullish" || signal.direction == "bearish" else { continue }
+            let category = signal.category?.lowercased()
+            let symbol = signal.symbol.uppercased().replacingOccurrences(of: " ", with: "")
+            guard !symbol.isEmpty else { continue }
+            let group: Group
+            let identity: String
+
+            if category == "forex" {
+                group = .forex
+                identity = symbol
+            } else if category == "indices" || category == "index" {
+                group = .indices
+                identity = symbol
+            } else {
+                guard category == nil || category == "crypto" || category == "crypto_btc" else { continue }
+                let ticker = signal.ticker.uppercased().replacingOccurrences(of: " ", with: "")
+                let parts = ticker.split(separator: "/", omittingEmptySubsequences: false)
+                let base: String
+                let quote: String
+                if parts.count == 2 {
+                    base = String(parts[0])
+                    quote = String(parts[1])
+                } else if parts.count == 1,
+                          let suffix = ["USDT", "USDC", "BTC", "USD"].first(where: {
+                              symbol.hasSuffix($0) && symbol.count > $0.count
+                          }) {
+                    base = String(symbol.dropLast(suffix.count))
+                    quote = suffix
+                } else {
+                    continue
+                }
+                guard !base.isEmpty else { continue }
+                identity = base
+                if base == "BTC" && ["USDT", "USDC", "USD"].contains(quote) {
+                    group = .bitcoin
+                } else if base != "BTC" && quote == "BTC" {
+                    group = .altBitcoin
+                } else if base != "BTC" && (quote == "USDT" || quote == "USDC" || (quote == "USD" && category == "crypto")) {
+                    group = .altDollar
+                } else {
+                    continue
+                }
+            }
+
+            if signal.direction == "bullish" {
+                values[group, default: DirectionCounts()].buys.insert(identity)
+            } else {
+                values[group, default: DirectionCounts()].sells.insert(identity)
+            }
+        }
+    }
+
+    func buy(_ group: Group) -> Int { values[group]?.buys.count ?? 0 }
+    func sell(_ group: Group) -> Int { values[group]?.sells.count ?? 0 }
+}
+
+private struct MarketSignalSummary: View {
+    let counts: MarketSignalCounts
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("جهت سیگنال‌های فعال")
+                .font(.caption.weight(.semibold))
+            HStack(spacing: 6) {
+                group("بیت‌کوین/دلار", .bitcoin)
+                group("آلت‌کوین/BTC", .altBitcoin)
+                group("آلت‌کوین/دلار", .altDollar)
+            }
+            HStack(spacing: 6) {
+                group("فارکس", .forex)
+                group("شاخص‌ها", .indices)
+            }
+        }
+        .padding(.horizontal)
+        .padding(.vertical, 5)
+    }
+
+    private func group(_ title: LocalizedStringKey, _ group: MarketSignalCounts.Group) -> some View {
+        VStack(alignment: .center, spacing: 2) {
+            Text(title).foregroundStyle(.secondary)
+            HStack(spacing: 6) {
+                Text("خرید \(counts.buy(group))").foregroundStyle(.green)
+                Text("فروش \(counts.sell(group))").foregroundStyle(.red)
+            }
+        }
+        .font(.caption2)
+        .lineLimit(1)
+        .minimumScaleFactor(0.75)
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 4)
+        .padding(.vertical, 4)
+        .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+    }
+}
+
 struct SignalsListView: View {
     @ObservedObject var vm: SignalsViewModel
     @ObservedObject var tradeStore: TradeStore
@@ -731,6 +885,9 @@ struct SignalsListView: View {
         NavigationStack {
             VStack(spacing: 0) {
                 CryptoWeekendReminder()
+                if vm.lastUpdated != nil {
+                    MarketSignalSummary(counts: MarketSignalCounts(signals: vm.signals))
+                }
 
                 // Filter Segmented Control
                 Picker("فیلتر", selection: $vm.selectedFilter) {
@@ -876,6 +1033,7 @@ struct SignalsListView: View {
             }
             .sheet(item: $selectedSignal) { sig in
                 SignalBrowserSheet(initialSignal: sig, signals: vm.filteredSignals, vm: vm)
+                    .presentationDragIndicator(.visible)
             }
             .sheet(isPresented: $showSettings) {
                 SettingsSheet(vm: vm)
@@ -1148,13 +1306,18 @@ struct SignalDetailSheet: View {
     let previous: () -> Void
     let next: () -> Void
     @State private var confirmError: String?
+    @State private var showCancelConfirmation = false
+    @State private var isCancellingConfirmation = false
     @State private var showFullscreenChart = false
+    @State private var showPairedChart = false
+    @State private var showChartComparison = false
+    @State private var comparisonVisibleBars = 180.0
+    @State private var pairedAnalysis: AnalysisWitness?
     @State private var chartReloadToken: Int64 = 0
     @State private var loadedChartURL: URL?
     @State private var chartImage: UIImage?
     @State private var chartImageFailed = false
     @State private var chartImageError: String?
-    @State private var showWideChart = false
     @State private var isPreparingTrade = false
     @State private var prefetchedPrice: (value: Double, receivedAt: Date)?
     @AppStorage("trade_rr_ratio") private var rrRatio = 1.0
@@ -1205,42 +1368,99 @@ struct SignalDetailSheet: View {
                         DecisionBadge(decision: vm.effectiveDecision(for: signal))
                     }
 
-                    if let chartImage, isChartLoaded {
-                        Image(uiImage: chartImage)
-                            .resizable().scaledToFit()
-                            .clipShape(RoundedRectangle(cornerRadius: 12))
-                            .contentShape(Rectangle())
-                            .onTapGesture { showFullscreenChart = true }
-                    } else if chartImageFailed {
-                        ContentUnavailableView {
-                            Label("تصویر تحلیل در دسترس نیست", systemImage: "photo.badge.exclamationmark")
-                        } description: {
-                            if let chartImageError { Text(chartImageError) }
-                        } actions: {
-                            Button("تلاش دوباره") {
-                                chartReloadToken = Int64(Date().timeIntervalSince1970 * 1000)
-                            }
+                    if ["BTCUSDT", "BTCUSD", "BTCUSDC"].contains(signal.symbol.uppercased()) {
+                        Label {
+                            Text("دامیننس تتر (USDT.D) را هم بررسی کن؛ معمولاً خلاف جهت بیت‌کوین حرکت می‌کند، اما این رابطه همیشگی نیست.")
+                        } icon: {
+                            Image(systemName: "bell.badge")
                         }
-                    } else {
-                        ProgressView("بارگذاری تصویر تحلیل...")
-                            .frame(maxWidth: .infinity, minHeight: 220)
+                        .font(.subheadline)
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.orange.opacity(0.14))
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
                     }
 
-                    Button {
-                        showWideChart.toggle()
-                    } label: {
-                        Label(showWideChart ? "نمای معمولی" : "نمای بازتر", systemImage: "minus.magnifyingglass")
+                    if let classification = signal.strategy {
+                        Text(classification.family == "BOS" ? "OTE BOS" :
+                             classification.family == "CHoCH" ? "OTE CHoCH" :
+                             (classification.nameFa ?? classification.name))
+                            .font(.subheadline.weight(.semibold))
+                            .environment(\.layoutDirection, .leftToRight)
                     }
-                    .buttonStyle(.bordered)
 
                     let registeredTrade = tradeStore.trades.first { $0.signalId == signal.id }
                     let preview = plan(for: signal.price)
-                    let levels = registeredTrade.map(TradePositionLevels.init(trade:))
-                        ?? (try? preview.get()).map(TradePositionLevels.init(plan:))
-                    if let levels {
-                        SignalPositionChart(signal: signal, baseURL: vm.cleanedBaseURL, levels: levels, trade: registeredTrade)
-                            .id(signal.id)
-                    } else if case .failure(let error) = preview {
+                    let levels = registeredTrade.map { TradePositionLevels(trade: $0) }
+                        ?? (try? preview.get()).map { TradePositionLevels(plan: $0) }
+                    SignalPositionChart(signal: signal, baseURL: vm.cleanedBaseURL, levels: levels, trade: registeredTrade, witness: $pairedAnalysis, isComparing: showChartComparison,
+                                        synchronizedVisibleBars: showChartComparison ? $comparisonVisibleBars : nil)
+                        .id(signal.id)
+                    if chartImageFailed {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Label("تصویر تحلیل در دسترس نیست", systemImage: "photo.badge.exclamationmark")
+                                .foregroundStyle(.secondary)
+                            if let chartImageError {
+                                Text(chartImageError).font(.caption).foregroundStyle(.secondary)
+                            }
+                            Button("تلاش دوباره") {
+                                chartReloadToken = Int64(Date().timeIntervalSince1970 * 1000)
+                            }
+                            .buttonStyle(.bordered)
+                            if let pair = pairedSymbol {
+                                Button {
+                                    showPairedChart = true
+                                } label: {
+                                    Label(pair.hasSuffix("USDT") ? "جفت دلاری" : "جفت بیت‌کوینی", systemImage: "chart.xyaxis.line")
+                                }
+                                .buttonStyle(.bordered)
+                                Button {
+                                    if !showChartComparison { comparisonVisibleBars = 180 }
+                                    showChartComparison.toggle()
+                                } label: {
+                                    Label(showChartComparison ? "بستن مقایسه" : "مقایسه", systemImage: "rectangle.split.1x2")
+                                }
+                                .buttonStyle(.bordered)
+                            }
+                        }
+                    } else {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                        HStack {
+                            Button {
+                                showFullscreenChart = true
+                            } label: {
+                                Label("تصویر سرور", systemImage: "photo")
+                                    .frame(minHeight: 44)
+                            }
+                            .disabled(!isChartLoaded)
+                            if let pair = pairedSymbol {
+                                Button {
+                                    showPairedChart = true
+                                } label: {
+                                    Label(pair.hasSuffix("USDT") ? "جفت دلاری" : "جفت بیت‌کوینی", systemImage: "chart.xyaxis.line")
+                                        .frame(minHeight: 44)
+                                }
+                                Button {
+                                    if !showChartComparison { comparisonVisibleBars = 180 }
+                                    showChartComparison.toggle()
+                                } label: {
+                                    Label(showChartComparison ? "بستن مقایسه" : "مقایسه", systemImage: "rectangle.split.1x2")
+                                        .frame(minHeight: 44)
+                                }
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .font(.subheadline)
+                        }
+                    }
+                    if showChartComparison, let pair = pairedSymbol {
+                        PairedSignalChartSheet(baseURL: vm.cleanedBaseURL, pair: pair, timeframe: signal.timeframe,
+                                               mainDirection: signal.direction, witness: pairedAnalysis, compact: true,
+                                               synchronizedVisibleBars: $comparisonVisibleBars)
+                            .chartContent
+                    }
+
+                    if levels == nil, case .failure(let error) = preview {
                         Text(error.localizedDescription).font(.footnote).foregroundStyle(.red)
                     }
                     if let confirmError {
@@ -1248,7 +1468,8 @@ struct SignalDetailSheet: View {
                     }
 
                 }
-                .padding()
+                .padding(.horizontal, 8)
+                .padding(.vertical, 12)
             }
             .safeAreaInset(edge: .bottom) {
                 VStack(spacing: 8) {
@@ -1257,17 +1478,28 @@ struct SignalDetailSheet: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
+                    if vm.effectiveDecision(for: signal) == "confirm" {
+                        Button(role: .destructive) {
+                            showCancelConfirmation = true
+                        } label: {
+                            Label("لغو تأیید سیگنال", systemImage: "arrow.uturn.backward.circle")
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(isCancellingConfirmation || isPreparingTrade || vm.isSubmitting || tradeStore.lastServerSync == nil)
+                    }
+
                     HStack(spacing: 12) {
                         Button(action: next) {
                             Label("بعدی", systemImage: "chevron.left")
                                 .frame(maxWidth: .infinity, minHeight: 44)
                         }
-                        .disabled(!hasNext || isPreparingTrade || vm.isSubmitting)
+                        .disabled(!hasNext || isPreparingTrade || isCancellingConfirmation || vm.isSubmitting)
                         Button(action: previous) {
                             Label("قبلی", systemImage: "chevron.right")
                                 .frame(maxWidth: .infinity, minHeight: 44)
                         }
-                        .disabled(!hasPrevious || isPreparingTrade || vm.isSubmitting)
+                        .disabled(!hasPrevious || isPreparingTrade || isCancellingConfirmation || vm.isSubmitting)
                     }
                     .buttonStyle(.bordered)
                     .font(.subheadline.weight(.semibold))
@@ -1336,7 +1568,7 @@ struct SignalDetailSheet: View {
                     return
                 }
                 do {
-                    let image = try await SignalChartCache.shared.image(for: url, requireWide: showWideChart)
+                    let image = try await SignalChartCache.shared.image(for: url, requireWide: false)
                     guard !Task.isCancelled else { return }
                     chartImage = image
                     loadedChartURL = url
@@ -1360,15 +1592,30 @@ struct SignalDetailSheet: View {
                     FullscreenChartSheet(title: "\(signal.ticker) · \(signal.tfLabel)", image: chartImage)
                 }
             }
+            .sheet(isPresented: $showPairedChart) {
+                if let pair = pairedSymbol {
+                    PairedSignalChartSheet(baseURL: vm.cleanedBaseURL, pair: pair, timeframe: signal.timeframe,
+                                           mainDirection: signal.direction, witness: pairedAnalysis)
+                        .presentationDragIndicator(.visible)
+                }
+            }
+            .confirmationDialog("لغو تأیید سیگنال؟", isPresented: $showCancelConfirmation, titleVisibility: .visible) {
+                Button("لغو تأیید و حذف معامله", role: .destructive) {
+                    Task { await cancelConfirmation() }
+                }
+                Button("انصراف", role: .cancel) {}
+            } message: {
+                Text("معامله مرتبط از فوروارد تست حذف و سیگنال به حالت انتظار برمی‌گردد. پیام تلگرام حذف نمی‌شود.")
+            }
             .navigationTitle("جزئیات سیگنال")
-            .interactiveDismissDisabled(isPreparingTrade || vm.isSubmitting)
+            .interactiveDismissDisabled(isPreparingTrade || isCancellingConfirmation || vm.isSubmitting)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("بستن") { dismiss() }
-                        .disabled(isPreparingTrade || vm.isSubmitting)
+                        .disabled(isPreparingTrade || isCancellingConfirmation || vm.isSubmitting)
                 }
-                if signal.decision != "pending" && tradeStore.lastServerSync != nil &&
+                if vm.effectiveDecision(for: signal) == "reject" && tradeStore.lastServerSync != nil &&
                     !tradeStore.trades.contains(where: { $0.signalId == signal.id }) {
                     ToolbarItem(placement: .topBarLeading) {
                         Button("بازگشت به انتظار") {
@@ -1385,16 +1632,43 @@ struct SignalDetailSheet: View {
         .environment(\.layoutDirection, .rightToLeft)
     }
 
-    private var chartImageURL: URL? {
-        guard let url = vm.chartURL(for: signal, cacheBuster: chartReloadToken),
-              var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
-        if showWideChart {
-            var items = components.queryItems ?? []
-            items.removeAll { $0.name == "zoom" }
-            items.append(URLQueryItem(name: "zoom", value: "out"))
-            components.queryItems = items
+    private var pairedSymbol: String? {
+        let symbol = signal.symbol.uppercased()
+        if symbol.hasSuffix("USDT") {
+            let base = String(symbol.dropLast(4))
+            guard !base.isEmpty, base != "BTC" else { return nil }
+            return base + "BTC"
         }
-        return components.url
+        if symbol.hasSuffix("BTC") {
+            let base = String(symbol.dropLast(3))
+            guard !base.isEmpty else { return nil }
+            return base + "USDT"
+        }
+        return nil
+    }
+
+    private func cancelConfirmation() async {
+        guard !isCancellingConfirmation, tradeStore.lastServerSync != nil else { return }
+        isCancellingConfirmation = true
+        defer { isCancellingConfirmation = false }
+        confirmError = nil
+        guard await tradeStore.refresh() else {
+            confirmError = "دریافت وضعیت ژورنال ناموفق بود؛ دوباره تلاش کنید."
+            return
+        }
+
+        if let trade = tradeStore.trades.first(where: { $0.signalId == signal.id }),
+           let error = await tradeStore.delete(trade) {
+            confirmError = "حذف معامله از فوروارد تست انجام نشد: \(error)"
+            return
+        }
+        if let error = await vm.resetDeletedTradeSignal(signal.id) {
+            confirmError = error
+        }
+    }
+
+    private var chartImageURL: URL? {
+        vm.chartURL(for: signal, cacheBuster: chartReloadToken)
     }
 
     private var isChartLoaded: Bool {
@@ -1457,32 +1731,136 @@ struct SignalDetailSheet: View {
 private struct SignalPositionChart: View {
     let signal: OteSignal
     let baseURL: String
-    let levels: TradePositionLevels
+    let levels: TradePositionLevels?
     let trade: ConfirmedTrade?
+    @Binding var witness: AnalysisWitness?
+    var isComparing = false
+    var synchronizedVisibleBars: Binding<Double>? = nil
 
+    @Environment(\.scenePhase) private var scenePhase
     @State private var analysis: AnalysisGeometry?
+    @State private var analysisError: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if trade == nil {
-                Text("پیش‌نمایش پوزیشن سیگنال").font(.headline)
-            } else {
-                Text("پوزیشن ثبت‌شدهٔ معامله").font(.headline)
+            Label("چارت زنده و تعاملی", systemImage: "dot.radiowaves.left.and.right")
+                .font(.headline)
+                .foregroundStyle(.green)
+            if let levels, !isComparing {
+                TradePositionLevelsView(levels: levels, reference: signal.priceFormatted)
             }
-            TradePositionLevelsView(levels: levels, reference: signal.priceFormatted)
             LiveChartPanel(
                 baseURL: baseURL, symbol: signal.symbol, interval: signal.timeframe,
-                overlay: signal.chartOverlay, fixedHeight: 255, analysis: analysis,
-                signal: signal, tradeLevels: levels, registeredTrade: trade
+                overlay: nil, fixedHeight: isComparing ? 210 : 300, analysis: analysis,
+                signal: signal, tradeLevels: levels, registeredTrade: trade,
+                comparisonVisibleBars: isComparing ? 180 : nil,
+                synchronizedVisibleBars: synchronizedVisibleBars
             )
+            if let analysisError {
+                Text("\(analysisError) کندل‌های زنده بدون خطوط تحلیل نمایش داده می‌شوند؛ تصویر اصلی سرور را ببینید.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
-        .task(id: baseURL) {
-            let response = try? await SignalAnalysisService.loadLive(
-                baseURL: baseURL, signalID: signal.id, symbol: signal.symbol, timeframe: signal.timeframe, wide: false
+        .task(id: "\(baseURL)|\(signal.id)|\(scenePhase == .active)") {
+            guard scenePhase == .active else { return }
+            while !Task.isCancelled {
+                do {
+                    let response = try await SignalAnalysisService.loadLive(
+                        baseURL: baseURL, signalID: signal.id, symbol: signal.symbol,
+                        timeframe: signal.timeframe, wide: false
+                    )
+                    guard !Task.isCancelled else { return }
+                    analysis = response.signal.geometry
+                    witness = response.witness
+                    analysisError = nil
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    analysis = nil
+                    witness = nil
+                    analysisError = (error as? SignalAnalysisService.AnalysisError)?.errorDescription
+                        ?? "ارتباط با سرویس تحلیل برقرار نشد."
+                }
+                do { try await Task.sleep(for: .seconds(analysisError == nil ? 30 : 15)) }
+                catch { return }
+            }
+        }
+    }
+}
+
+private struct PairedSignalChartSheet: View {
+    let baseURL: String
+    let pair: String
+    let timeframe: String
+    let mainDirection: String
+    let witness: AnalysisWitness?
+    var compact = false
+    var synchronizedVisibleBars: Binding<Double>? = nil
+    @Environment(\.dismiss) private var dismiss
+
+    private var verifiedGeometry: AnalysisGeometry? {
+        guard let witness, witness.status == "in_ote", witness.identificationStatus == "exact",
+              witness.symbol?.uppercased() == pair, witness.timeframe == timeframe,
+              let stableID = witness.stableZoneId, !stableID.isEmpty,
+              let geometry = witness.geometry, geometry.oteZone?.stableZoneId == stableID else { return nil }
+        return geometry
+    }
+
+    private var pendingOverlay: ChartOverlay? {
+        guard let witness, witness.status == "waiting_ote",
+              witness.symbol?.uppercased() == pair, witness.timeframe == timeframe,
+              let pending = witness.pendingOte,
+              let first = pending.fib618, let second = pending.fib786,
+              first.isFinite, second.isFinite, first > 0, second > 0, first != second,
+              let direction = pending.direction, ["bullish", "bearish"].contains(direction) else { return nil }
+        return ChartOverlay(zoneLow: min(first, second), zoneHigh: max(first, second),
+                            fib618: first, fib786: second, isBuy: direction == "bullish")
+    }
+
+    var chartContent: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if verifiedGeometry != nil, let direction = witness?.actualDirection,
+               ["bullish", "bearish"].contains(direction),
+               ["bullish", "bearish"].contains(mainDirection) {
+                Text(direction == mainDirection ? "جهت دو تحلیل همسو است" : "جهت دو تحلیل مخالف است")
+                    .font(.subheadline.weight(.semibold))
+            }
+            LiveChartPanel(
+                baseURL: baseURL, symbol: pair, interval: timeframe,
+                overlay: pendingOverlay, fixedHeight: compact ? 210 : 350, analysis: verifiedGeometry,
+                customServerHeader: ServerTradeChartHeader(
+                    ticker: witness?.ticker ?? pair, timeframe: timeframe,
+                    priceReference: witness?.priceFormatted,
+                    label: verifiedGeometry?.oteZone?.label ?? "",
+                    direction: verifiedGeometry != nil ? (witness?.actualDirection ?? "") : "",
+                    analysis: verifiedGeometry
+                ),
+                comparisonVisibleBars: compact ? 180 : nil,
+                synchronizedVisibleBars: synchronizedVisibleBars
             )
-            guard !Task.isCancelled else { return }
-            analysis = response?.signal.geometry
+            if verifiedGeometry == nil {
+                if pendingOverlay != nil {
+                    Text("فقط سطوح ناحیهٔ در انتظار که سرور فرستاده نمایش داده می‌شود؛ خطوط کامل تحلیل دریافت نشده است.")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Text("کندل‌ها نمایش داده می‌شوند؛ تحلیل ساختار جفت مقابل از سرور دریافت نشده است.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if let reason = witness?.reasonFa {
+                    Text(reason).font(.caption).foregroundStyle(.secondary)
+                }
+            }
         }
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView { chartContent.padding() }
+                .navigationTitle(witness?.ticker ?? pair)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("بستن") { dismiss() } } }
+        }
+        .environment(\.layoutDirection, .rightToLeft)
     }
 }
 
@@ -1680,9 +2058,13 @@ struct FullscreenChartSheet: View {
                                     )
                                     offset = clampedOffset(proposed, in: geometry.size, for: scale)
                                 }
-                                .onEnded { _ in
-                                    guard scale > 1.01 else { return }
-                                    lastOffset = offset
+                                .onEnded { value in
+                                    if scale > 1.01 {
+                                        lastOffset = offset
+                                    } else if value.translation.height > 100,
+                                              value.translation.height > abs(value.translation.width) * 1.3 {
+                                        dismiss()
+                                    }
                                 }
                         )
                         .onTapGesture(count: 2) {

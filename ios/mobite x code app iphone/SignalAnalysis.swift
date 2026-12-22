@@ -36,10 +36,21 @@ nonisolated struct AnalysisWitness: Decodable {
     let status: String
     let identificationStatus: String?
     let symbol: String?
+    let ticker: String?
     let timeframe: String?
+    let priceFormatted: String?
+    let actualDirection: String?
     let stableZoneId: String?
     let reasonFa: String?
+    let pendingOte: PendingOteAnalysis?
     let geometry: AnalysisGeometry?
+}
+
+nonisolated struct PendingOteAnalysis: Decodable {
+    let label: String?
+    let direction: String?
+    let fib618: Double?
+    let fib786: Double?
 }
 
 nonisolated struct AnalysisGeometry: Decodable {
@@ -190,9 +201,15 @@ enum SignalAnalysisService {
         request.timeoutInterval = 15
         request.cachePolicy = .reloadIgnoringLocalCacheData
         let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
-              let result = try? JSONDecoder().decode(SignalAnalysisResponse.self, from: data),
-              result.ok, result.schemaVersion == "1.0", result.timestampUnit == "unix_seconds",
+        guard let http = response as? HTTPURLResponse else { throw AnalysisError.unavailable }
+        guard (200...299).contains(http.statusCode) else { throw AnalysisError.server(http.statusCode) }
+        let result: SignalAnalysisResponse
+        do {
+            result = try JSONDecoder().decode(SignalAnalysisResponse.self, from: data)
+        } catch {
+            throw AnalysisError.invalidResponse
+        }
+        guard result.ok, result.schemaVersion == "1.0", result.timestampUnit == "unix_seconds",
               result.isFrozenSnapshot != true, result.signal.signalId == signalID,
               result.signal.symbol == symbol, result.signal.timeframe == timeframe,
               result.signal.status == "available", result.signal.zoneMatchStatus == "exact",
@@ -249,7 +266,19 @@ enum SignalAnalysisService {
 
     enum AnalysisError: LocalizedError {
         case unavailable
-        var errorDescription: String? { "تحلیل دقیق سیگنال از سرور در دسترس نیست." }
+        case server(Int)
+        case invalidResponse
+
+        var errorDescription: String? {
+            switch self {
+            case .unavailable:
+                return "سرور مختصات دقیق همین سیگنال را تأیید نکرد."
+            case .server(let status):
+                return "درخواست تحلیل به سرور ناموفق بود (HTTP \(status))."
+            case .invalidResponse:
+                return "قالب پاسخ تحلیل سرور قابل خواندن نیست."
+            }
+        }
     }
 }
 
@@ -340,8 +369,17 @@ nonisolated func drawSignalAnalysis(_ context: inout GraphicsContext, geometry: 
     var breaks = geometry.breaks ?? []
     if let trigger = geometry.triggerBreak, !breaks.contains(where: { $0.id == trigger.id }) { breaks.append(trigger) }
 
+    func visibleBreakSpan(_ item: AnalysisBreak) -> (CGFloat, CGFloat)? {
+        guard item.startTime <= item.endTime,
+              item.endTime >= candles[0].time, item.startTime <= candles[candles.count - 1].time else { return nil }
+        let start = item.startTime < candles[0].time ? plot.minX : x(item.startTime)
+        let end = item.endTime > candles[candles.count - 1].time ? plot.maxX : x(item.endTime)
+        guard let start, let end, end >= start else { return nil }
+        return (start, end)
+    }
+
     func drawBreakLine(_ item: AnalysisBreak) {
-        guard item.level.isFinite, let start = x(item.startTime), let end = x(item.endTime) else { return }
+        guard item.level.isFinite, let (start, end) = visibleBreakSpan(item) else { return }
         let color = analysisColor(item.colorHex, fallback: .green)
         let y = priceY(item.level)
         var line = Path()
@@ -369,14 +407,14 @@ nonisolated func drawSignalAnalysis(_ context: inout GraphicsContext, geometry: 
 
     // Break labels: white pills on the line, a solid badge below the trigger break.
     for item in breaks {
-        guard item.level.isFinite, let start = x(item.startTime), let end = x(item.endTime),
+        guard item.level.isFinite, let (start, end) = visibleBreakSpan(item),
               let label = item.badgeText ?? item.shortLabel else { continue }
         let color = analysisColor(item.colorHex, fallback: .green)
         let y = priceY(item.level)
         let mid = (start + end) / 2
         if item.isTrigger == true {
             drawPill(&clipped, label, at: CGPoint(x: mid, y: y + (serverStyle ? -15 : 16)), textColor: .white, fill: color, border: nil, within: plot, avoiding: &occupiedLabels)
-            for cx in [start, end] {
+            for cx in [x(item.startTime), x(item.endTime)].compactMap({ $0 }) {
                 let ring = Path(ellipseIn: CGRect(x: cx - 4, y: y - 4, width: 8, height: 8))
                 clipped.fill(ring, with: .color(.white))
                 clipped.stroke(ring, with: .color(color), lineWidth: 2)
@@ -545,10 +583,12 @@ nonisolated struct ServerTradeChartHeader {
         let palette = analysis?.renderRules?.palette
         let zoneColor = analysisColor(palette?.line, fallback: .blue)
         badge(timeframe, ink: .white, fill: ink, minWidth: 52)
-        badge("\(bearish ? "↘" : "↗")  \(label)", ink: zoneColor,
-              fill: analysisColor(palette?.pillBg, fallback: .blue.opacity(0.06)),
-              border: analysisColor(palette?.pillBorder, fallback: .blue.opacity(0.45)))
-        badge(bearish ? "SELL" : "BUY", ink: side, fill: side.opacity(0.08), border: side.opacity(0.4), minWidth: 58)
+        if !label.isEmpty, ["bullish", "bearish"].contains(direction) {
+            badge("\(bearish ? "↘" : "↗")  \(label)", ink: zoneColor,
+                  fill: analysisColor(palette?.pillBg, fallback: .blue.opacity(0.06)),
+                  border: analysisColor(palette?.pillBorder, fallback: .blue.opacity(0.45)))
+            badge(bearish ? "SELL" : "BUY", ink: side, fill: side.opacity(0.08), border: side.opacity(0.4), minWidth: 58)
+        }
         if let touched = analysis?.liveCandle?.touchLevelCode {
             let color = Color(red: 0.58, green: 0.25, blue: 0.05)
             badge(touched, ink: color, fill: .yellow.opacity(0.13), border: .orange.opacity(0.5), minWidth: 104)

@@ -65,21 +65,50 @@ nonisolated func chartIntervalLabel(_ interval: String) -> String {
 final class CandleFeed: ObservableObject {
     @Published var candles: [Candle] = []
     @Published var errorMessage: String?
+    @Published var isDisplayingCached = false
+
+    private struct CachedCandles {
+        let candles: [Candle]
+        let savedAt: Date
+    }
+    private static var recentCandles: [String: CachedCandles] = [:]
+
+    private static func intervalSeconds(_ interval: String) -> TimeInterval? {
+        guard let unit = interval.last, let value = Double(interval.dropLast()), value > 0 else { return nil }
+        switch unit {
+        case "m": return value * 60
+        case "h": return value * 3600
+        case "d": return value * 86400
+        case "w": return value * 604800
+        default: return nil
+        }
+    }
 
     func reset() {
         candles = []
         errorMessage = nil
+        isDisplayingCached = false
     }
 
-    func load(baseURL: String, symbol: String, interval: String, includeHistory: Bool = false) async {
+    func load(baseURL: String, symbol: String, interval: String, includeHistory: Bool = false, requiresFreshCrypto: Bool = false) async {
         guard !baseURL.isEmpty, var comps = URLComponents(string: baseURL + "/api/klines") else {
             errorMessage = "آدرس سرور معتبر نیست."
             return
         }
+        let cacheKey = "\(baseURL)|\(symbol)|\(interval)|\(includeHistory)"
+        if candles.isEmpty, let cached = Self.recentCandles[cacheKey],
+           Date().timeIntervalSince(cached.savedAt) < 30 {
+            let candleAge = cached.candles.last.map { Date().timeIntervalSince1970 - $0.time } ?? .infinity
+            let maximumAge = Self.intervalSeconds(interval).map { max($0 * 2, 300) } ?? 0
+            if !requiresFreshCrypto || candleAge <= maximumAge {
+                candles = cached.candles
+                isDisplayingCached = true
+            }
+        }
         comps.queryItems = [
             URLQueryItem(name: "symbol", value: symbol),
             URLQueryItem(name: "interval", value: interval),
-            URLQueryItem(name: "limit", value: "400"),
+            URLQueryItem(name: "limit", value: "1500"),
             URLQueryItem(name: "_t", value: String(Int64(Date().timeIntervalSince1970 * 1000)))
         ]
         guard let url = comps.url else {
@@ -105,8 +134,23 @@ final class CandleFeed: ObservableObject {
             }
             let sorted = zip(list, list.dropFirst()).allSatisfy { $0.time <= $1.time }
                 ? list : list.sorted { $0.time < $1.time }
-            let updated = includeHistory ? sorted : Array(sorted.suffix(600))
+            if requiresFreshCrypto, let last = sorted.last,
+               let duration = Self.intervalSeconds(interval),
+               Date().timeIntervalSince1970 - last.time > max(duration * 2, 300) {
+                candles = []
+                isDisplayingCached = false
+                Self.recentCandles.removeValue(forKey: cacheKey)
+                errorMessage = "کندل‌های دریافتی قدیمی هستند؛ چارت زنده قابل نمایش نیست."
+                return
+            }
+            let updated = includeHistory ? sorted : Array(sorted.suffix(1500))
             if candles != updated { candles = updated }
+            Self.recentCandles[cacheKey] = CachedCandles(candles: updated, savedAt: Date())
+            if Self.recentCandles.count > 12,
+               let oldest = Self.recentCandles.min(by: { $0.value.savedAt < $1.value.savedAt })?.key {
+                Self.recentCandles.removeValue(forKey: oldest)
+            }
+            isDisplayingCached = false
             if errorMessage != nil { errorMessage = nil }
         } catch {
             if Task.isCancelled || (error as? URLError)?.code == .cancelled { return }
@@ -606,6 +650,8 @@ struct CandleChartCanvas: View {
     var wideServerViewport = false
     var serverHeader: ServerTradeChartHeader? = nil
     var latestCandles: [Candle]? = nil
+    var initialVisibleBars: Int? = nil
+    var synchronizedVisibleBars: Binding<Double>? = nil
 
     private var serverStyle: Bool { serverHeader != nil }
 
@@ -622,6 +668,7 @@ struct CandleChartCanvas: View {
     @State private var firstAnchor: DrawingAnchor?
     private var trailingSlots: Int {
         guard serverStyle else { return 15 }
+        if initialVisibleBars != nil { return 14 }
         if wideServerViewport, analysis?.viewport?.zoom != "out" { return 24 }
         return min(50, max(0, analysis?.viewport?.rightPadBars ?? 14))
     }
@@ -702,7 +749,7 @@ struct CandleChartCanvas: View {
                             viewportAdjusted = true
                             let base = timeScaleBase ?? visibleCount
                             timeScaleBase = base
-                            let updated = min(max(base * exp(Double(value.translation.width) / 180), 15), 400).rounded()
+                            let updated = min(max(base * exp(Double(value.translation.width) / 180), 15), 1500).rounded()
                             if visibleCount != updated { visibleCount = updated }
                         case .pan:
                             viewportAdjusted = true
@@ -733,7 +780,7 @@ struct CandleChartCanvas: View {
                         viewportAdjusted = true
                         let base = pinchBase ?? visibleCount
                         pinchBase = base
-                        let updated = min(max(base / Double(value.magnification), 15), 400).rounded()
+                        let updated = min(max(base / Double(value.magnification), 15), 1500).rounded()
                         if visibleCount != updated { visibleCount = updated }
                     }
                     .onEnded { _ in pinchBase = nil }
@@ -747,6 +794,23 @@ struct CandleChartCanvas: View {
             }
             .onChange(of: analysis?.viewport?.visibleBarCount, initial: true) {
                 if framesAnalysisViewport, !viewportAdjusted { resetViewport() }
+            }
+            .onChange(of: initialVisibleBars) {
+                resetViewport()
+            }
+            .onChange(of: visibleCount) {
+                if let synchronizedVisibleBars,
+                   abs(synchronizedVisibleBars.wrappedValue - visibleCount) > 0.5 {
+                    synchronizedVisibleBars.wrappedValue = visibleCount
+                }
+            }
+            .onChange(of: synchronizedVisibleBars?.wrappedValue) {
+                guard let value = synchronizedVisibleBars?.wrappedValue, value.isFinite else { return }
+                let bounded = min(max(value, 15), 1500).rounded()
+                if abs(visibleCount - bounded) > 0.5 {
+                    viewportAdjusted = true
+                    visibleCount = bounded
+                }
             }
             .onChange(of: snapshotEndTime) {
                 if !viewportAdjusted { resetViewport() }
@@ -776,7 +840,7 @@ struct CandleChartCanvas: View {
             }
             zoomButton("minus.magnifyingglass", title: "کوچک‌نمایی") {
                 viewportAdjusted = true
-                visibleCount = min(400, visibleCount * (serverStyle ? 1.32 : 1.4))
+                visibleCount = min(1500, visibleCount * (serverStyle ? 1.32 : 1.4))
             }
             if serverStyle {
                 zoomButton("arrow.counterclockwise", title: "بازنشانی نمای چارت") { resetViewport() }
@@ -846,9 +910,9 @@ struct CandleChartCanvas: View {
         isBrowsingTime = false
         viewportAdjusted = false
         let viewport = framesAnalysisViewport ? analysis?.viewport : nil
-        let usualCount = viewport?.visibleBarCount ?? (serverStyle ? 105 : 70)
+        let usualCount = initialVisibleBars ?? viewport?.visibleBarCount ?? (serverStyle ? 105 : 70)
         let count = wideServerViewport && viewport?.zoom != "out" ? max(220, usualCount * 2) : usualCount
-        visibleCount = Double(min(400, max(15, count)))
+        visibleCount = Double(min(1500, max(15, count)))
         priceScale = 1
         scrollBack = 0
         if let snapshotEndTime, let index = chartCandles.lastIndex(where: { $0.time <= snapshotEndTime }) {
@@ -1017,7 +1081,7 @@ struct CandleChartCanvas: View {
 
     private func makeLayout() -> ChartLayout? {
         guard chartCandles.count >= 2 else { return nil }
-        let visibleSlots = Int(min(max(visibleCount, 15), 400).rounded())
+        let visibleSlots = Int(min(max(visibleCount, 15), 1500).rounded())
         let back = Int(min(max(scrollBack, -futureLimit), maximumScrollBack).rounded())
         // Negative `back` drags the chart past the latest candle: the candles shift left, leaving empty space.
         let future = max(0, -back)
@@ -1182,6 +1246,10 @@ struct LiveChartPanel: View {
     var signal: OteSignal? = nil
     var tradeLevels: TradePositionLevels? = nil
     var registeredTrade: ConfirmedTrade? = nil
+    var usesServerStyle = true
+    var customServerHeader: ServerTradeChartHeader? = nil
+    var comparisonVisibleBars: Int? = nil
+    var synchronizedVisibleBars: Binding<Double>? = nil
 
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var feed = CandleFeed()
@@ -1207,17 +1275,19 @@ struct LiveChartPanel: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if signal == nil { header }
+            if signal == nil && customServerHeader == nil { header }
             ZStack {
-                ChartPalette.background
+                if customServerHeader != nil { Color.white } else { ChartPalette.background }
                 if feed.candles.count >= 2 {
                     CandleChartCanvas(
                         candles: feed.candles, interval: interval, symbol: symbol, overlay: overlay,
                         position: position, analysis: analysis,
-                        serverHeader: signal.map {
+                        serverHeader: customServerHeader ?? (usesServerStyle ? signal : nil).map {
                             ServerTradeChartHeader(ticker: $0.ticker, timeframe: $0.tfLabel, priceReference: $0.priceFormatted,
                                                    label: $0.label, direction: $0.direction, analysis: analysis)
-                        }
+                        },
+                        initialVisibleBars: comparisonVisibleBars,
+                        synchronizedVisibleBars: synchronizedVisibleBars
                     )
                     .id("\(symbol)|\(interval)")
                 } else if let err = feed.errorMessage {
@@ -1240,6 +1310,22 @@ struct LiveChartPanel: View {
             }
             .frame(minHeight: fixedHeight ?? 280, maxHeight: fixedHeight ?? .infinity)
             .clipShape(RoundedRectangle(cornerRadius: 12))
+            if feed.isDisplayingCached || (feed.errorMessage != nil && !feed.candles.isEmpty) {
+                Text(feed.errorMessage == nil ? "در حال به‌روزرسانی کندل‌ها…" : "به‌روزرسانی کندل‌ها ناموفق بود؛ آخرین دادهٔ دریافت‌شده نمایش داده می‌شود.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .environment(\.layoutDirection, .rightToLeft)
+            }
+            if let analysis, let first = feed.candles.first {
+                let times = [analysis.wave?.origin.time, analysis.wave?.extreme.time,
+                             analysis.triggerBreak?.startTime].compactMap { $0 }
+                if let earliest = times.min(), earliest < first.time {
+                    Text("بخشی از تاریخچهٔ تحلیل در کندل‌های دریافت‌شده نیست.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .environment(\.layoutDirection, .rightToLeft)
+                }
+            }
         }
         .environment(\.layoutDirection, .leftToRight)
         .onChange(of: "\(baseURL)|\(symbol)|\(interval)", initial: true) {
@@ -1248,7 +1334,9 @@ struct LiveChartPanel: View {
         .task(id: "\(baseURL)|\(symbol)|\(interval)|\(isActive)|\(scenePhase == .active)") {
             guard isActive && scenePhase == .active else { return }
             while !Task.isCancelled {
-                await feed.load(baseURL: baseURL, symbol: symbol, interval: interval)
+                let crypto = signal?.category == "crypto" || signal?.category == "crypto_btc"
+                    || (signal?.category == nil && (symbol.hasSuffix("USDT") || symbol.hasSuffix("BTC")))
+                await feed.load(baseURL: baseURL, symbol: symbol, interval: interval, requiresFreshCrypto: crypto)
                 try? await Task.sleep(for: .seconds(5))
             }
         }
@@ -1407,7 +1495,7 @@ private struct NativeChartsView: View {
     }
 
     var body: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 6) {
             HStack {
                 Button(showWatchlist ? "بستن فهرست نمادها" : "باز کردن فهرست نمادها") {
                     withAnimation { showWatchlist.toggle() }
@@ -1433,6 +1521,7 @@ private struct NativeChartsView: View {
             .font(.caption)
 
             if showWatchlist {
+            if editingWatchlist {
             HStack(spacing: 8) {
                 TextField("نماد دلخواه (مثلاً SOLUSDT یا AAPL)", text: $customSymbol)
                     .textInputAutocapitalization(.characters)
@@ -1443,6 +1532,7 @@ private struct NativeChartsView: View {
                 Button("افزودن", action: applyCustomSymbol)
                     .buttonStyle(.borderedProminent)
                     .disabled(customSymbol.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
             }
 
             // Symbol chips
@@ -1461,8 +1551,8 @@ private struct NativeChartsView: View {
                                 if editingWatchlist { Image(systemName: "minus.circle.fill") }
                             }
                                 .font(.system(.caption, design: .monospaced).bold())
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
                                 .background(symbol == sym ? Color.accentColor : Color.secondary.opacity(0.15))
                                 .foregroundStyle(symbol == sym ? Color.white : Color.primary)
                                 .clipShape(Capsule())
@@ -1487,7 +1577,7 @@ private struct NativeChartsView: View {
             let plan = signal.flatMap {
                 try? TradePlan.make(signal: $0, entry: $0.price, ratio: rrRatio, waveBuffer: waveBuffer, priceBuffer: priceBuffer)
             }
-            let levels = trade.map(TradePositionLevels.init(trade:)) ?? plan.map(TradePositionLevels.init(plan:))
+            let levels = trade.map { TradePositionLevels(trade: $0) } ?? plan.map { TradePositionLevels(plan: $0) }
 
             if let levels {
                 TradePositionLevelsView(levels: levels, reference: signal?.priceFormatted)
@@ -1501,15 +1591,10 @@ private struct NativeChartsView: View {
                 isActive: isActive,
                 signal: signal,
                 tradeLevels: levels,
-                registeredTrade: trade
+                registeredTrade: trade,
+                usesServerStyle: false
             )
 
-            Text(activeSignal != nil
-                 ? "ناحیه رنگی = OTE سیگنال فعال · خطوط زرد = فیبو ۰.۶۱۸ و ۰.۷۸۶"
-                 : "با دو انگشت زوم کن و با کشیدن، چارت را جابه‌جا کن")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
         }
         .padding(.horizontal)
         .padding(.bottom, 8)

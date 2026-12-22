@@ -421,7 +421,7 @@ struct TradesJournalView: View {
                 if store.lastServerSync != nil && store.trades.isEmpty {
                     Text("هنوز معامله‌ای ثبت نشده است.").foregroundStyle(.secondary)
                 }
-                ForEach(store.trades) { trade in
+                ForEach(JournalFilter.all.trades(in: store.trades)) { trade in
                     tradeRow(trade)
                 }
             }
@@ -611,7 +611,7 @@ struct TradesJournalView: View {
         }
 
         func trades(in trades: [ConfirmedTrade]) -> [ConfirmedTrade] {
-            trades.filter { trade in
+            let matches = trades.filter { trade in
                 switch self {
                 case .all: true
                 case .open: trade.status == .open && trade.serverStatus != "unresolved"
@@ -620,6 +620,28 @@ struct TradesJournalView: View {
                 case .stop: trade.status == .stop
                 case .review: trade.serverStatus == "unresolved"
                 }
+            }
+            return matches.sorted { lhs, rhs in
+                let left = sortDate(for: lhs)
+                let right = sortDate(for: rhs)
+                if left != right { return left > right }
+                if lhs.confirmedAt != rhs.confirmedAt { return lhs.confirmedAt > rhs.confirmedAt }
+                return lhs.signalId < rhs.signalId
+            }
+        }
+
+        private func sortDate(for trade: ConfirmedTrade) -> Date {
+            switch self {
+            case .all, .open:
+                return trade.confirmedAt
+            case .closed, .target, .stop:
+                // The server records the five-minute outcome candle, not an exact fill time.
+                if let candle = trade.serverCandleAt { return candle }
+                return trade.serverUpdatedAt.map { Date(timeIntervalSince1970: Double($0) / 1000) }
+                    ?? trade.confirmedAt
+            case .review:
+                return trade.serverUpdatedAt.map { Date(timeIntervalSince1970: Double($0) / 1000) }
+                    ?? trade.confirmedAt
             }
         }
     }
