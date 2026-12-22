@@ -2729,12 +2729,16 @@ async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
         let alignedLeaders = 0;
         let totalLeaders = 0;
         const leaderParts: string[] = [];
+        const marketWitnesses: NonNullable<OtePairConfluence['marketWitnesses']> = [];
         for (const lSpec of leaderSpecs) {
           const lKey = `${lSpec.symbol}:${hit.timeframe}`;
           const lTrend = trendBySymTf.get(lKey);
           const lOtes = witnessOtesBySymTf.get(lKey) ?? [];
           const lPending = witnessPendingBySymTf.get(lKey) ?? [];
-          if (!lTrend && lOtes.length === 0 && lPending.length === 0) continue;
+          if (!successfulScanPairs.has(lKey) || (!lTrend && lOtes.length === 0 && lPending.length === 0)) {
+            marketWitnesses.push({ symbol: lSpec.symbol, status: 'unavailable' });
+            continue;
+          }
           totalLeaders++;
           const lExpected: 'bullish' | 'bearish' =
             lSpec.relation === 'inverse'
@@ -2744,6 +2748,9 @@ async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
               : hit.direction;
           const lMatchOte = lOtes.find((o) => o.direction === lExpected);
           const lWaitOte = lPending.find((o) => o.direction === lExpected);
+          marketWitnesses.push({ symbol: lSpec.symbol,
+            status: lMatchOte ? 'aligned_ote' : lWaitOte ? 'waiting_ote' : 'not_aligned',
+            ...(lMatchOte ? { direction: lMatchOte.direction } : {}) });
           const lInOte = Boolean(lMatchOte);
           if (lInOte) alignedLeaders++;
           const shortName = lSpec.symbol === 'BTCUSDT' ? 'BTC' : lSpec.ticker;
@@ -2849,7 +2856,7 @@ async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
           };
         }
 
-        hit.confluence = confluence;
+        hit.confluence = { ...confluence, marketWitnesses };
       }
 
       // Attach additive existing-signal classification (`strategy`) and strictly fact-verified `signalReason`

@@ -1,5 +1,6 @@
 import { observation } from './signal-archive.mjs';
 import { isSignalNotificationEligible } from './signal-notification-filter.mjs';
+import { hasMultiWitness, totalWitnessStatus } from './market-confirmation.mjs';
 
 export async function collectSignalNotifications({ marketURL, projectURL, secretKey, botToken, chatId, fetcher = fetch }) {
   if (!/^\d{5,15}:[A-Za-z0-9_-]{20,}$/.test(botToken ?? '')) throw new Error('Telegram bot token missing or invalid');
@@ -15,8 +16,8 @@ export async function collectSignalNotifications({ marketURL, projectURL, secret
       !feed.scanCoverage.successfulPairs.every(value => typeof value === 'string')) {
     throw new Error('Signal feed has no verified scan coverage');
   }
-  const rows = feed.items.map(item => ({ ...observation(item), notify_eligible: isSignalNotificationEligible(item) }));
-  const result = await fetcher(new URL('/rest/v1/rpc/ingest_signal_scan', projectURL), {
+  const rows = feed.items.map(item => ({ ...observation(item), notify_eligible: isSignalNotificationEligible(item), notify_multi: hasMultiWitness(item) }));
+  const result = await fetcher(new URL('/rest/v1/rpc/ingest_signal_scan_v2', projectURL), {
     method: 'POST', redirect: 'error', signal: AbortSignal.timeout(20_000),
     headers: { apikey: secretKey, 'Content-Type': 'application/json' },
     body: JSON.stringify({ scan_ms: feed.lastScanAtMs, successful_pairs: feed.scanCoverage.successfulPairs, observations: rows }),
@@ -25,9 +26,15 @@ export async function collectSignalNotifications({ marketURL, projectURL, secret
   const alerts = await result.json();
   if (!Array.isArray(alerts)) throw new Error('Invalid signal scan response');
   let sent = 0;
-  for (const item of alerts) {
+  for (const event of alerts) {
+    const item = event?.signal;
+    if (!['initial', 'initial_multi', 'promotion'].includes(event?.type)) continue;
     if (!isSignalNotificationEligible(item)) continue;
-    const text = `سیگنال جدید ${item.ticker}\nتایم‌فریم: ${item.timeframe}\nجهت: ${item.direction === 'bullish' ? 'خرید' : 'فروش'}\nاستراتژی: ${item.strategy?.name ?? item.kind}\nگواه: ${item.confluence.pairTicker ?? item.confluence.pairSymbol}`;
+    if (event.type !== 'initial' && !hasMultiWitness(item)) continue;
+    const multi = event.type !== 'initial';
+    const heading = event.type === 'promotion' ? 'تأیید چندگانه جدید' : 'سیگنال جدید';
+    const market = multi ? `\nبیت‌کوین: هم‌جهت در OTE\nTOTAL2: ${totalWitnessStatus(item, 'TOTAL2')}\nTOTAL3: ${totalWitnessStatus(item, 'TOTAL3')}` : '';
+    const text = `${heading} ${item.ticker}\nتایم‌فریم: ${item.timeframe}\nجهت: ${item.direction === 'bullish' ? 'خرید' : 'فروش'}\nاستراتژی: ${item.strategy?.name ?? item.kind}\nگواه: ${item.confluence.pairTicker ?? item.confluence.pairSymbol}${market}`;
     try {
       const tg = await fetcher(`https://api.telegram.org/bot${botToken}/sendMessage`, {
         method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10_000),

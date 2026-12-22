@@ -101,6 +101,12 @@ struct MainPageSyncResponse: Codable {
     let signals: [MainPageSignalRef]?
 }
 
+struct SignalMarketWitness: Codable, Hashable {
+    let symbol: String
+    let status: String
+    let direction: String?
+}
+
 struct SignalConfluence: Codable, Hashable {
     let pairSymbol: String?
     let pairTicker: String?
@@ -113,6 +119,7 @@ struct SignalConfluence: Codable, Hashable {
     let marketSummaryFa: String?
     let alignedLeaders: Int?
     let totalLeaders: Int?
+    let marketWitnesses: [SignalMarketWitness]?
     let noteFa: String?
 }
 
@@ -173,6 +180,25 @@ struct OteSignal: Codable, Identifiable, Hashable {
 
     var isBuy: Bool { direction == "bullish" }
     var isStrongWitness: Bool { confluence?.status == "strong_ote" }
+    var hasStrongAlignedPair: Bool {
+        guard let confluence, confluence.status == "strong_ote", confluence.relation == "same",
+              confluence.pairDirection == direction, let pair = confluence.pairSymbol?.uppercased() else { return false }
+        let value = symbol.uppercased()
+        if value.hasSuffix("USDT") {
+            let base = String(value.dropLast(4))
+            return !base.isEmpty && base != "BTC" && pair == base + "BTC"
+        }
+        if value.hasSuffix("BTC") {
+            let base = String(value.dropLast(3))
+            return !base.isEmpty && pair == base + "USDT"
+        }
+        return false
+    }
+    var hasAlignedBitcoin: Bool {
+        confluence?.marketWitnesses?.contains {
+            $0.symbol == "BTCUSDT" && $0.status == "aligned_ote" && $0.direction == direction
+        } == true
+    }
     var arrivedTimestampMs: Double? { sentAt ?? detectedAt }
 
     var relativeArrivalText: String? {
@@ -310,23 +336,6 @@ final class SignalsViewModel: ObservableObject {
         return signal.decision
     }
 
-    private func hasPairedOte(_ signal: OteSignal) -> Bool {
-        guard let confluence = signal.confluence,
-              ["strong_ote", "conflict"].contains(confluence.status ?? ""),
-              confluence.relation == "same",
-              let pair = confluence.pairSymbol?.uppercased() else { return false }
-        let symbol = signal.symbol.uppercased()
-        if symbol.hasSuffix("USDT") {
-            let base = String(symbol.dropLast(4))
-            return !base.isEmpty && pair == base + "BTC"
-        }
-        if symbol.hasSuffix("BTC") {
-            let base = String(symbol.dropLast(3))
-            return !base.isEmpty && pair == base + "USDT"
-        }
-        return false
-    }
-
     var filteredSignals: [OteSignal] {
         let filtered: [OteSignal]
         switch selectedFilter {
@@ -335,8 +344,15 @@ final class SignalsViewModel: ObservableObject {
         case .confirm: filtered = signals.filter { effectiveDecision(for: $0) == "confirm" }
         case .reject: filtered = signals.filter { effectiveDecision(for: $0) == "reject" }
         }
-        // Stable partition: retain the server's existing order within each group.
-        return filtered.filter { hasPairedOte($0) } + filtered.filter { !hasPairedOte($0) }
+        return filtered.enumerated().sorted { left, right in
+            let leftStrong = left.element.hasStrongAlignedPair
+            let rightStrong = right.element.hasStrongAlignedPair
+            if leftStrong != rightStrong { return leftStrong }
+            let leftTime = left.element.arrivedTimestampMs.flatMap { $0.isFinite ? $0 : nil } ?? -.infinity
+            let rightTime = right.element.arrivedTimestampMs.flatMap { $0.isFinite ? $0 : nil } ?? -.infinity
+            if leftTime != rightTime { return leftTime > rightTime }
+            return left.offset < right.offset
+        }.map(\.element)
     }
 
     func count(for filter: SignalFilter) -> Int {
@@ -1179,8 +1195,31 @@ struct SignalCardRow: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            if signal.hasStrongAlignedPair && signal.hasAlignedBitcoin {
+                VStack(alignment: .leading, spacing: 3) {
+                    Label("گواه چندگانه: بیت‌کوین هم‌جهت در OTE", systemImage: "checkmark.seal.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.purple)
+                    ForEach(["TOTAL2", "TOTAL3"], id: \.self) { symbol in
+                        witnessStatus(symbol)
+                    }
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                }
+            }
         }
         .padding(.vertical, 6)
+    }
+
+    @ViewBuilder
+    private func witnessStatus(_ symbol: String) -> some View {
+        let status = signal.confluence?.marketWitnesses?.first { $0.symbol == symbol }?.status
+        switch status {
+        case "aligned_ote": Text("\(symbol): هم‌جهت در OTE")
+        case "waiting_ote": Text("\(symbol): در انتظار OTE")
+        case "not_aligned": Text("\(symbol): تأیید نشده")
+        default: Text("\(symbol): نامشخص")
+        }
     }
 }
 

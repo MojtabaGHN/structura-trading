@@ -319,6 +319,11 @@ export interface OtePairConfluence {
   marketSummaryFa?: string;
   alignedLeaders?: number;
   totalLeaders?: number;
+  marketWitnesses?: Array<{
+    symbol: string;
+    status: 'aligned_ote' | 'waiting_ote' | 'not_aligned' | 'unavailable';
+    direction?: 'bullish' | 'bearish';
+  }>;
   noteFa: string;
 }
 

@@ -607,6 +607,7 @@ export function getWitnessSymbols(symbolId: string): WitnessSpec[] {
   push('USDT.D', 'usdtd', 'inverse');
   if (symbolId === 'ETHUSDT' || symbolId === 'ETHBTC') {
     push('TOTAL2', 'total2', 'same');
+    push('TOTAL3', 'total3', 'same');
     push('TOTAL', 'total', 'same');
   } else {
     push('TOTAL2', 'total2', 'same');
