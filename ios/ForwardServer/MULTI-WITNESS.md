@@ -1,9 +1,10 @@
 # Multi-witness alerts
 
-As of 2026-12-22, the v2 migration and worker have been deployed to Supabase and
-the updated iOS app was installed on the paired phone. The public AI Studio server
-still lacks structured `marketWitnesses`, so the special state and promotion alert
-are not yet active. The existing signal notifications continue separately.
+As of 2026-12-23, the v2 migration and worker have been deployed to Supabase, the
+updated iOS app was installed, and AI Studio changes were published. The public feed
+returned structured `marketWitnesses` and matching `scanCoverage`; recent scheduled
+worker responses succeeded. A real multi-witness promotion and the physical device
+layout have not yet been verified. Existing signal notifications remain separate.
 
 The special state means a USDT/BTC altcoin pair has same-direction strong OTE
 confluence and BTCUSDT is also in a same-direction OTE on that same timeframe.
