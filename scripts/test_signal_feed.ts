@@ -1,0 +1,485 @@
+import assert from 'node:assert/strict';
+import type { OteScanHit, TimeframeId } from '../src/types/market.ts';
+import {
+  buildCanonicalSignalId,
+  normalizeFeedQueryFilters,
+  SIGNAL_FEED_SCHEMA_VERSION,
+  SignalFeedStore,
+  type FeedScannerFilters,
+  type PersistedSignalState,
+} from '../src/engine/signalFeed.ts';
+
+const DEFAULT_SCANNER_FILTERS: FeedScannerFilters = {
+  marketScope: 'all',
+  timeframes: ['1d', '4h', '30m', '15m', '5m'],
+  includeBos: true,
+  includeChoch: true,
+  sensitivity: 'balanced',
+  impulseGreaterThanPullback: true,
+};
+
+function makeHit(params: {
+  symbol: string;
+  ticker: string;
+  tf: TimeframeId;
+  scope: 'major' | 'sub';
+  kind: 'BOS' | 'CHoCH';
+  label: OteScanHit['label'];
+  direction: 'bullish' | 'bearish';
+  startTime: number;
+  endTime: number;
+  price: number;
+  detectedAt: number;
+  touchLevel?: 1 | 2 | 3;
+  retracementPct?: number;
+  score?: number;
+  impulsePower?: number;
+  pullbackPower?: number;
+}): OteScanHit {
+  const dedupeKey = `${params.symbol}:${params.tf}:${params.scope}:${params.kind}:${params.direction}:${params.startTime}:${params.endTime}`;
+  const id = buildCanonicalSignalId(
+    params.symbol,
+    params.tf,
+    params.scope,
+    params.kind,
+    params.direction,
+    params.startTime,
+    params.endTime
+  );
+  return {
+    id,
+    dedupeKey,
+    symbol: params.symbol,
+    ticker: params.ticker,
+    faName: params.ticker,
+    category: 'crypto',
+    timeframe: params.tf,
+    tfLabel: params.tf,
+    kind: params.kind,
+    scope: params.scope,
+    label: params.label,
+    direction: params.direction,
+    price: params.price,
+    fib618: params.price * 1.01,
+    fib786: params.price * 0.99,
+    zoneLow: params.price * 0.99,
+    zoneHigh: params.price * 1.01,
+    retracementPct: params.retracementPct ?? 70.2,
+    touchType: 'inside',
+    touchLevel: params.touchLevel ?? 1,
+    touchLevelLabel: 'سطح ۱ · 0.618',
+    waveStartPrice: params.price * 0.9,
+    waveEndPrice: params.price * 1.15,
+    detectedAt: params.detectedAt,
+    notifiedTelegram: false,
+    comparison: {
+      impulsePower: params.impulsePower ?? 4.5,
+      pullbackPower: params.pullbackPower ?? 1.2,
+      impulseBars: 20,
+      pullbackBars: 45,
+      powerRatio: 3.75,
+      speedRatio: 2.5,
+      efficiencyRatio: 1.8,
+      brakeRatio: 1.5,
+      score: params.score ?? 85,
+      grade: 'A',
+      dominantSide: 'impulse',
+    },
+  };
+}
+
+function runTests() {
+  let passed = 0;
+  const test = (name: string, fn: () => void) => {
+    fn();
+    passed++;
+    console.log(`  PASS  ${name}`);
+  };
+
+  console.log('Running Unified Signal Feed, Concurrency & State Invariant Tests...');
+
+  // 1. Empty list handling (explicit empty response + version + statusCounts)
+  test('Empty feed snapshot returns explicit isEmpty=true, count=0, items=[] and valid version', () => {
+    const store = new SignalFeedStore({ initialScannerFilters: DEFAULT_SCANNER_FILTERS });
+    const initialResp = store.buildFeedResponse({
+      isScanning: false,
+      telegramConfigured: false,
+    });
+
+    assert.equal(initialResp.ok, true);
+    assert.equal(initialResp.schemaVersion, SIGNAL_FEED_SCHEMA_VERSION);
+    assert.equal(initialResp.snapshotVersion, 1);
+    assert.equal(initialResp.isEmpty, true);
+    assert.equal(initialResp.count, 0);
+    assert.equal(initialResp.totalActiveCount, 0);
+    assert.deepEqual(initialResp.items, []);
+    assert.equal(initialResp.statusCounts.all, 0);
+
+    // Commit a scan with 0 hits explicitly
+    const commitEmpty = store.commitScanResults({
+      hits: [],
+      scanSequence: 1,
+      scannedPairs: 120,
+      lastScanAtMs: 1_750_000_000_000,
+      lastScanDurationMs: 2400,
+      scannerFilters: DEFAULT_SCANNER_FILTERS,
+    });
+    assert.equal(commitEmpty.committed, true);
+    const afterEmpty = store.buildFeedResponse({
+      isScanning: false,
+      telegramConfigured: true,
+    });
+    assert.equal(afterEmpty.isEmpty, true);
+    assert.equal(afterEmpty.count, 0);
+    assert.deepEqual(afterEmpty.items, []);
+    assert.equal(afterEmpty.scannedPairs, 120);
+  });
+
+  // 2. Multiple simultaneous OTEs on same symbol+timeframe + stable ID across scans
+  test('Multiple simultaneous OTEs on same symbol+TF keep distinct stable IDs across scans and never confuse targets', () => {
+    const store = new SignalFeedStore({ initialScannerFilters: DEFAULT_SCANNER_FILTERS });
+
+    const majorCh = makeHit({
+      symbol: 'XRPUSDT',
+      ticker: 'XRP/USDT',
+      tf: '15m',
+      scope: 'major',
+      kind: 'CHoCH',
+      label: 'OTE CH M',
+      direction: 'bullish',
+      startTime: 1_750_000_900,
+      endTime: 1_750_010_800,
+      price: 2.15,
+      detectedAt: 1_750_020_000_000,
+      touchLevel: 1,
+    });
+    const minorCh = makeHit({
+      symbol: 'XRPUSDT',
+      ticker: 'XRP/USDT',
+      tf: '15m',
+      scope: 'sub',
+      kind: 'CHoCH',
+      label: 'OTE CH m',
+      direction: 'bullish',
+      startTime: 1_750_004_500,
+      endTime: 1_750_010_800,
+      price: 2.15,
+      detectedAt: 1_750_025_000_000, // newer -> should be orderIndex 0
+      touchLevel: 1,
+    });
+    const bosHit = makeHit({
+      symbol: 'XRPUSDT',
+      ticker: 'XRP/USDT',
+      tf: '15m',
+      scope: 'major',
+      kind: 'BOS',
+      label: 'OTE BOS',
+      direction: 'bullish',
+      startTime: 1_750_002_700,
+      endTime: 1_750_010_800,
+      price: 2.15,
+      detectedAt: 1_750_018_000_000,
+      touchLevel: 1,
+    });
+
+    store.commitScanResults({
+      hits: [majorCh, minorCh, bosHit],
+      scanSequence: 1,
+      scannedPairs: 100,
+      lastScanAtMs: 1_750_030_000_000,
+      lastScanDurationMs: 1800,
+      scannerFilters: DEFAULT_SCANNER_FILTERS,
+    });
+
+    const resp1 = store.buildFeedResponse({ isScanning: false, telegramConfigured: true });
+    assert.equal(resp1.count, 3);
+    assert.equal(resp1.items![0].id, minorCh.id);
+    assert.equal(resp1.items![0].orderIndex, 0);
+    assert.equal(resp1.items![1].id, majorCh.id);
+    assert.equal(resp1.items![1].orderIndex, 1);
+    assert.equal(resp1.items![2].id, bosHit.id);
+    assert.equal(resp1.items![2].orderIndex, 2);
+
+    // Ambiguous bare symbol/TF lookup MUST fail (never guess among the 3 OTEs)
+    const bareRes = store.setDecision({
+      idOrZoneId: 'XRPUSDT-15m',
+      decision: 'confirm',
+      source: 'ios',
+    });
+    assert.equal(bareRes.ok, false);
+    if (!bareRes.ok) assert.equal(bareRes.code, 'SIGNAL_NOT_FOUND');
+
+    // Confirm ONLY minorCh by exact stableZoneId
+    const confirmMinor = store.setDecision({
+      idOrZoneId: minorCh.dedupeKey,
+      decision: 'confirm',
+      note: 'Only minor CHoCH',
+      source: 'ios',
+    });
+    assert.equal(confirmMinor.ok, true);
+
+    // Next scan arrives where minorCh moves from L1 to L3 and price updates — ID MUST remain identical & decision preserved!
+    const minorChNextScan = makeHit({
+      symbol: 'XRPUSDT',
+      ticker: 'XRP/USDT',
+      tf: '15m',
+      scope: 'sub',
+      kind: 'CHoCH',
+      label: 'OTE CH m',
+      direction: 'bullish',
+      startTime: 1_750_004_500,
+      endTime: 1_750_010_800,
+      price: 2.11,
+      detectedAt: 1_750_025_000_000,
+      touchLevel: 3,
+      retracementPct: 78.2,
+    });
+    store.commitScanResults({
+      hits: [majorCh, minorChNextScan, bosHit],
+      scanSequence: 2,
+      scannedPairs: 100,
+      lastScanAtMs: 1_750_035_000_000,
+      lastScanDurationMs: 1700,
+      scannerFilters: DEFAULT_SCANNER_FILTERS,
+    });
+
+    const resp2 = store.buildFeedResponse({ isScanning: false, telegramConfigured: true });
+    assert.equal(resp2.items![0].id, minorCh.id, 'Signal ID must stay identical when touchLevel changes');
+    assert.equal(resp2.items![0].stableZoneId, minorCh.dedupeKey);
+    assert.equal(resp2.items![0].decision, 'confirm');
+    assert.equal(resp2.items![1].decision, 'pending', 'Sibling OTE CH M must remain unaffected');
+    assert.equal(resp2.items![2].decision, 'pending', 'Sibling OTE BOS must remain unaffected');
+  });
+
+  // 3. State persistence across reload, separated reporting (confirm vs journal vs Telegram), and Journal-vs-Reject invariant
+  test('Decisions & journal persist across reload, Telegram failure never hides journal, and journaled signal cannot be rejected', () => {
+    let persistedBlob: PersistedSignalState[] = [];
+    const store1 = new SignalFeedStore({
+      initialScannerFilters: DEFAULT_SCANNER_FILTERS,
+      onPersistState: (states) => {
+        persistedBlob = JSON.parse(JSON.stringify(states));
+      },
+    });
+
+    const hitA = makeHit({
+      symbol: 'FILUSDT',
+      ticker: 'FIL/USDT',
+      tf: '15m',
+      scope: 'major',
+      kind: 'BOS',
+      label: 'OTE BOS',
+      direction: 'bullish',
+      startTime: 1_750_100_000,
+      endTime: 1_750_115_000,
+      price: 0.44,
+      detectedAt: 1_750_120_000_000,
+    });
+    const hitB = makeHit({
+      symbol: 'SOLUSDT',
+      ticker: 'SOL/USDT',
+      tf: '30m',
+      scope: 'major',
+      kind: 'CHoCH',
+      label: 'OTE CH M',
+      direction: 'bearish',
+      startTime: 1_750_101_000,
+      endTime: 1_750_118_000,
+      price: 145.2,
+      detectedAt: 1_750_119_000_000,
+    });
+
+    store1.commitScanResults({
+      hits: [hitA, hitB],
+      scanSequence: 1,
+      scannedPairs: 80,
+      lastScanAtMs: 1_750_125_000_000,
+      lastScanDurationMs: 1500,
+      scannerFilters: DEFAULT_SCANNER_FILTERS,
+    });
+
+    // Register hitA in journal -> auto-confirms & persists
+    const jrnRes = store1.registerJournal({
+      idOrZoneId: hitA.id,
+      journalEntryId: 'JRN-2026-001',
+      note: 'Clean 0.705 entry with BTC pair witness',
+      source: 'ios',
+    });
+    assert.equal(jrnRes.ok, true);
+
+    // Telegram delivery fails -> must ONLY mark telegram.status='failed', NOT clear confirmation or journal!
+    const tgFail = store1.recordTelegramDelivery({
+      idOrZoneId: hitA.id,
+      sent: false,
+      error: 'Telegram API 502 Bad Gateway',
+    });
+    assert.equal(tgFail.ok, true);
+
+    const afterTgFail = store1.buildFeedResponse({ isScanning: false, telegramConfigured: true });
+    const itemA = afterTgFail.items!.find((i) => i.id === hitA.id)!;
+    assert.equal(itemA.confirmation.status, 'confirmed');
+    assert.equal(itemA.journal.registered, true);
+    assert.equal(itemA.journal.journalEntryId, 'JRN-2026-001');
+    assert.equal(itemA.telegram.sent, false);
+    assert.equal(itemA.telegram.status, 'failed');
+    assert.equal(itemA.telegram.lastError, 'Telegram API 502 Bad Gateway');
+
+    // Invariant: attempting to REJECT a journal-registered signal MUST fail with 409 Conflict
+    const rejectBlocked = store1.setDecision({
+      idOrZoneId: hitA.id,
+      decision: 'reject',
+      source: 'web',
+    });
+    assert.equal(rejectBlocked.ok, false);
+    if (!rejectBlocked.ok) {
+      assert.equal(rejectBlocked.statusCode, 409);
+      assert.equal(rejectBlocked.code, 'JOURNAL_REGISTERED_CANNOT_REJECT');
+    }
+
+    // Reject hitB, then verify attempting to register hitB in journal is also blocked (409 Conflict)
+    const rejectB = store1.setDecision({
+      idOrZoneId: hitB.id,
+      decision: 'reject',
+      note: 'Weak structure',
+      source: 'web',
+    });
+    assert.equal(rejectB.ok, true);
+
+    const jrnBlockedOnRejected = store1.registerJournal({
+      idOrZoneId: hitB.id,
+      journalEntryId: 'JRN-SHOULD-FAIL',
+      source: 'ios',
+    });
+    assert.equal(jrnBlockedOnRejected.ok, false);
+    if (!jrnBlockedOnRejected.ok) {
+      assert.equal(jrnBlockedOnRejected.statusCode, 409);
+      assert.equal(jrnBlockedOnRejected.code, 'REJECTED_SIGNAL_CANNOT_REGISTER_JOURNAL');
+    }
+
+    // Simulate server restart / device switch: new store loads persisted states
+    const store2 = new SignalFeedStore({ initialScannerFilters: DEFAULT_SCANNER_FILTERS });
+    store2.loadPersistedStates(persistedBlob);
+    store2.commitScanResults({
+      hits: [hitA, hitB],
+      scanSequence: 1,
+      scannedPairs: 80,
+      lastScanAtMs: 1_750_130_000_000,
+      lastScanDurationMs: 1500,
+      scannerFilters: DEFAULT_SCANNER_FILTERS,
+    });
+
+    const reloaded = store2.buildFeedResponse({ isScanning: false, telegramConfigured: true });
+    assert.equal(reloaded.statusCounts.confirm, 1);
+    assert.equal(reloaded.statusCounts.reject, 1);
+    assert.equal(reloaded.statusCounts.journalRegistered, 1);
+    const reloadedA = reloaded.items!.find((i) => i.id === hitA.id)!;
+    const reloadedB = reloaded.items!.find((i) => i.id === hitB.id)!;
+    assert.equal(reloadedA.decision, 'confirm');
+    assert.equal(reloadedA.journal.registered, true);
+    assert.equal(reloadedA.telegram.status, 'failed');
+    assert.equal(reloadedB.decision, 'reject');
+    assert.equal(reloadedB.decisionNote, 'Weak structure');
+  });
+
+  // 4. Atomic snapshot versioning, sinceVersion diffing, concurrent/out-of-order scans & zero-secret payload
+  test('Atomic snapshotVersion increments monotonically, supports sinceVersion, rejects stale concurrent scans, and leaks zero secrets', () => {
+    const store = new SignalFeedStore({ initialScannerFilters: DEFAULT_SCANNER_FILTERS });
+    const hit1 = makeHit({
+      symbol: 'BTCUSDT',
+      ticker: 'BTC/USDT',
+      tf: '4h',
+      scope: 'major',
+      kind: 'BOS',
+      label: 'OTE BOS',
+      direction: 'bullish',
+      startTime: 1_750_200_000,
+      endTime: 1_750_250_000,
+      price: 92000,
+      detectedAt: 1_750_260_000_000,
+    });
+    const hit2 = makeHit({
+      symbol: 'ETHUSDT',
+      ticker: 'ETH/USDT',
+      tf: '4h',
+      scope: 'major',
+      kind: 'CHoCH',
+      label: 'OTE CH M',
+      direction: 'bearish',
+      startTime: 1_750_205_000,
+      endTime: 1_750_255_000,
+      price: 3100,
+      detectedAt: 1_750_265_000_000,
+    });
+
+    // Scan #2 finishes first
+    const c2 = store.commitScanResults({
+      hits: [hit1, hit2],
+      scanSequence: 2,
+      scannedPairs: 150,
+      lastScanAtMs: 1_750_270_000_000,
+      lastScanDurationMs: 2100,
+      scannerFilters: DEFAULT_SCANNER_FILTERS,
+    });
+    assert.equal(c2.committed, true);
+    const snapV2 = store.getSnapshot();
+    const versionAtScan2 = snapV2.snapshotVersion;
+    assert.equal(snapV2.items.length, 2);
+
+    // Concurrent stale Scan #1 finishes late -> MUST be dropped!
+    const c1Late = store.commitScanResults({
+      hits: [hit1],
+      scanSequence: 1,
+      scannedPairs: 150,
+      lastScanAtMs: 1_750_269_000_000,
+      lastScanDurationMs: 4000,
+      scannerFilters: DEFAULT_SCANNER_FILTERS,
+    });
+    assert.equal(c1Late.committed, false);
+    assert.equal(store.getSnapshotVersion(), versionAtScan2);
+    assert.equal(store.getSnapshot().items.length, 2);
+
+    // Client polling with sinceVersion === current -> notModified=true, no redundant items
+    const pollUnchanged = store.buildFeedResponse({
+      sinceVersion: versionAtScan2,
+      isScanning: false,
+      telegramConfigured: true,
+    });
+    assert.equal(pollUnchanged.notModified, true);
+    assert.equal(pollUnchanged.items, undefined);
+    assert.equal(pollUnchanged.snapshotVersion, versionAtScan2);
+
+    // Newer Scan #3 drops hit1 -> bumps snapshotVersion, old snapshot reference stays frozen
+    const c3 = store.commitScanResults({
+      hits: [hit2],
+      scanSequence: 3,
+      scannedPairs: 150,
+      lastScanAtMs: 1_750_275_000_000,
+      lastScanDurationMs: 1900,
+      scannerFilters: DEFAULT_SCANNER_FILTERS,
+    });
+    assert.equal(c3.committed, true);
+    assert.ok(c3.snapshot.snapshotVersion > versionAtScan2);
+    assert.equal(snapV2.items.length, 2, 'Old atomic snapshot reference must remain immutable');
+    assert.equal(store.getSnapshot().items.length, 1);
+
+    // Client polling with stale sinceVersion receives full updated list
+    const pollUpdated = store.buildFeedResponse({
+      sinceVersion: versionAtScan2,
+      isScanning: false,
+      telegramConfigured: true,
+      queryFilters: normalizeFeedQueryFilters({ direction: 'bearish' }),
+    });
+    assert.equal(pollUpdated.notModified, false);
+    assert.equal(pollUpdated.count, 1);
+    assert.equal(pollUpdated.items![0].symbol, 'ETHUSDT');
+
+    // Security check: zero secret keys anywhere in serialized payload
+    const serialized = JSON.stringify(pollUpdated);
+    for (const forbidden of ['botToken', 'chatId', 'maskedToken', 'apiKey', 'GEMINI_API_KEY']) {
+      assert.equal(serialized.includes(forbidden), false, `Feed payload must not expose ${forbidden}`);
+    }
+  });
+
+  console.log(`\nAll ${passed} signal feed tests passed!`);
+}
+
+runTests();

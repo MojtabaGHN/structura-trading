@@ -305,6 +305,9 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     origPoints: ChartAnchor[];
   } | null>(null);
   const rafIdRef = useRef<number | null>(null);
+  const axisSyncRafRef = useRef<number | null>(null);
+  const settleRafRef = useRef<number | null>(null);
+  const isContinuousSyncActiveRef = useRef<boolean>(false);
 
   drawingsRef.current = drawings;
   draftRef.current = draftDrawing;
@@ -435,6 +438,67 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     });
   }, [drawNow]);
 
+  const scheduleSettleRedraw = useCallback(
+    (frames = 4) => {
+      if (settleRafRef.current !== null) {
+        cancelAnimationFrame(settleRafRef.current);
+        settleRafRef.current = null;
+      }
+      let remaining = frames;
+      const step = () => {
+        drawNow();
+        remaining -= 1;
+        if (remaining > 0) {
+          settleRafRef.current = window.requestAnimationFrame(step);
+        } else {
+          settleRafRef.current = null;
+        }
+      };
+      settleRafRef.current = window.requestAnimationFrame(step);
+    },
+    [drawNow]
+  );
+
+  const stopContinuousOverlaySync = useCallback(() => {
+    isContinuousSyncActiveRef.current = false;
+    if (axisSyncRafRef.current !== null) {
+      cancelAnimationFrame(axisSyncRafRef.current);
+      axisSyncRafRef.current = null;
+    }
+    scheduleSettleRedraw(4);
+  }, [scheduleSettleRedraw]);
+
+  const startContinuousOverlaySync = useCallback(() => {
+    if (settleRafRef.current !== null) {
+      cancelAnimationFrame(settleRafRef.current);
+      settleRafRef.current = null;
+    }
+    if (isContinuousSyncActiveRef.current) return;
+    isContinuousSyncActiveRef.current = true;
+
+    const tick = () => {
+      if (!isContinuousSyncActiveRef.current) {
+        axisSyncRafRef.current = null;
+        return;
+      }
+      drawNow();
+      axisSyncRafRef.current = window.requestAnimationFrame(tick);
+    };
+    axisSyncRafRef.current = window.requestAnimationFrame(tick);
+
+    const handleGlobalEnd = () => {
+      window.removeEventListener('pointerup', handleGlobalEnd);
+      window.removeEventListener('pointercancel', handleGlobalEnd);
+      window.removeEventListener('touchend', handleGlobalEnd);
+      window.removeEventListener('touchcancel', handleGlobalEnd);
+      stopContinuousOverlaySync();
+    };
+    window.addEventListener('pointerup', handleGlobalEnd, { passive: true });
+    window.addEventListener('pointercancel', handleGlobalEnd, { passive: true });
+    window.addEventListener('touchend', handleGlobalEnd, { passive: true });
+    window.addEventListener('touchcancel', handleGlobalEnd, { passive: true });
+  }, [drawNow, stopContinuousOverlaySync]);
+
   useEffect(() => {
     scheduleRedraw();
   }, [
@@ -564,6 +628,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
         borderColor: darkMode ? '#2A2E39' : '#E0E3EB',
         scaleMargins: { top: 0.1, bottom: 0.12 },
         autoScale: true,
+        minimumWidth: 58,
       },
       timeScale: {
         borderColor: darkMode ? '#2A2E39' : '#E0E3EB',
@@ -577,10 +642,11 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
         mouseWheel: true,
         pressedMouseMove: true,
         horzTouchDrag: true,
-        vertTouchDrag: false,
+        vertTouchDrag: true,
       },
       handleScale: {
         axisPressedMouseMove: { time: true, price: true },
+        axisDoubleClickReset: { time: true, price: true },
         mouseWheel: true,
         pinch: true,
       },
@@ -666,6 +732,15 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       if (rafIdRef.current !== null) {
         cancelAnimationFrame(rafIdRef.current);
         rafIdRef.current = null;
+      }
+      isContinuousSyncActiveRef.current = false;
+      if (axisSyncRafRef.current !== null) {
+        cancelAnimationFrame(axisSyncRafRef.current);
+        axisSyncRafRef.current = null;
+      }
+      if (settleRafRef.current !== null) {
+        cancelAnimationFrame(settleRafRef.current);
+        settleRafRef.current = null;
       }
       ro.disconnect();
       chart.remove();
@@ -937,12 +1012,13 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     isAwayFromLiveRef.current = false;
     setIsAwayFromLive(false);
     scheduleRedraw();
+    scheduleSettleRedraw(3);
     const maybePromise = onResetToLive?.();
     if (maybePromise && typeof (maybePromise as Promise<void>).finally === 'function') {
       setIsRefreshing(true);
       (maybePromise as Promise<void>).finally(() => setIsRefreshing(false));
     }
-  }, [analysis, candles, onResetToLive, scheduleRedraw]);
+  }, [analysis, candles, onResetToLive, scheduleRedraw, scheduleSettleRedraw]);
 
   const resetLatestRef = useRef<() => void>(resetLatest);
   resetLatestRef.current = resetLatest;
@@ -1173,7 +1249,6 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
 
   // Capture-phase selection & dragging in Cursor mode without breaking native chart pan/zoom
   const handleStagePointerDownCapture = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (activeTool !== 'cursor' || e.button !== 0) return;
     const targetEl = e.target as HTMLElement | null;
     if (targetEl?.closest('[data-chart-ui="true"]')) return;
 
@@ -1182,11 +1257,22 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     const coords = getStageCoords(e.clientX, e.clientY);
     if (!chart || !series || !coords) return;
 
-    if (coords.x > paneDims.width || coords.y > paneDims.height) {
-      if (coords.x > paneDims.width && coords.y <= paneDims.height && !isAwayFromLiveRef.current) {
+    const livePaneW = paneSizeRef.current.width;
+    const livePaneH = paneSizeRef.current.height;
+    const isOnRightPriceAxis = coords.x >= livePaneW - 2 && coords.y <= livePaneH;
+
+    if (isOnRightPriceAxis) {
+      startContinuousOverlaySync();
+      if (!isAwayFromLiveRef.current) {
         isAwayFromLiveRef.current = true;
         setIsAwayFromLive(true);
       }
+      return;
+    }
+
+    if (activeTool !== 'cursor' || e.button !== 0) return;
+
+    if (coords.x > livePaneW || coords.y > livePaneH) {
       return;
     }
 
@@ -1300,17 +1386,58 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     if (editDragRef.current) {
       editDragRef.current = null;
     }
-    scheduleRedraw();
+    if (isContinuousSyncActiveRef.current) {
+      stopContinuousOverlaySync();
+    } else {
+      scheduleRedraw();
+    }
+  };
+
+  const handleStageTouchStartCapture = (e: React.TouchEvent<HTMLDivElement>) => {
+    const targetEl = e.target as HTMLElement | null;
+    if (targetEl?.closest('[data-chart-ui="true"]')) return;
+    const touch = e.touches[0];
+    if (!touch) return;
+    const coords = getStageCoords(touch.clientX, touch.clientY);
+    if (!coords) return;
+    const livePaneW = paneSizeRef.current.width;
+    const livePaneH = paneSizeRef.current.height;
+    if (coords.x >= livePaneW - 2 && coords.y <= livePaneH && !isAwayFromLiveRef.current) {
+      isAwayFromLiveRef.current = true;
+      setIsAwayFromLive(true);
+    }
+    startContinuousOverlaySync();
+  };
+
+  const handleStageTouchMoveCapture = () => {
+    if (!isContinuousSyncActiveRef.current) {
+      scheduleRedraw();
+    }
+  };
+
+  const handleStageTouchEndCapture = () => {
+    if (isContinuousSyncActiveRef.current) {
+      stopContinuousOverlaySync();
+    } else {
+      scheduleSettleRedraw(4);
+    }
   };
 
   const handleStageDoubleClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (activeTool !== 'cursor') return;
     const targetEl = e.target as HTMLElement | null;
     if (targetEl?.closest('[data-chart-ui="true"]')) return;
     const chart = chartRef.current;
     const series = candleSeriesRef.current;
     const coords = getStageCoords(e.clientX, e.clientY);
     if (!chart || !series || !coords) return;
+
+    // Double-click on price/time axis resets scale in Lightweight Charts — resync overlays
+    if (coords.x >= paneSizeRef.current.width - 2 || coords.y >= paneSizeRef.current.height - 2) {
+      scheduleSettleRedraw(4);
+      return;
+    }
+
+    if (activeTool !== 'cursor') return;
 
     const hit = hitTestDrawings(
       coords.x,
@@ -1559,12 +1686,18 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
         {/* Interactive Chart Plot Stage */}
         <div
           ref={stageRef}
+          data-testid="chart-plot-stage"
           onPointerDownCapture={handleStagePointerDownCapture}
           onPointerMoveCapture={handleStagePointerMoveCapture}
           onPointerUpCapture={handleStagePointerUpCapture}
+          onPointerCancelCapture={handleStagePointerUpCapture}
+          onTouchStartCapture={handleStageTouchStartCapture}
+          onTouchMoveCapture={handleStageTouchMoveCapture}
+          onTouchEndCapture={handleStageTouchEndCapture}
+          onTouchCancelCapture={handleStageTouchEndCapture}
           onDoubleClick={handleStageDoubleClick}
           style={{ cursor: activeTool === 'cursor' ? cursorStyle : 'crosshair' }}
-          className="relative flex-1 min-h-0 h-full overflow-hidden"
+          className="relative flex-1 min-h-0 h-full overflow-hidden touch-none"
         >
         {/* Floating Style / Edit Strip when a drawing is selected */}
         {selectedDrawing && !textEditor && (
@@ -1691,7 +1824,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       />
 
         {/* TradingView Lightweight Charts Container */}
-        <div ref={containerRef} className="absolute inset-0 w-full h-full" />
+        <div ref={containerRef} className="absolute inset-0 w-full h-full touch-none" />
         </div>
       </div>
     </div>

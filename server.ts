@@ -9,7 +9,7 @@ import {
   getWitnessSymbols,
   SYMBOL_CATALOG,
   SYMBOL_MAP,
-  SymbolDefinition,
+  type SymbolDefinition,
 } from './src/engine/symbolCatalog.ts';
 import {
   analyzeMarketStructure,
@@ -17,7 +17,43 @@ import {
   formatPrice,
   TIMEFRAME_LABELS,
 } from './src/engine/marketStructure.ts';
-import { renderOteChartPng, type TradeChartLevels } from './src/engine/chartSnapshot.ts';
+import { renderOteChartPng, renderOteChartSnapshot } from './src/engine/chartSnapshot.ts';
+import {
+  buildChartAnalysisGeometry,
+  buildWitnessPairAnalysis,
+  computeSmartSnapshotWindow,
+  findTriggerBreak,
+  matchOteZoneStrictly,
+  METADATA_TIMESTAMP_UNIT,
+  parseStableZoneId,
+  SIGNAL_ANALYSIS_SCHEMA_VERSION,
+  TIMESTAMP_UNIT,
+  type ChartAnchorName,
+  type ChartFramingOptions,
+  type ChartZoomMode,
+  type SignalAnalysisResponse,
+  type SmartSnapshotWindowResult,
+} from './src/engine/signalAnalysis.ts';
+import {
+  buildCanonicalSignalId,
+  normalizeFeedQueryFilters,
+  SIGNAL_FEED_SCHEMA_VERSION,
+  SignalFeedStore,
+  type FeedDecisionSource,
+  type FeedScannerFilters,
+  type FeedSignalItem,
+  type PersistedSignalState,
+} from './src/engine/signalFeed.ts';
+import {
+  buildAnalysisCacheKey,
+  SignalAnalysisCacheManager,
+  type AnalysisCacheEntry,
+  type DecisionOverlay,
+} from './src/engine/analysisCache.ts';
+import {
+  buildSignalReasonInfo,
+  buildSignalStrategyInfo,
+} from './src/engine/signalStrategy.ts';
 import type {
   MarketConfluenceSnapshot,
   OteMarketScope,
@@ -40,22 +76,18 @@ const __dirname = path.dirname(__filename);
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
-const FORWARD_ONLY = process.env.FORWARD_ONLY === '1';
 
 app.use(express.json({ limit: '15mb' }));
-// In local forward-only mode, expose only the journal and the public price feed.
-if (FORWARD_ONLY) {
-  app.use((req, res, next) => {
-    if (req.path.startsWith('/api/forward/') || req.path === '/api/klines') return next();
-    res.status(404).json({ ok: false, error: 'Not available in forward-only mode' });
-  });
-}
 
 // Enable CORS on /api/*, /signals*, and /health so iOS Simulator / Xcode / external clients can call the API cleanly
 app.use(['/api', '/signals', '/health'], (req, res, next) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, If-None-Match');
+  res.setHeader(
+    'Access-Control-Expose-Headers',
+    'ETag, X-Snapshot-Version, X-Chart-Zoom, X-Chart-Visible-Bars, X-Chart-Total-Bars, X-Chart-From-Time, X-Chart-To-Time, X-Chart-All-Anchors-In-Frame, X-Chart-History-Status, X-Chart-Signal-Id, X-Chart-Render-Ms, X-Analysis-Cache, X-Analysis-Computed-At, X-Analysis-Age-Ms'
+  );
   if (req.method === 'OPTIONS') {
     res.sendStatus(204);
     return;
@@ -1418,6 +1450,25 @@ const SCANNER_CACHE_TTL_MS = 45_000;
 const SCAN_CONCURRENCY = 10;
 
 const scannerCandleCache = new Map<string, { fetchedAt: number; candles: CandleRecord[] }>();
+const scannerCandleInFlight = new Map<string, Promise<CandleRecord[]>>();
+
+const signalAnalysisCache = new SignalAnalysisCacheManager({
+  maxFreshAgeMs: 120_000,
+  softRefreshAgeMs: 60_000,
+  maxStaleFallbackAgeMs: 10 * 60_000,
+  maxForegroundConcurrency: 3,
+  maxPrewarmConcurrency: 2,
+  maxEntries: 180,
+});
+
+class AnalysisUpstreamError extends Error {
+  readonly reason: string;
+  constructor(reason: string, message?: string) {
+    super(message ?? 'Upstream market data temporarily unavailable');
+    this.name = 'AnalysisUpstreamError';
+    this.reason = reason;
+  }
+}
 
 interface TelegramRuntimeState {
   botToken: string;
@@ -1523,7 +1574,16 @@ function loadSignalsHistory(): void {
             typeof s.pullbackPower === 'number' &&
             s.impulsePower > s.pullbackPower
         )
-        .sort((a, b) => b.sentAt - a.sentAt)
+        .sort((a, b) => {
+          if (b.sentAt !== a.sentAt) return b.sentAt - a.sentAt;
+          const confA = a.confluence?.status === 'strong_ote' ? 1 : 0;
+          const confB = b.confluence?.status === 'strong_ote' ? 1 : 0;
+          if (confB !== confA) return confB - confA;
+          if ((b.powerRatio ?? 0) !== (a.powerRatio ?? 0)) {
+            return (b.powerRatio ?? 0) - (a.powerRatio ?? 0);
+          }
+          return a.dedupeKey.localeCompare(b.dedupeKey);
+        })
         .slice(0, MAX_SIGNAL_HISTORY);
     }
   } catch {
@@ -1554,23 +1614,163 @@ function recordTelegramSignal(hit: OteScanHit, touchLevel: 1 | 2 | 3): void {
     touchLevel,
     retracementPct: Number(hit.retracementPct.toFixed(1)),
     price: hit.price,
-    sentAt: Date.now(),
+    sentAt: hit.detectedAt,
     impulsePower: hit.comparison?.impulsePower,
     pullbackPower: hit.comparison?.pullbackPower,
     powerRatio: hit.comparison?.powerRatio,
     grade: hit.comparison?.grade,
     confluence: hit.confluence,
   };
-  // Replace older level entry for the same OTE zone so the newest touch stays at top cleanly
-  recentSignals = [entry, ...recentSignals.filter((s) => s.dedupeKey !== hit.dedupeKey)].slice(
-    0,
-    MAX_SIGNAL_HISTORY
-  );
+  const updated = [entry, ...recentSignals.filter((s) => s.dedupeKey !== hit.dedupeKey)];
+  updated.sort((a, b) => {
+    if (b.sentAt !== a.sentAt) return b.sentAt - a.sentAt;
+    const confA = a.confluence?.status === 'strong_ote' ? 1 : 0;
+    const confB = b.confluence?.status === 'strong_ote' ? 1 : 0;
+    if (confB !== confA) return confB - confA;
+    if ((b.powerRatio ?? 0) !== (a.powerRatio ?? 0)) {
+      return (b.powerRatio ?? 0) - (a.powerRatio ?? 0);
+    }
+    return a.dedupeKey.localeCompare(b.dedupeKey);
+  });
+  recentSignals = updated.slice(0, MAX_SIGNAL_HISTORY);
   saveSignalsHistory();
 }
 
 loadNotifiedOteCache();
 loadSignalsHistory();
+
+// Immutable confirmation snapshots: once a signal is confirmed, its exact primary + witness
+// chart analysis is frozen and persisted so later price movements NEVER overwrite or mutate it.
+const CONFIRMED_SNAPSHOTS_PATH = path.join(__dirname, '.ote_confirmed_snapshots.json');
+const MAX_CONFIRMED_SNAPSHOTS = 500;
+const confirmedAnalysisSnapshots = new Map<string, SignalAnalysisResponse>();
+const confirmedSnapshotIdByZone = new Map<string, string>();
+
+function loadConfirmedSnapshots(): void {
+  try {
+    if (!fs.existsSync(CONFIRMED_SNAPSHOTS_PATH)) return;
+    const raw = JSON.parse(fs.readFileSync(CONFIRMED_SNAPSHOTS_PATH, 'utf8'));
+    if (!Array.isArray(raw)) return;
+    for (const item of raw) {
+      if (
+        item &&
+        typeof item === 'object' &&
+        item.ok === true &&
+        typeof item.schemaVersion === 'string' &&
+        item.signal &&
+        typeof item.signal.signalId === 'string' &&
+        typeof item.signal.stableZoneId === 'string'
+      ) {
+        const snap = item as SignalAnalysisResponse;
+        confirmedAnalysisSnapshots.set(snap.signal.signalId, snap);
+        confirmedSnapshotIdByZone.set(snap.signal.stableZoneId, snap.signal.signalId);
+      }
+    }
+  } catch {
+    // Ignore malformed or missing snapshot file
+  }
+}
+
+function saveConfirmedSnapshots(): void {
+  try {
+    const list = Array.from(confirmedAnalysisSnapshots.values());
+    fs.writeFileSync(CONFIRMED_SNAPSHOTS_PATH, JSON.stringify(list), 'utf8');
+  } catch {
+    // Ignore transient disk write errors
+  }
+}
+
+function findConfirmedSnapshot(
+  idOrZoneId: string,
+  stableZoneId?: string | null
+): SignalAnalysisResponse | null {
+  const direct = confirmedAnalysisSnapshots.get(idOrZoneId);
+  if (direct) return direct;
+  const byZoneKey = confirmedSnapshotIdByZone.get(idOrZoneId);
+  if (byZoneKey) {
+    const snap = confirmedAnalysisSnapshots.get(byZoneKey);
+    if (snap) return snap;
+  }
+  if (stableZoneId) {
+    const mappedId = confirmedSnapshotIdByZone.get(stableZoneId);
+    if (mappedId) {
+      const snap = confirmedAnalysisSnapshots.get(mappedId);
+      if (snap) return snap;
+    }
+  }
+  return null;
+}
+
+function saveImmutableConfirmedSnapshot(snapshot: SignalAnalysisResponse): SignalAnalysisResponse {
+  // Immutability guarantee: never overwrite an already-frozen snapshot for the same signal/zone.
+  const existing = findConfirmedSnapshot(snapshot.signal.signalId, snapshot.signal.stableZoneId);
+  if (existing) return existing;
+
+  const frozenCopy = JSON.parse(JSON.stringify(snapshot)) as SignalAnalysisResponse;
+  frozenCopy.source = 'confirmed_snapshot';
+  frozenCopy.isFrozenSnapshot = true;
+
+  confirmedAnalysisSnapshots.set(frozenCopy.signal.signalId, frozenCopy);
+  confirmedSnapshotIdByZone.set(frozenCopy.signal.stableZoneId, frozenCopy.signal.signalId);
+
+  while (confirmedAnalysisSnapshots.size > MAX_CONFIRMED_SNAPSHOTS) {
+    const oldestKey = confirmedAnalysisSnapshots.keys().next().value;
+    if (!oldestKey) break;
+    const oldest = confirmedAnalysisSnapshots.get(oldestKey);
+    confirmedAnalysisSnapshots.delete(oldestKey);
+    if (oldest) {
+      confirmedSnapshotIdByZone.delete(oldest.signal.stableZoneId);
+    }
+  }
+
+  saveConfirmedSnapshots();
+  return frozenCopy;
+}
+
+loadConfirmedSnapshots();
+
+// Persistent decision + journal + telegram delivery state shared across devices & server reloads
+const SIGNAL_DECISIONS_PATH = path.join(__dirname, '.ote_signal_decisions.json');
+let scanSequenceCounter = 0;
+
+function getCurrentScannerFilters(): FeedScannerFilters {
+  return {
+    marketScope: telegramState.marketScope,
+    timeframes: [...telegramState.timeframes],
+    includeBos: telegramState.includeBos,
+    includeChoch: telegramState.includeChoch,
+    sensitivity: telegramState.sensitivity,
+    impulseGreaterThanPullback: true,
+  };
+}
+
+function saveSignalDecisionsToDisk(states: PersistedSignalState[]): void {
+  try {
+    fs.writeFileSync(SIGNAL_DECISIONS_PATH, JSON.stringify(states), 'utf8');
+  } catch {
+    // Ignore transient disk write errors
+  }
+}
+
+const signalFeedStore = new SignalFeedStore({
+  initialScannerFilters: getCurrentScannerFilters(),
+  hasConfirmedSnapshotFn: (signalId, stableZoneId) =>
+    Boolean(findConfirmedSnapshot(signalId, stableZoneId)),
+  notifiedLevelFn: (stableZoneId) => notifiedOteLevelMap.get(stableZoneId) ?? 0,
+  onPersistState: saveSignalDecisionsToDisk,
+});
+
+function loadSignalDecisionsFromDisk(): void {
+  try {
+    if (!fs.existsSync(SIGNAL_DECISIONS_PATH)) return;
+    const raw = JSON.parse(fs.readFileSync(SIGNAL_DECISIONS_PATH, 'utf8'));
+    signalFeedStore.loadPersistedStates(raw);
+  } catch {
+    // Ignore malformed or missing decisions file
+  }
+}
+
+loadSignalDecisionsFromDisk();
 
 const TOUCH_LEVEL_FA: Record<1 | 2 | 3, string> = {
   1: 'سطح ۱ · 0.618 (ورود OTE)',
@@ -1906,13 +2106,46 @@ async function handleTelegramCallbackQuery(
 
   const decision: 'confirm' | 'reject' = isConfirm ? 'confirm' : 'reject';
   const key = data.slice(isConfirm ? 'confirm:'.length : 'reject:'.length) || 'signal';
-  telegramDecisions.set(key, { decision, at: Date.now() });
+  const decisionRecord = { decision, at: Date.now(), source: 'telegram' as const };
+  const matchedHit =
+    telegramState.lastHits.find(
+      (h) =>
+        h.id === key ||
+        h.dedupeKey === key ||
+        buildHitActionKey(h, h.touchLevel ?? 1) === key
+    ) ?? null;
+
+  let blockedByJournal = false;
+  if (matchedHit) {
+    const mutation = signalFeedStore.setDecision({
+      idOrZoneId: matchedHit.dedupeKey,
+      decision,
+      source: 'telegram',
+      nowMs: decisionRecord.at,
+    });
+    if (!mutation.ok) {
+      blockedByJournal = true;
+    } else {
+      telegramDecisions.set(key, decisionRecord);
+      telegramDecisions.set(matchedHit.id, decisionRecord);
+      telegramDecisions.set(matchedHit.dedupeKey, decisionRecord);
+      if (isConfirm && !findConfirmedSnapshot(matchedHit.id, matchedHit.dedupeKey)) {
+        void captureAndFreezeConfirmedSnapshot(matchedHit, decisionRecord).catch(() => {});
+      }
+    }
+  } else {
+    telegramDecisions.set(key, decisionRecord);
+  }
   if (telegramDecisions.size > 1000) {
     const firstKey = telegramDecisions.keys().next().value;
     if (firstKey) telegramDecisions.delete(firstKey);
   }
 
-  const statusText = isConfirm ? '✅ Confirmed' : '❌ Rejected';
+  const statusText = blockedByJournal
+    ? '⚠️ ثبت‌شده در ژورنال (قابل رد نیست)'
+    : isConfirm
+      ? '✅ Confirmed'
+      : '❌ Rejected';
   await fetch(
     `https://api.telegram.org/bot${encodeURIComponent(botToken)}/answerCallbackQuery`,
     {
@@ -2166,46 +2399,57 @@ async function fetchScannerCandles(symDef: SymbolDefinition, interval: Timeframe
     return scanCached.candles;
   }
 
-  let candles: CandleRecord[] = [];
-  if (symDef.provider === 'binance') {
-    // Fast single-page 1000-bar fetch for rapid market-wide scanning
-    const query = `symbol=${encodeURIComponent(symDef.id)}&interval=${encodeURIComponent(interval)}&limit=1000`;
-    const raw = await fetchJsonWithFallback(
-      [
-        `https://data-api.binance.vision/api/v3/klines?${query}`,
-        `https://api.binance.com/api/v3/klines?${query}`,
-      ],
-      8500
-    );
-    if (Array.isArray(raw)) {
-      candles = (raw as unknown[][])
-        .map((row) => ({
-          time: Math.floor(Number(row[0]) / 1000),
-          open: Number(row[1]),
-          high: Number(row[2]),
-          low: Number(row[3]),
-          close: Number(row[4]),
-          volume: Number(row[5]),
-        }))
-        .filter((c) => Number.isFinite(c.close) && c.close > 0);
-    }
-  } else if (symDef.provider === 'btc_cross' && symDef.upstreamSymbol) {
-    const crossRes = await fetchBtcCrossCandles(symDef.upstreamSymbol, interval, 'scanner');
-    candles = crossRes.candles;
-  } else if (symDef.provider === 'yahoo' && symDef.upstreamSymbol) {
-    candles = await fetchYahooSymbolCandles(symDef.upstreamSymbol, interval, symDef.precision);
-  } else if (symDef.provider === 'index') {
-    await buildAndCacheAllCryptoIndices(interval);
-    candles = klineCache.get(cacheKey)?.candles ?? [];
-  } else if (symDef.provider === 'iran_gold') {
-    const goldRes = await fetchIranGold18Candles(interval);
-    candles = goldRes.candles;
+  // Coalesce concurrent candle fetches for the exact same (symbol, interval)
+  const existingInFlight = scannerCandleInFlight.get(cacheKey);
+  if (existingInFlight) {
+    return existingInFlight;
   }
 
-  if (candles.length >= 40) {
-    scannerCandleCache.set(cacheKey, { fetchedAt: Date.now(), candles });
-  }
-  return candles;
+  const fetchJob = (async (): Promise<CandleRecord[]> => {
+    let candles: CandleRecord[] = [];
+    if (symDef.provider === 'binance') {
+      // Fast single-page 1000-bar fetch; retry data-api.binance.vision once before api.binance.com (which can 451 in US regions)
+      const query = `symbol=${encodeURIComponent(symDef.id)}&interval=${encodeURIComponent(interval)}&limit=1000`;
+      const visionUrl = `https://data-api.binance.vision/api/v3/klines?${query}`;
+      const mainUrl = `https://api.binance.com/api/v3/klines?${query}`;
+      const raw = await fetchJsonWithFallback([visionUrl, visionUrl, mainUrl], 5000);
+      if (Array.isArray(raw)) {
+        candles = (raw as unknown[][])
+          .map((row) => ({
+            time: Math.floor(Number(row[0]) / 1000),
+            open: Number(row[1]),
+            high: Number(row[2]),
+            low: Number(row[3]),
+            close: Number(row[4]),
+            volume: Number(row[5]),
+          }))
+          .filter((c) => Number.isFinite(c.close) && c.close > 0);
+      }
+    } else if (symDef.provider === 'btc_cross' && symDef.upstreamSymbol) {
+      const crossRes = await fetchBtcCrossCandles(symDef.upstreamSymbol, interval, 'scanner');
+      candles = crossRes.candles;
+    } else if (symDef.provider === 'yahoo' && symDef.upstreamSymbol) {
+      candles = await fetchYahooSymbolCandles(symDef.upstreamSymbol, interval, symDef.precision);
+    } else if (symDef.provider === 'index') {
+      await buildAndCacheAllCryptoIndices(interval);
+      candles = klineCache.get(cacheKey)?.candles ?? [];
+    } else if (symDef.provider === 'iran_gold') {
+      const goldRes = await fetchIranGold18Candles(interval);
+      candles = goldRes.candles;
+    }
+
+    if (candles.length >= 40) {
+      scannerCandleCache.set(cacheKey, { fetchedAt: Date.now(), candles });
+    }
+    return candles;
+  })().finally(() => {
+    if (scannerCandleInFlight.get(cacheKey) === fetchJob) {
+      scannerCandleInFlight.delete(cacheKey);
+    }
+  });
+
+  scannerCandleInFlight.set(cacheKey, fetchJob);
+  return fetchJob;
 }
 
 async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
@@ -2219,6 +2463,7 @@ async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
   }
 
   const shouldSendAlerts = Boolean(options?.sendAlerts);
+  const myScanSequence = ++scanSequenceCounter;
   activeScanPromise = (async () => {
     telegramState.isScanning = true;
     const startedAt = Date.now();
@@ -2341,13 +2586,43 @@ async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
                 }
               }
 
+              // Determine the exact deterministic candle timestamp when the current unbroken OTE visit
+              // first qualified (touching OTE with Impulse > Pullback). Using the exchange candle timestamp
+              // ensures newest-found signals appear first AND every server/client sees the exact same order.
+              const minVisitIdx = Math.max(0, zone.endIndex + 1);
+              let visitStartIdx = latestIdx;
+              while (visitStartIdx > minVisitIdx) {
+                const prevBar = candles[visitStartIdx - 1];
+                if (prevBar.low <= zoneHigh && prevBar.high >= zoneLow) {
+                  visitStartIdx--;
+                } else {
+                  break;
+                }
+              }
+              let entryIdx = latestIdx;
+              for (let i = visitStartIdx; i <= latestIdx; i++) {
+                if (isImpulseFasterAtBar(candles, zone, i, zoneLow, zoneHigh)) {
+                  entryIdx = i;
+                  break;
+                }
+              }
+              const entryTimeMs = candles[entryIdx].time * 1000;
+
               // Use immutable pivot timestamps (startTime/endTime) instead of shifting sliding-window bar indices
               // so opening a new candle NEVER changes the key or causes duplicate Telegram alerts!
               const dedupeKey = `${symDef.id}:${tf}:${zone.scope}:${zone.kind}:${zone.direction}:${zone.startTime}:${zone.endTime}`;
               const prevNotifiedLevel = notifiedOteLevelMap.get(dedupeKey) ?? 0;
 
               const hit: OteScanHit = {
-                id: `${symDef.id}-${tf}-${zone.scope}-${zone.kind}-${zone.direction}-${zone.startTime}-${zone.endTime}`,
+                id: buildCanonicalSignalId(
+                  symDef.id,
+                  tf,
+                  zone.scope,
+                  zone.kind,
+                  zone.direction,
+                  zone.startTime,
+                  zone.endTime
+                ),
                 dedupeKey,
                 symbol: symDef.id,
                 ticker: symDef.ticker,
@@ -2370,7 +2645,7 @@ async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
                 touchLevelLabel: TOUCH_LEVEL_FA[liveLevel],
                 waveStartPrice: zone.startPrice,
                 waveEndPrice: zone.endPrice,
-                detectedAt: Date.now(),
+                detectedAt: entryTimeMs,
                 notifiedTelegram: prevNotifiedLevel >= liveLevel,
                 comparison: zone.comparison,
               };
@@ -2561,12 +2836,37 @@ async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
         hit.confluence = confluence;
       }
 
-      // Sort: highest Timeframe first (1d -> 4h -> 30m -> 15m -> 5m), strong cross-pair OTE confluence next, then Quality Score
+      // Attach additive existing-signal classification (`strategy`) and strictly fact-verified `signalReason`
+      for (const ctx of foundContexts) {
+        const hit = ctx.hit;
+        const verifiedTriggerBreak = findTriggerBreak(ctx.analysis, ctx.zone);
+        hit.strategy = buildSignalStrategyInfo(hit.kind, hit.scope);
+        hit.signalReason = buildSignalReasonInfo({
+          kind: hit.kind,
+          scope: hit.scope,
+          direction: hit.direction,
+          triggerBreak: verifiedTriggerBreak,
+          touchType: hit.touchType,
+          touchLevel: hit.touchLevel ?? null,
+          retracementPct: hit.retracementPct,
+          comparison: hit.comparison ?? null,
+          confluence: hit.confluence ?? null,
+        });
+      }
+
+      // Sort canonically by NEWEST FOUND SIGNAL FIRST (not by timeframe!), 100% deterministic across
+      // dev, published Cloud Run, sidebar, OTE scanner, and iOS /api/signals:
+      // 1) Most recent OTE entry candle timestamp (detectedAt DESC)
+      // 2) Strong cross-pair OTE confluence
+      // 3) Quality Score
+      // 4) Inside OTE touch before near-edge
+      // 5) Closest to 70.5% sweet spot
+      // 6) Deterministic dedupeKey tie-breaker
       foundContexts.sort((ca, cb) => {
         const a = ca.hit;
         const b = cb.hit;
-        if (TF_PRIORITY[b.timeframe] !== TF_PRIORITY[a.timeframe]) {
-          return TF_PRIORITY[b.timeframe] - TF_PRIORITY[a.timeframe];
+        if (b.detectedAt !== a.detectedAt) {
+          return b.detectedAt - a.detectedAt;
         }
         const confA = a.confluence?.status === 'strong_ote' ? 1 : 0;
         const confB = b.confluence?.status === 'strong_ote' ? 1 : 0;
@@ -2575,7 +2875,9 @@ async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
         const scoreB = b.comparison?.score ?? 0;
         if (scoreB !== scoreA) return scoreB - scoreA;
         if (a.touchType !== b.touchType) return a.touchType === 'inside' ? -1 : 1;
-        return Math.abs(a.retracementPct - 70.5) - Math.abs(b.retracementPct - 70.5);
+        const distDiff = Math.abs(a.retracementPct - 70.5) - Math.abs(b.retracementPct - 70.5);
+        if (Math.abs(distDiff) > 1e-6) return distDiff;
+        return a.dedupeKey.localeCompare(b.dedupeKey);
       });
 
       const foundHits = foundContexts.map((c) => c.hit);
@@ -2656,72 +2958,45 @@ async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
         saveNotifiedOteCache();
       }
 
-      // Live-sync recentSignals with ALL coins CURRENTLY inside an active OTE zone (Impulse > Pullback):
-      // - Every coin inside OTE stays visible in the live "سیگنال‌ها" side rail as long as price remains in OTE.
-      // - The moment price exits OTE (or pullback catches up to impulse), it is automatically removed.
-      // - Newly entering coins get the current timestamp and pop to the top; existing ones keep their original timestamp.
-      const existingByKey = new Map(recentSignals.map((s) => [s.dedupeKey, s]));
-      const syncedSignals: TelegramSignalLog[] = [];
-      const syncNow = Date.now();
-      for (const ctx of foundContexts) {
-        const liveHit = ctx.hit;
-        if (
-          !liveHit.comparison ||
-          liveHit.comparison.impulsePower <= liveHit.comparison.pullbackPower
-        ) {
-          continue;
-        }
-        const prev = existingByKey.get(liveHit.dedupeKey);
-        if (prev) {
-          syncedSignals.push({
-            ...prev,
-            touchLevel: ctx.liveLevel,
-            price: liveHit.price,
-            retracementPct: Number(liveHit.retracementPct.toFixed(1)),
-            impulsePower: liveHit.comparison.impulsePower,
-            pullbackPower: liveHit.comparison.pullbackPower,
-            powerRatio: liveHit.comparison.powerRatio,
-            grade: liveHit.comparison.grade,
-            confluence: liveHit.confluence,
-          });
-        } else {
-          syncedSignals.push({
-            id: `${liveHit.dedupeKey}:L${ctx.liveLevel}:${syncNow}`,
-            dedupeKey: liveHit.dedupeKey,
-            symbol: liveHit.symbol,
-            ticker: liveHit.ticker,
-            faName: liveHit.faName,
-            timeframe: liveHit.timeframe,
-            tfLabel: liveHit.tfLabel,
-            kind: liveHit.kind,
-            label: liveHit.label,
-            direction: liveHit.direction,
-            touchLevel: ctx.liveLevel,
-            retracementPct: Number(liveHit.retracementPct.toFixed(1)),
-            price: liveHit.price,
-            sentAt: syncNow,
-            impulsePower: liveHit.comparison.impulsePower,
-            pullbackPower: liveHit.comparison.pullbackPower,
-            powerRatio: liveHit.comparison.powerRatio,
-            grade: liveHit.comparison.grade,
-            confluence: liveHit.confluence,
-          });
-        }
-      }
-
-      // Newest arrivals at top; tie-break by highest timeframe (1D -> 4H -> 30m -> 15m -> 5m)
-      syncedSignals.sort((a, b) => {
-        if (b.sentAt !== a.sentAt) return b.sentAt - a.sentAt;
-        if (TF_PRIORITY[b.timeframe] !== TF_PRIORITY[a.timeframe]) {
-          return TF_PRIORITY[b.timeframe] - TF_PRIORITY[a.timeframe];
-        }
-        return (b.powerRatio ?? 0) - (a.powerRatio ?? 0);
+      // Atomically commit the canonical feed snapshot FIRST so Web, OTE Scanner, and iOS
+      // always observe the exact same list, order, stable IDs, and persisted decision/journal states.
+      const scanFinishedAt = Date.now();
+      const durationMs = scanFinishedAt - startedAt;
+      const { snapshot: committedSnap } = signalFeedStore.commitScanResults({
+        hits: foundHits,
+        scanSequence: myScanSequence,
+        scannedPairs,
+        lastScanAtMs: scanFinishedAt,
+        lastScanDurationMs: durationMs,
+        scannerFilters: getCurrentScannerFilters(),
       });
 
-      const cappedSignals = syncedSignals.slice(0, MAX_SIGNAL_HISTORY);
+      // Mirror recentSignals directly from the committed atomic snapshot with identical immutable IDs & order
+      const syncedSignals: TelegramSignalLog[] = committedSnap.items.slice(0, MAX_SIGNAL_HISTORY).map((item) => ({
+        id: item.id,
+        dedupeKey: item.stableZoneId,
+        symbol: item.symbol,
+        ticker: item.ticker,
+        faName: item.faName,
+        timeframe: item.timeframe,
+        tfLabel: item.tfLabel,
+        kind: item.kind,
+        label: item.label,
+        direction: item.direction,
+        touchLevel: item.touchLevel,
+        retracementPct: item.retracementPct,
+        price: item.price,
+        sentAt: item.detectedAtMs,
+        impulsePower: item.impulsePower ?? undefined,
+        pullbackPower: item.pullbackPower ?? undefined,
+        powerRatio: item.powerRatio ?? undefined,
+        grade: item.grade ?? undefined,
+        confluence: item.confluence ?? undefined,
+      }));
+
       if (
-        cappedSignals.length !== recentSignals.length ||
-        cappedSignals.some(
+        syncedSignals.length !== recentSignals.length ||
+        syncedSignals.some(
           (s, i) =>
             s.dedupeKey !== recentSignals[i]?.dedupeKey ||
             s.price !== recentSignals[i]?.price ||
@@ -2729,15 +3004,20 @@ async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
             s.confluence?.status !== recentSignals[i]?.confluence?.status
         )
       ) {
-        recentSignals = cappedSignals;
+        recentSignals = syncedSignals;
         saveSignalsHistory();
       }
 
-      const durationMs = Date.now() - startedAt;
-      telegramState.lastScanAt = Date.now();
+      telegramState.lastScanAt = scanFinishedAt;
       telegramState.lastScanDurationMs = durationMs;
       telegramState.scannedPairs = scannedPairs;
       telegramState.lastHits = foundHits;
+
+      // Prune stale cache entries & prewarm active signal analyses asynchronously in the background
+      // (low concurrency, event-loop friendly) so iOS/Web opening any active signal hits warm cache immediately.
+      const activeZoneIds = new Set(foundHits.map((h) => h.dedupeKey));
+      signalAnalysisCache.pruneInactive(activeZoneIds, scanFinishedAt);
+      void schedulePostScanAnalysisPrewarm(foundContexts, scanFinishedAt);
 
       return { hits: foundHits, scannedPairs, durationMs, notifiedNow };
     } finally {
@@ -2755,12 +3035,13 @@ function rescheduleAutoScan() {
     autoScanTimer = null;
   }
   rescheduleCallbackPoller();
-  if (!telegramState.autoScanEnabled || !isTelegramConfigured()) return;
 
   const delayMs = Math.max(60, Math.min(3600, telegramState.intervalSec)) * 1000;
   autoScanTimer = setInterval(() => {
-    if (!telegramState.isScanning && telegramState.autoScanEnabled && isTelegramConfigured()) {
-      void runMarketOteScan({ sendAlerts: true });
+    if (!telegramState.isScanning) {
+      // Auto-scan keeps live signals continuously updated WITHOUT auto-sending Telegram alerts;
+      // Telegram delivery is triggered only on explicit user Confirm/Send from iOS or Web.
+      void runMarketOteScan({ sendAlerts: false });
     }
   }, delayMs);
 }
@@ -2898,8 +3179,23 @@ app.get('/api/confluence', async (req, res) => {
 });
 
 // GET sanitized Telegram & scanner configuration + last scan hits (never exposes raw token)
-app.get('/api/telegram/config', (_req, res) => {
+app.get('/api/telegram/config', async (_req, res) => {
+  try {
+    const staleMs = Math.max(60, telegramState.intervalSec) * 1000;
+    const isStale = !telegramState.lastScanAt || Date.now() - telegramState.lastScanAt > staleMs;
+
+    if (telegramState.lastHits.length === 0) {
+      await runMarketOteScan({ sendAlerts: false });
+    } else if (isStale && !telegramState.isScanning) {
+      void runMarketOteScan({ sendAlerts: false });
+    }
+  } catch {
+    // Serve latest known state if transient scan error occurs
+  }
+
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
   res.json({
+    snapshotVersion: signalFeedStore.getSnapshotVersion(),
     config: getPublicTelegramConfig(),
     hits: telegramState.lastHits,
     signals: recentSignals,
@@ -2975,17 +3271,19 @@ app.post('/api/telegram/config', (req, res) => {
   }
 
   telegramState.lastTelegramError = null;
+  signalFeedStore.updateScannerFilters(getCurrentScannerFilters());
   rescheduleAutoScan();
 
-  // Trigger an immediate live scan when auto-monitoring activates
+  // Trigger an immediate live scan when auto-monitoring activates (updates list only; no auto Telegram spam)
   if (telegramState.autoScanEnabled && isTelegramConfigured() && (!wasAutoScan || !wasConfigured)) {
     if (!telegramState.isScanning) {
-      void runMarketOteScan({ sendAlerts: true });
+      void runMarketOteScan({ sendAlerts: false });
     }
   }
 
   res.json({
     ok: true,
+    snapshotVersion: signalFeedStore.getSnapshotVersion(),
     config: getPublicTelegramConfig(),
   });
 });
@@ -3051,12 +3349,12 @@ app.post('/api/telegram/test', async (req, res) => {
   rescheduleAutoScan();
 
   if (telegramState.autoScanEnabled && isTelegramConfigured() && !telegramState.isScanning) {
-    void runMarketOteScan({ sendAlerts: true });
+    void runMarketOteScan({ sendAlerts: false });
   }
 
   res.json({
     ok: true,
-    message: 'پیام تست ارسال شد و رصد لایو بازار با ارسال تک‌به‌تک نوتیفیکیشن‌ها فعال گردید.',
+    message: 'پیام تست ارسال شد. اسکن خودکار لیست سیگنال‌ها فعال است و ارسال به تلگرام فقط با تأیید/ارسال شما انجام می‌شود.',
     config: getPublicTelegramConfig(),
   });
 });
@@ -3064,7 +3362,8 @@ app.post('/api/telegram/test', async (req, res) => {
 // POST trigger an immediate market-wide OTE scan across all selected coins & timeframes
 app.post('/api/ote-scanner/scan', async (req, res) => {
   const body = (req.body ?? {}) as Record<string, unknown>;
-  const sendAlerts = body.sendAlerts !== false;
+  // Never auto-send Telegram messages on scan unless explicitly requested
+  const sendAlerts = body.sendAlerts === true;
   try {
     const result = await runMarketOteScan({ sendAlerts });
     res.json({
@@ -3080,107 +3379,248 @@ app.post('/api/ote-scanner/scan', async (req, res) => {
 });
 
 // POST manually send one specific OTE hit card + PNG chart screenshot to Telegram
+// Supports optional { confirmed: true, registerJournal: true, journalEntryId: "...", note: "...", source: "ios"|"web" }
+// Confirmation, journal registration, and Telegram delivery are tracked & reported INDEPENDENTLY
+// so a Telegram failure NEVER rolls back or hides a confirmed / journal-registered trade.
 app.post('/api/ote-scanner/notify-hit', async (req, res) => {
   const body = (req.body ?? {}) as Record<string, unknown>;
-  const hitId = typeof body.hitId === 'string' ? body.hitId.trim() : '';
+  const rawHitId =
+    typeof body.hitId === 'string' && body.hitId.trim()
+      ? body.hitId.trim()
+      : typeof body.id === 'string' && body.id.trim()
+        ? body.id.trim()
+        : typeof body.stableZoneId === 'string' && body.stableZoneId.trim()
+          ? body.stableZoneId.trim()
+          : '';
+  let hitId = rawHitId;
+  if (rawHitId) {
+    try {
+      hitId = decodeURIComponent(rawHitId);
+    } catch {
+      hitId = rawHitId;
+    }
+  }
+  const confirmed = body.confirmed === true;
+  const registerJournal = body.registerJournal === true;
+  const journalEntryId =
+    typeof body.journalEntryId === 'string' && body.journalEntryId.trim()
+      ? body.journalEntryId.trim().slice(0, 120)
+      : undefined;
+  const note =
+    typeof body.note === 'string' && body.note.trim().length > 0
+      ? body.note.trim().slice(0, 300)
+      : '';
+  const sourceRaw = typeof body.source === 'string' ? body.source.trim().toLowerCase() : '';
+  const decisionSource: FeedDecisionSource =
+    sourceRaw === 'web' || sourceRaw === 'telegram' || sourceRaw === 'api' ? sourceRaw : 'ios';
+
   if (!hitId) {
-    res.status(400).json({ error: 'شناسه موقعیت مشخص نشده است.' });
+    res.status(400).json({ ok: false, error: 'شناسه موقعیت مشخص نشده است.' });
     return;
   }
-  if (!isTelegramConfigured()) {
-    res.status(400).json({ error: 'ابتدا Bot Token و Chat ID تلگرام را ثبت کنید.' });
-    return;
+  if (telegramState.lastHits.length === 0) {
+    try {
+      await runMarketOteScan({ sendAlerts: false });
+    } catch {
+      // Proceed to lookup below
+    }
   }
-  const hit = telegramState.lastHits.find((h) => h.id === hitId);
+  const hit = telegramState.lastHits.find((h) => h.id === hitId || h.dedupeKey === hitId);
   if (!hit) {
-    res.status(404).json({ error: 'این موقعیت در آخرین اسکن یافت نشد. لطفاً دوباره اسکن کنید.' });
+    res.status(404).json({ ok: false, error: 'این موقعیت در آخرین اسکن یافت نشد. لطفاً دوباره اسکن کنید.' });
     return;
   }
 
-  let tradeLevels: TradeChartLevels | undefined;
-  if (body.tradeLevels !== undefined) {
-    const plan = body.tradeLevels as Partial<TradeChartLevels> | null;
-    const { entryPrice, stopLoss, takeProfit } = plan ?? {};
-    const validPrices = (price: unknown): price is number => typeof price === 'number' && Number.isFinite(price) && price > 0;
-    if (!validPrices(entryPrice) || !validPrices(stopLoss) || !validPrices(takeProfit) ||
-        !(hit.direction === 'bullish' ? stopLoss < entryPrice && entryPrice < takeProfit
-                                    : takeProfit < entryPrice && entryPrice < stopLoss)) {
-      res.status(400).json({ error: 'قیمت ورود، حد ضرر یا تارگت معامله معتبر نیست.' });
+  const sentLvl = hit.touchLevel ?? 1;
+  const nowMs = Date.now();
+
+  // Step 1: Commit confirmation & journal registration + freeze snapshot BEFORE attempting Telegram delivery
+  let frozenSnapshot: SignalAnalysisResponse | null = findConfirmedSnapshot(hit.id, hit.dedupeKey);
+  if (confirmed || registerJournal) {
+    const decisionMutation = confirmed
+      ? signalFeedStore.setDecision({
+          idOrZoneId: hit.dedupeKey,
+          decision: 'confirm',
+          note: note || null,
+          source: decisionSource,
+          nowMs,
+          registerJournal,
+          journalEntryId,
+          journalNote: note || null,
+        })
+      : signalFeedStore.registerJournal({
+          idOrZoneId: hit.dedupeKey,
+          journalEntryId,
+          note: note || null,
+          source: decisionSource,
+          nowMs,
+        });
+
+    if (!decisionMutation.ok) {
+      res.status(decisionMutation.statusCode).json({
+        ok: false,
+        code: decisionMutation.code,
+        error: decisionMutation.error,
+      });
       return;
     }
-    tradeLevels = { entryPrice, stopLoss, takeProfit };
+
+    const decisionRecord = {
+      decision: 'confirm' as const,
+      at: nowMs,
+      note: note || undefined,
+      source: decisionSource === 'web' ? ('api' as const) : decisionSource,
+    };
+    telegramDecisions.set(hit.id, decisionRecord);
+    telegramDecisions.set(hit.dedupeKey, decisionRecord);
+    telegramDecisions.set(buildHitActionKey(hit, sentLvl), decisionRecord);
+
+    if (!frozenSnapshot) {
+      try {
+        frozenSnapshot = await captureAndFreezeConfirmedSnapshot(hit, decisionRecord);
+      } catch {
+        // Non-fatal
+      }
+    }
   }
 
-  const captionHtml = formatSingleHitTelegramHtml(hit);
-  const sentLvl = hit.touchLevel ?? 1;
-  const inlineKeyboard = buildConfirmRejectKeyboard(buildHitActionKey(hit, sentLvl));
-  let result: { ok: true } | { ok: false; error: string; fatal?: boolean };
-  try {
-    const symDef = SYMBOL_MAP[hit.symbol];
-    const candles = symDef ? await fetchScannerCandles(symDef, hit.timeframe) : [];
-    const analysis = candles.length >= 40 ? analyzeMarketStructure(candles, hit.timeframe, telegramState.sensitivity) : null;
-    const matchedZone =
-      analysis?.oteZones.find(
-        (z) =>
-          `${hit.symbol}:${hit.timeframe}:${z.scope}:${z.kind}:${z.direction}:${z.startTime}:${z.endTime}` ===
-          hit.dedupeKey
-      ) ??
-      analysis?.oteZones.find((z) => z.kind === hit.kind && z.direction === hit.direction) ??
-      analysis?.oteZones[0];
+  // Step 2: Independently attempt Telegram delivery
+  let tgResult: { ok: true } | { ok: false; error: string; fatal?: boolean };
+  if (!isTelegramConfigured()) {
+    tgResult = { ok: false, error: 'ابتدا Bot Token و Chat ID تلگرام را ثبت کنید.' };
+  } else {
+    let captionHtml = formatSingleHitTelegramHtml(hit);
+    if (confirmed || registerJournal) {
+      captionHtml = `<b>✅ تأیید شده</b>\n${captionHtml}`;
+    }
+    if (note) {
+      captionHtml = `${captionHtml}\n<b>📝 یادداشت:</b> ${escapeHtml(note)}`;
+    }
+    const inlineKeyboard = buildConfirmRejectKeyboard(buildHitActionKey(hit, sentLvl));
 
-    if (symDef && analysis && matchedZone) {
-      const pngBuffer = renderOteChartPng({
-        candles,
-        analysis,
-        zone: matchedZone,
-        symDef,
-        timeframe: hit.timeframe,
-        touchLevel: sentLvl,
-        retracementPct: hit.retracementPct,
-        tradeLevels,
-      });
-      const safeName = `${hit.symbol.replace(/[^A-Za-z0-9_-]/g, '')}_${hit.timeframe}_L${sentLvl}.png`;
-      result = await sendTelegramPhoto(
-        telegramState.botToken,
-        telegramState.chatId,
-        pngBuffer,
-        captionHtml,
-        safeName,
-        inlineKeyboard
-      );
-    } else if (tradeLevels) {
-      result = { ok: false, error: 'دادهٔ کافی برای ساخت عکس معامله در دسترس نیست.' };
-    } else {
-      result = await sendTelegramMessage(
+    try {
+      const symDef = SYMBOL_MAP[hit.symbol];
+      const candles = symDef ? await fetchScannerCandles(symDef, hit.timeframe) : [];
+      const analysis =
+        candles.length >= 40
+          ? analyzeMarketStructure(candles, hit.timeframe, telegramState.sensitivity)
+          : null;
+      const strictMatch = analysis
+        ? matchOteZoneStrictly(hit.symbol, hit.timeframe, analysis.oteZones, hit.dedupeKey)
+        : {
+            zone: null,
+            matchStatus: 'unavailable' as const,
+            unavailableReason: 'insufficient_candle_data',
+          };
+      const matchedZone = strictMatch.zone;
+
+      if (symDef && analysis && matchedZone) {
+        const pngBuffer = renderOteChartPng({
+          candles,
+          analysis,
+          zone: matchedZone,
+          symDef,
+          timeframe: hit.timeframe,
+          touchLevel: sentLvl,
+          retracementPct: hit.retracementPct,
+        });
+        const safeName = `${hit.symbol.replace(/[^A-Za-z0-9_-]/g, '')}_${hit.timeframe}_L${sentLvl}.png`;
+        tgResult = await sendTelegramPhoto(
+          telegramState.botToken,
+          telegramState.chatId,
+          pngBuffer,
+          captionHtml,
+          safeName,
+          inlineKeyboard
+        );
+      } else {
+        tgResult = await sendTelegramMessage(
+          telegramState.botToken,
+          telegramState.chatId,
+          captionHtml,
+          inlineKeyboard
+        );
+      }
+    } catch {
+      tgResult = await sendTelegramMessage(
         telegramState.botToken,
         telegramState.chatId,
         captionHtml,
         inlineKeyboard
       );
     }
-  } catch {
-    result = tradeLevels
-      ? { ok: false, error: 'ساخت عکس معامله برای تلگرام ناموفق بود.' }
-      : await sendTelegramMessage(telegramState.botToken, telegramState.chatId, captionHtml, inlineKeyboard);
   }
 
-  if (!result.ok) {
-    telegramState.lastTelegramError = result.error;
-    res.status(400).json({ error: result.error, config: getPublicTelegramConfig() });
+  if (tgResult.ok) {
+    const prevLvl = notifiedOteLevelMap.get(hit.dedupeKey) ?? 0;
+    notifiedOteLevelMap.set(hit.dedupeKey, Math.max(prevLvl, sentLvl));
+    saveNotifiedOteCache();
+    hit.notifiedTelegram = true;
+    telegramState.sentCount++;
+    telegramState.lastTelegramError = null;
+    recordTelegramSignal(hit, sentLvl);
+    signalFeedStore.recordTelegramDelivery({
+      idOrZoneId: hit.dedupeKey,
+      sent: true,
+      notifiedLevel: sentLvl,
+      nowMs: Date.now(),
+    });
+  } else {
+    telegramState.lastTelegramError = tgResult.error;
+    signalFeedStore.recordTelegramDelivery({
+      idOrZoneId: hit.dedupeKey,
+      sent: false,
+      error: tgResult.error,
+      nowMs: Date.now(),
+    });
+  }
+
+  const latestSnap = signalFeedStore.getSnapshot();
+  const updatedItem = latestSnap.items.find((i) => i.stableZoneId === hit.dedupeKey) ?? null;
+
+  // If Telegram failed on a pure manual send (no confirm/journal requested), preserve HTTP 400
+  // while still returning separated confirmation/journal/telegram statuses.
+  if (!tgResult.ok && !confirmed && !registerJournal) {
+    res.status(400).json({
+      ok: false,
+      error: tgResult.error,
+      snapshotVersion: latestSnap.snapshotVersion,
+      contentHash: latestSnap.contentHash,
+      confirmation: updatedItem?.confirmation ?? null,
+      journal: updatedItem?.journal ?? null,
+      telegram: updatedItem?.telegram ?? {
+        sent: false,
+        status: 'failed',
+        sentAtMs: null,
+        lastError: tgResult.error,
+        notifiedLevel: 0,
+      },
+      config: getPublicTelegramConfig(),
+    });
     return;
   }
-
-  const prevLvl = notifiedOteLevelMap.get(hit.dedupeKey) ?? 0;
-  notifiedOteLevelMap.set(hit.dedupeKey, Math.max(prevLvl, sentLvl));
-  saveNotifiedOteCache();
-  hit.notifiedTelegram = true;
-  telegramState.sentCount++;
-  telegramState.lastTelegramError = null;
-  recordTelegramSignal(hit, sentLvl);
 
   res.json({
     ok: true,
+    partialFailure: !tgResult.ok,
+    telegramError: tgResult.ok ? null : tgResult.error,
+    snapshotVersion: latestSnap.snapshotVersion,
+    contentHash: latestSnap.contentHash,
     hit,
+    confirmed: confirmed || registerJournal,
+    note: note || null,
+    stableZoneId: hit.dedupeKey,
+    analysisUrl: `/api/v1/signals/${encodeURIComponent(hit.id)}/analysis`,
+    hasConfirmedSnapshot: Boolean(frozenSnapshot),
+    confirmation: updatedItem?.confirmation ?? null,
+    journal: updatedItem?.journal ?? null,
+    telegram: updatedItem?.telegram ?? {
+      sent: tgResult.ok,
+      status: tgResult.ok ? 'sent' : 'failed',
+      sentAtMs: tgResult.ok ? Date.now() : null,
+      lastError: tgResult.ok ? null : tgResult.error,
+      notifiedLevel: tgResult.ok ? sentLvl : 0,
+    },
     signals: recentSignals,
     config: getPublicTelegramConfig(),
   });
@@ -3212,6 +3652,18 @@ app.post('/api/telegram/webhook', async (req, res) => {
 // ==================== MOBILE / iOS (XCODE) SIGNAL SYNC API ====================
 
 function findMobileDecision(hit: OteScanHit) {
+  const persisted = signalFeedStore.getSignalState(hit.dedupeKey);
+  if (persisted && (persisted.decision === 'confirm' || persisted.decision === 'reject')) {
+    return {
+      decision: persisted.decision,
+      at: persisted.decidedAtMs ?? persisted.updatedAtMs,
+      note: persisted.decisionNote ?? undefined,
+      source:
+        persisted.decisionSource === 'web'
+          ? ('api' as const)
+          : (persisted.decisionSource ?? ('ios' as const)),
+    };
+  }
   const lvl = hit.touchLevel ?? 1;
   const actionKey = buildHitActionKey(hit, lvl);
   return (
@@ -3222,149 +3674,454 @@ function findMobileDecision(hit: OteScanHit) {
   );
 }
 
-function serializeMobileSignal(hit: OteScanHit) {
+function buildDecisionOverlayForHit(hit: OteScanHit): DecisionOverlay {
+  const snapItem = signalFeedStore
+    .getSnapshot()
+    .items.find((i) => i.stableZoneId === hit.dedupeKey || i.id === hit.id);
+  if (snapItem) {
+    return {
+      decision: snapItem.confirmation.decision,
+      decisionNote: snapItem.confirmation.note,
+      decisionSource: snapItem.confirmation.source,
+      confirmedAtMs:
+        snapItem.confirmation.decision === 'confirm' ? snapItem.confirmation.decidedAtMs : null,
+    };
+  }
   const dec = findMobileDecision(hit);
-  const lvl = hit.touchLevel ?? 1;
   return {
-    id: hit.id,
-    dedupeKey: hit.dedupeKey,
-    symbol: hit.symbol,
-    ticker: hit.ticker,
-    faName: hit.faName,
-    category: hit.category,
-    timeframe: hit.timeframe,
-    tfLabel: hit.tfLabel,
-    kind: hit.kind,
-    scope: hit.scope,
-    label: hit.label,
-    direction: hit.direction,
-    price: hit.price,
-    priceFormatted: formatPrice(hit.price, hit.symbol),
-    fib618: hit.fib618,
-    fib786: hit.fib786,
-    zoneLow: hit.zoneLow,
-    zoneHigh: hit.zoneHigh,
-    retracementPct: Number(hit.retracementPct.toFixed(1)),
-    touchLevel: lvl,
-    touchLevelLabel: hit.touchLevelLabel ?? TOUCH_LEVEL_FA[lvl],
-    impulsePower: hit.comparison?.impulsePower ?? null,
-    pullbackPower: hit.comparison?.pullbackPower ?? null,
-    powerRatio: hit.comparison?.powerRatio ?? null,
-    grade: hit.comparison?.grade ?? null,
-    score: hit.comparison?.score ?? null,
-    confluence: hit.confluence ?? null,
-    detectedAt: hit.detectedAt,
     decision: dec ? dec.decision : 'pending',
-    decidedAt: dec ? dec.at : null,
     decisionNote: dec?.note ?? null,
     decisionSource: dec?.source ?? null,
-    chartImageUrl: `/api/signals/${encodeURIComponent(hit.id)}/chart.png`,
+    confirmedAtMs: dec?.decision === 'confirm' ? dec.at : null,
   };
 }
 
-// Health check for iOS / external connectivity tests
+function schedulePostScanAnalysisPrewarm(
+  contexts: ReadonlyArray<{
+    hit: OteScanHit;
+    candles: CandleRecord[];
+    analysis: StructureAnalysisResult;
+    zone: OteZone;
+    symDef: SymbolDefinition;
+  }>,
+  scanFinishedAt: number
+): Promise<void> {
+  if (contexts.length === 0) return Promise.resolve();
+  return signalAnalysisCache
+    .schedulePrewarm(
+      contexts,
+      (ctx) => buildAnalysisCacheKey(ctx.hit.dedupeKey, 'auto'),
+      async (ctx) => {
+        // Reuse the exact scan candles & analysis (zero duplicate primary fetches),
+        // still enforcing strict stableZoneId match & full-signal framing.
+        const payload = await buildLiveSignalAnalysis(ctx.hit, {
+          asConfirmedSnapshot: false,
+          preloaded: {
+            candles: ctx.candles,
+            analysis: ctx.analysis,
+            zone: ctx.zone,
+          },
+          throwOnUpstreamFailure: false,
+        });
+        if (payload.signal.status !== 'available' || !payload.signal.geometry) {
+          return null;
+        }
+        return {
+          cacheKey: buildAnalysisCacheKey(ctx.hit.dedupeKey, 'auto'),
+          stableZoneId: ctx.hit.dedupeKey,
+          signalId: ctx.hit.id,
+          zoom: 'auto',
+          minBars: null,
+          computedAtMs: payload.analyzedAtMs,
+          scanAtMs: scanFinishedAt,
+          origin: 'prewarm',
+          payload,
+        };
+      }
+    )
+    .then(() => undefined)
+    .catch(() => undefined);
+}
+
+async function buildLiveSignalAnalysis(
+  hit: OteScanHit,
+  opts?: {
+    decisionRecord?: {
+      decision: 'confirm' | 'reject';
+      at: number;
+      note?: string;
+      source?: 'telegram' | 'ios' | 'api';
+    } | null;
+    asConfirmedSnapshot?: boolean;
+    confirmedAtMs?: number | null;
+    framing?: ChartFramingOptions;
+    preloaded?: {
+      candles: CandleRecord[];
+      analysis: StructureAnalysisResult;
+      zone: OteZone;
+    };
+    throwOnUpstreamFailure?: boolean;
+  }
+): Promise<SignalAnalysisResponse> {
+  const symDef = SYMBOL_MAP[hit.symbol] ?? null;
+  const dec = opts?.decisionRecord !== undefined ? opts.decisionRecord : findMobileDecision(hit);
+  const asFrozen = Boolean(opts?.asConfirmedSnapshot);
+  const nowMs = Date.now();
+  const confirmedAtMs = asFrozen
+    ? (opts?.confirmedAtMs ?? dec?.at ?? nowMs)
+    : dec?.decision === 'confirm'
+      ? dec.at
+      : null;
+
+  const rel = getRelatedPairInfo(hit.symbol);
+  const witnessDef = rel ? (SYMBOL_MAP[rel.relatedId] ?? null) : null;
+
+  // Run primary & witness candle loading/structure analysis in PARALLEL to cut cold latency ~2x
+  const primaryTask = (async () => {
+    if (!symDef) {
+      return {
+        primaryGeometry: null as ReturnType<typeof buildChartAnalysisGeometry>,
+        zoneMatchStatus: 'unavailable' as 'exact' | 'origin_extended' | 'unavailable',
+        primaryUnavailableReason: 'symbol_not_in_catalog' as string | null,
+        upstreamError: false,
+      };
+    }
+    const resolved = await resolveSignalChartContext(hit, symDef, opts?.framing, opts?.preloaded);
+    if (resolved.ok) {
+      const geom = buildChartAnalysisGeometry({
+        candles: resolved.candles,
+        analysis: resolved.analysis,
+        zone: resolved.zone,
+        symDef,
+        timeframe: hit.timeframe,
+        touchLevel: hit.touchLevel ?? null,
+        retracementPct: hit.retracementPct,
+        touchType: hit.touchType,
+        framing: opts?.framing,
+      });
+      if (!geom) {
+        return {
+          primaryGeometry: null,
+          zoneMatchStatus: 'unavailable' as const,
+          primaryUnavailableReason: 'geometry_build_failed',
+          upstreamError: false,
+        };
+      }
+      return {
+        primaryGeometry: geom,
+        zoneMatchStatus: resolved.matchStatus as 'exact' | 'origin_extended',
+        primaryUnavailableReason: null,
+        upstreamError: false,
+      };
+    }
+    return {
+      primaryGeometry: null,
+      zoneMatchStatus: 'unavailable' as const,
+      primaryUnavailableReason: resolved.reason,
+      upstreamError: Boolean(resolved.upstreamError),
+    };
+  })();
+
+  const witnessTask = (async () => {
+    let witnessCandles: CandleRecord[] | null = null;
+    let witnessAnalysis: StructureAnalysisResult | null = null;
+    if (rel && witnessDef) {
+      try {
+        const fetched = await fetchScannerCandles(witnessDef, hit.timeframe);
+        if (fetched.length >= 40) {
+          witnessCandles = fetched;
+          witnessAnalysis = analyzeMarketStructure(
+            fetched,
+            hit.timeframe,
+            telegramState.sensitivity
+          );
+        }
+      } catch {
+        witnessCandles = null;
+        witnessAnalysis = null;
+      }
+    }
+    return { witnessCandles, witnessAnalysis };
+  })();
+
+  const [primaryRes, witnessRes] = await Promise.all([primaryTask, witnessTask]);
+
+  if (primaryRes.upstreamError && opts?.throwOnUpstreamFailure) {
+    throw new AnalysisUpstreamError(
+      primaryRes.primaryUnavailableReason ?? 'upstream_fetch_failed',
+      'Upstream market data temporarily unavailable.'
+    );
+  }
+
+  const witness = buildWitnessPairAnalysis({
+    primaryDirection: hit.direction,
+    timeframe: hit.timeframe,
+    relation: rel ? rel.relation : null,
+    witnessDef,
+    witnessCandles: witnessRes.witnessCandles,
+    witnessAnalysis: witnessRes.witnessAnalysis,
+    expectedPairOteLabel: hit.confluence?.pairOteLabel ?? null,
+  });
+
+  const analyzedAtMs = asFrozen ? (confirmedAtMs ?? nowMs) : Date.now();
+  const signalStrategy = buildSignalStrategyInfo(hit.kind, hit.scope);
+  const signalReason = buildSignalReasonInfo({
+    kind: hit.kind,
+    scope: hit.scope,
+    direction: hit.direction,
+    triggerBreak: primaryRes.primaryGeometry?.triggerBreak ?? null,
+    touchType: primaryRes.primaryGeometry?.liveCandle.touchType ?? hit.touchType ?? null,
+    touchLevel: primaryRes.primaryGeometry?.liveCandle.touchLevel ?? hit.touchLevel ?? null,
+    retracementPct:
+      primaryRes.primaryGeometry?.liveCandle.retracementPct ?? hit.retracementPct ?? null,
+    comparison: primaryRes.primaryGeometry?.powerComparison ?? hit.comparison ?? null,
+    confluence: hit.confluence ?? null,
+  });
+
+  return {
+    ok: true,
+    schemaVersion: SIGNAL_ANALYSIS_SCHEMA_VERSION,
+    timestampUnit: TIMESTAMP_UNIT,
+    metadataTimestampUnit: METADATA_TIMESTAMP_UNIT,
+    source: asFrozen ? 'confirmed_snapshot' : 'live',
+    isFrozenSnapshot: asFrozen,
+    analyzedAtMs,
+    detectedAtMs: Number.isFinite(hit.detectedAt) ? hit.detectedAt : null,
+    confirmedAtMs,
+    decision: dec ? dec.decision : 'pending',
+    decisionNote: dec?.note ?? null,
+    decisionSource: dec?.source ?? null,
+    signal: {
+      signalId: hit.id,
+      stableZoneId: hit.dedupeKey,
+      symbol: hit.symbol,
+      ticker: hit.ticker,
+      faName: hit.faName,
+      category: hit.category,
+      timeframe: hit.timeframe,
+      tfLabel: hit.tfLabel,
+      direction: hit.direction,
+      structureKind: hit.kind,
+      structureScope: hit.scope,
+      label: hit.label,
+      strategy: signalStrategy,
+      signalReason,
+      sensitivity: telegramState.sensitivity,
+      precision: symDef?.precision ?? 2,
+      minMove: symDef?.minMove ?? 0.01,
+      status: primaryRes.primaryGeometry ? 'available' : 'unavailable',
+      zoneMatchStatus: primaryRes.zoneMatchStatus,
+      unavailableReason: primaryRes.primaryGeometry ? null : primaryRes.primaryUnavailableReason,
+      confluenceSummary: hit.confluence ?? null,
+      geometry: primaryRes.primaryGeometry,
+    },
+    witness,
+  };
+}
+
+async function captureAndFreezeConfirmedSnapshot(
+  hit: OteScanHit,
+  decisionRecord: {
+    decision: 'confirm' | 'reject';
+    at: number;
+    note?: string;
+    source?: 'telegram' | 'ios' | 'api';
+  }
+): Promise<SignalAnalysisResponse> {
+  const existing = findConfirmedSnapshot(hit.id, hit.dedupeKey);
+  if (existing) return existing;
+
+  const built = await buildLiveSignalAnalysis(hit, {
+    decisionRecord,
+    asConfirmedSnapshot: true,
+    confirmedAtMs: decisionRecord.at,
+  });
+  return saveImmutableConfirmedSnapshot(built);
+}
+
+function serializeFeedItemAsMobileSignal(item: FeedSignalItem) {
+  return {
+    orderIndex: item.orderIndex,
+    id: item.id,
+    dedupeKey: item.dedupeKey,
+    stableZoneId: item.stableZoneId,
+    symbol: item.symbol,
+    ticker: item.ticker,
+    faName: item.faName,
+    category: item.category,
+    timeframe: item.timeframe,
+    tfLabel: item.tfLabel,
+    kind: item.kind,
+    scope: item.scope,
+    label: item.label,
+    strategy: item.strategy,
+    signalReason: item.signalReason,
+    direction: item.direction,
+    price: item.price,
+    priceFormatted: item.priceFormatted,
+    waveStartTime: item.waveStartTime,
+    waveEndTime: item.waveEndTime,
+    waveStartPrice: item.waveStartPrice,
+    waveEndPrice: item.waveEndPrice,
+    fib618: item.fib618,
+    fib705: item.fib705,
+    fib786: item.fib786,
+    zoneLow: item.zoneLow,
+    zoneHigh: item.zoneHigh,
+    retracementPct: item.retracementPct,
+    touchLevel: item.touchLevel,
+    touchLevelLabel: item.touchLevelLabel,
+    impulsePower: item.impulsePower,
+    pullbackPower: item.pullbackPower,
+    powerRatio: item.powerRatio,
+    grade: item.grade,
+    score: item.score,
+    confluence: item.confluence,
+    detectedAt: item.detectedAtMs,
+    decision: item.decision,
+    decidedAt: item.decidedAt,
+    decisionNote: item.decisionNote,
+    decisionSource: item.decisionSource,
+    notifiedTelegram: item.notifiedTelegram,
+    hasConfirmedSnapshot: item.hasConfirmedSnapshot,
+    confirmation: item.confirmation,
+    journal: item.journal,
+    telegram: item.telegram,
+    klinesUrl: item.klinesUrl,
+    analysisUrl: item.analysisUrl,
+    chartImageUrl: item.chartImageUrl,
+    decisionUrl: item.decisionUrl,
+    journalUrl: item.journalUrl,
+  };
+}
+
+// Health check for iOS / external connectivity tests (never exposes secrets)
 app.get(['/api/health', '/health'], (_req, res) => {
+  const snap = signalFeedStore.getSnapshot();
   res.json({
     ok: true,
     service: 'structura',
-    updatedAt: telegramState.lastScanAt ?? Date.now(),
-    activeSignals: telegramState.lastHits.length,
+    feedSchemaVersion: SIGNAL_FEED_SCHEMA_VERSION,
+    analysisSchemaVersion: SIGNAL_ANALYSIS_SCHEMA_VERSION,
+    snapshotVersion: snap.snapshotVersion,
+    contentHash: snap.contentHash,
+    updatedAt: snap.updatedAtMs,
+    lastScanAt: snap.lastScanAtMs,
+    activeSignals: snap.items.length,
+    confirmedSnapshots: confirmedAnalysisSnapshots.size,
     endpoints: [
+      'GET /api/v1/signals/feed',
+      'GET /api/signals/feed',
+      'GET /signals/feed',
       'GET /api/signals',
       'GET /signals',
       'GET /api/signals/:id',
       'GET /signals/:id',
+      'GET /api/v1/signals/:id/analysis',
+      'GET /api/signals/:id/analysis',
+      'GET /signals/:id/analysis',
+      'POST /api/v1/signals/:id/decision',
       'POST /api/signals/:id/decision',
       'POST /signals/:id/decision',
+      'POST /api/v1/signals/:id/journal',
+      'POST /api/signals/:id/journal',
+      'POST /signals/:id/journal',
+      'GET /api/v1/signals/:id/chart.png',
       'GET /api/signals/:id/chart.png',
       'GET /signals/:id/chart.png',
     ],
   });
 });
 
+// GET /api/v1/signals/feed (plus /api/signals/feed & /signals/feed aliases)
+// Single atomic source of truth for BOTH the Structura Web UI and iOS app.
+// Registered BEFORE /api/signals/:id so "feed" is never captured as :id.
+app.get(
+  ['/api/v1/signals/feed', '/api/signals/feed', '/signals/feed'],
+  async (req, res) => {
+    try {
+      const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+      const staleMs = Math.max(60, telegramState.intervalSec) * 1000;
+      const isStale = !telegramState.lastScanAt || Date.now() - telegramState.lastScanAt > staleMs;
+
+      if (forceRefresh || telegramState.lastScanAt === null) {
+        await runMarketOteScan({ sendAlerts: false });
+      } else if (isStale && !telegramState.isScanning) {
+        // Refresh asynchronously in background while returning current atomic snapshot immediately
+        void runMarketOteScan({ sendAlerts: false });
+      }
+
+      const rawSince = req.query.sinceVersion;
+      let sinceVersion: number | null = null;
+      if (typeof rawSince === 'string' && /^\d+$/.test(rawSince.trim())) {
+        const parsed = Number(rawSince.trim());
+        if (Number.isSafeInteger(parsed) && parsed >= 0) {
+          sinceVersion = parsed;
+        }
+      }
+
+      const queryFilters = normalizeFeedQueryFilters(req.query as Record<string, unknown>);
+      const payload = signalFeedStore.buildFeedResponse({
+        queryFilters,
+        sinceVersion,
+        isScanning: telegramState.isScanning,
+        telegramConfigured: isTelegramConfigured(),
+      });
+
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+      res.setHeader('ETag', payload.etag);
+      res.setHeader('X-Snapshot-Version', String(payload.snapshotVersion));
+
+      const ifNoneMatch = typeof req.headers['if-none-match'] === 'string' ? req.headers['if-none-match'].trim() : '';
+      if (!forceRefresh && ifNoneMatch && ifNoneMatch === payload.etag) {
+        res.status(304).end();
+        return;
+      }
+
+      res.json(payload);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to load signal feed';
+      res.status(500).json({ ok: false, error: msg });
+    }
+  }
+);
+
 // GET /api/signals (and /signals alias)?status=all|pending|confirm|reject&refresh=1
-// Clean REST feed for iOS (SwiftUI) app with Confirm/Reject status & PNG chart URL
+// Backward-compatible REST feed backed by the EXACT SAME atomic snapshot as /api/v1/signals/feed.
 app.get(['/api/signals', '/signals'], async (req, res) => {
   try {
     const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
-    const statusFilter = String(req.query.status ?? 'all').trim().toLowerCase();
+    const staleMs = Math.max(90, telegramState.intervalSec) * 1000;
+    const isStale = !telegramState.lastScanAt || Date.now() - telegramState.lastScanAt > staleMs;
 
-    // Trigger scan in the background instead of blocking HTTP for 2+ minutes (avoids iOS timeouts)
-    if (forceRefresh || (telegramState.lastHits.length === 0 && !telegramState.isScanning)) {
+    if (forceRefresh || telegramState.lastScanAt === null) {
+      await runMarketOteScan({ sendAlerts: false });
+    } else if (isStale && !telegramState.isScanning) {
       void runMarketOteScan({ sendAlerts: false });
     }
 
-    const hitByDedupe = new Map(
-      telegramState.lastHits
-        .filter((h) => h.comparison && h.comparison.impulsePower > h.comparison.pullbackPower)
-        .map((h) => [h.dedupeKey, h])
-    );
-
-    const orderedRaw =
-      recentSignals.length > 0
-        ? recentSignals.map((sig) => {
-            const matchedHit = hitByDedupe.get(sig.dedupeKey);
-            if (matchedHit) {
-              return { ...serializeMobileSignal(matchedHit), sentAt: sig.sentAt };
-            }
-            const dec =
-              telegramDecisions.get(sig.id) ??
-              telegramDecisions.get(sig.dedupeKey) ??
-              null;
-            return {
-              id: sig.id,
-              dedupeKey: sig.dedupeKey,
-              symbol: sig.symbol,
-              ticker: sig.ticker,
-              faName: sig.faName,
-              category: SYMBOL_MAP[sig.symbol]?.category ?? null,
-              timeframe: sig.timeframe,
-              tfLabel: sig.tfLabel,
-              kind: sig.kind,
-              scope: null,
-              label: sig.label,
-              direction: sig.direction,
-              price: sig.price,
-              priceFormatted: formatPrice(sig.price, sig.symbol),
-              fib618: null,
-              fib786: null,
-              zoneLow: null,
-              zoneHigh: null,
-              retracementPct: sig.retracementPct,
-              touchLevel: sig.touchLevel,
-              touchLevelLabel: TOUCH_LEVEL_FA[sig.touchLevel],
-              impulsePower: sig.impulsePower ?? null,
-              pullbackPower: sig.pullbackPower ?? null,
-              powerRatio: sig.powerRatio ?? null,
-              grade: sig.grade ?? null,
-              score: null,
-              confluence: sig.confluence ?? null,
-              detectedAt: sig.sentAt,
-              sentAt: sig.sentAt,
-              decision: dec ? dec.decision : 'pending',
-              decidedAt: dec ? dec.at : null,
-              decisionNote: dec?.note ?? null,
-              decisionSource: dec?.source ?? null,
-              chartImageUrl: `/api/signals/${encodeURIComponent(sig.dedupeKey)}/chart.png`,
-            };
-          })
-        : Array.from(hitByDedupe.values()).map((hit) => ({
-            ...serializeMobileSignal(hit),
-            sentAt: hit.detectedAt,
-          }));
-
-    const items = orderedRaw.filter((item) => {
-      if (statusFilter === 'pending' || statusFilter === 'confirm' || statusFilter === 'reject') {
-        return item.decision === statusFilter;
-      }
-      return true;
+    const queryFilters = normalizeFeedQueryFilters(req.query as Record<string, unknown>);
+    const feed = signalFeedStore.buildFeedResponse({
+      queryFilters,
+      isScanning: telegramState.isScanning,
+      telegramConfigured: isTelegramConfigured(),
     });
+    const signals = (feed.items ?? []).map(serializeFeedItemAsMobileSignal);
 
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('ETag', feed.etag);
+    res.setHeader('X-Snapshot-Version', String(feed.snapshotVersion));
     res.json({
       ok: true,
-      updatedAt: telegramState.lastScanAt ?? Date.now(),
-      count: items.length,
-      signals: items,
+      schemaVersion: feed.schemaVersion,
+      snapshotVersion: feed.snapshotVersion,
+      contentHash: feed.contentHash,
+      updatedAt: feed.updatedAtMs,
+      isEmpty: signals.length === 0,
+      count: signals.length,
+      totalActiveCount: feed.totalActiveCount,
+      statusCounts: feed.statusCounts,
+      signals,
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Failed to load signals';
@@ -3372,175 +4129,1080 @@ app.get(['/api/signals', '/signals'], async (req, res) => {
   }
 });
 
-// GET /api/signals/:id (and /signals/:id alias) — Single signal detail lookup
+// GET /api/signals/:id (and /signals/:id alias) — Exact-identity single signal detail lookup
 app.get(['/api/signals/:id', '/signals/:id'], async (req, res) => {
   try {
     const id = decodeURIComponent(String(req.params.id ?? '').trim());
-    if (telegramState.lastHits.length === 0) {
+    if (telegramState.lastScanAt === null) {
       await runMarketOteScan({ sendAlerts: false });
     }
-    const hit = telegramState.lastHits.find((h) => h.id === id || h.dedupeKey === id);
-    if (!hit) {
+    const snap = signalFeedStore.getSnapshot();
+    const item = snap.items.find(
+      (i) => i.id === id || i.stableZoneId === id || i.dedupeKey === id
+    );
+    if (!item) {
       res.status(404).json({ ok: false, error: 'Signal not found in active OTE list.' });
       return;
     }
-    res.json({ ok: true, signal: serializeMobileSignal(hit) });
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('X-Snapshot-Version', String(snap.snapshotVersion));
+    res.json({
+      ok: true,
+      snapshotVersion: snap.snapshotVersion,
+      signal: serializeFeedItemAsMobileSignal(item),
+    });
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Failed to load signal';
     res.status(500).json({ ok: false, error: msg });
   }
 });
 
-// POST /api/signals/:id/decision (and /signals/:id/decision alias)
-// Body: { "decision": "confirm" | "reject" | "pending", "note"?: string }
-app.post(['/api/signals/:id/decision', '/signals/:id/decision'], (req, res) => {
-  const id = decodeURIComponent(String(req.params.id ?? '').trim());
-  const body = (req.body ?? {}) as { decision?: unknown; note?: unknown };
-  const rawDecision = typeof body.decision === 'string' ? body.decision.trim().toLowerCase() : '';
-  const note =
-    typeof body.note === 'string' && body.note.trim().length > 0
-      ? body.note.trim().slice(0, 300)
-      : undefined;
+// GET /api/v1/signals/:id/analysis (plus /api/signals/:id/analysis & /signals/:id/analysis aliases)
+// Versioned, structured chart analysis payload matching renderOteChartPng 1:1 (primary + witness).
+// Query: ?mode=auto|snapshot|live&zoom=auto|out&bars=65..2500
+// Uses post-scan prewarmed cache, single-flight coalescing, bounded concurrency, and explicit freshness timestamps.
+app.get(
+  ['/api/v1/signals/:id/analysis', '/api/signals/:id/analysis', '/signals/:id/analysis'],
+  async (req, res) => {
+    try {
+      const id = decodeURIComponent(String(req.params.id ?? '').trim());
+      if (!id) {
+        res.status(400).json({ ok: false, error: 'Signal id is required.' });
+        return;
+      }
 
-  if (!id) {
-    res.status(400).json({ ok: false, error: 'Signal id is required.' });
-    return;
-  }
-  if (rawDecision !== 'confirm' && rawDecision !== 'reject' && rawDecision !== 'pending') {
-    res.status(400).json({
-      ok: false,
-      error: 'Invalid decision. Expected "confirm", "reject", or "pending".',
-    });
-    return;
-  }
+      const rawMode = String(req.query.mode ?? 'auto').trim().toLowerCase();
+      const mode: 'auto' | 'snapshot' | 'live' =
+        rawMode === 'snapshot' || rawMode === 'live' ? rawMode : 'auto';
 
-  const matchedHit =
-    telegramState.lastHits.find((h) => h.id === id || h.dedupeKey === id) ?? null;
+      const parsedFraming = parseChartQueryParams(req.query as Record<string, unknown>);
+      if (!parsedFraming.ok) {
+        res.status(400).json({ ok: false, error: parsedFraming.error });
+        return;
+      }
+      const hasCustomFraming =
+        parsedFraming.zoom !== 'auto' || parsedFraming.bars !== undefined;
+      const framingOpts: ChartFramingOptions | undefined = hasCustomFraming
+        ? { zoom: parsedFraming.zoom, minBars: parsedFraming.bars }
+        : undefined;
 
-  if (rawDecision === 'pending') {
-    telegramDecisions.delete(id);
-    if (matchedHit) {
-      telegramDecisions.delete(matchedHit.id);
-      telegramDecisions.delete(matchedHit.dedupeKey);
-      telegramDecisions.delete(buildHitActionKey(matchedHit, matchedHit.touchLevel ?? 1));
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+
+      const sendFrozenSnapshot = (snap: SignalAnalysisResponse) => {
+        const nowMs = Date.now();
+        const ageMs = Math.max(0, nowMs - snap.analyzedAtMs);
+        const strategy =
+          snap.signal.strategy ??
+          buildSignalStrategyInfo(snap.signal.structureKind, snap.signal.structureScope);
+        const signalReason =
+          snap.signal.signalReason ??
+          buildSignalReasonInfo({
+            kind: snap.signal.structureKind,
+            scope: snap.signal.structureScope,
+            direction: snap.signal.direction,
+            triggerBreak: snap.signal.geometry?.triggerBreak ?? null,
+            touchType: snap.signal.geometry?.liveCandle.touchType ?? null,
+            touchLevel: snap.signal.geometry?.liveCandle.touchLevel ?? null,
+            retracementPct: snap.signal.geometry?.liveCandle.retracementPct ?? null,
+            comparison: snap.signal.geometry?.powerComparison ?? null,
+            confluence: snap.signal.confluenceSummary ?? null,
+          });
+        res.setHeader('X-Analysis-Cache', 'confirmed-snapshot');
+        res.setHeader('X-Analysis-Computed-At', String(snap.analyzedAtMs));
+        res.setHeader('X-Analysis-Age-Ms', String(ageMs));
+        res.json({
+          ...snap,
+          signal: {
+            ...snap.signal,
+            strategy,
+            signalReason,
+          },
+          freshness: {
+            cacheState: 'confirmed_snapshot' as const,
+            isFromCache: true,
+            isStale: false,
+            computedAtMs: snap.analyzedAtMs,
+            ageMs,
+            maxFreshAgeMs: signalAnalysisCache.maxFreshAgeMs,
+            scanAtMs: null,
+            fallbackReason: null,
+          },
+        });
+      };
+
+      const frozen = findConfirmedSnapshot(id);
+      if (mode === 'snapshot') {
+        if (!frozen) {
+          res.status(404).json({
+            ok: false,
+            error: 'No confirmed analysis snapshot exists for this signal.',
+          });
+          return;
+        }
+        sendFrozenSnapshot(frozen);
+        return;
+      }
+
+      if (mode === 'auto' && frozen && !hasCustomFraming) {
+        sendFrozenSnapshot(frozen);
+        return;
+      }
+
+      if (telegramState.lastHits.length === 0) {
+        await runMarketOteScan({ sendAlerts: false });
+      }
+      const hit = telegramState.lastHits.find((h) => h.id === id || h.dedupeKey === id) ?? null;
+
+      if (!hit) {
+        if (frozen) {
+          sendFrozenSnapshot(frozen);
+          return;
+        }
+        res.status(404).json({
+          ok: false,
+          error:
+            mode === 'live'
+              ? 'Signal is no longer in the active OTE list for live calculation.'
+              : 'Signal not found in active OTE list or confirmed snapshots.',
+        });
+        return;
+      }
+
+      if (mode === 'auto' && !hasCustomFraming) {
+        const frozenByHit = findConfirmedSnapshot(hit.id, hit.dedupeKey);
+        if (frozenByHit) {
+          sendFrozenSnapshot(frozenByHit);
+          return;
+        }
+      }
+
+      const cacheKey = buildAnalysisCacheKey(hit.dedupeKey, parsedFraming.zoom, parsedFraming.bars);
+      const decisionOverlay = buildDecisionOverlayForHit(hit);
+
+      const computeLiveEntry = async (): Promise<AnalysisCacheEntry> => {
+        const payload = await buildLiveSignalAnalysis(hit, {
+          asConfirmedSnapshot: false,
+          framing: framingOpts,
+          throwOnUpstreamFailure: true,
+        });
+        return {
+          cacheKey,
+          stableZoneId: hit.dedupeKey,
+          signalId: hit.id,
+          zoom: parsedFraming.zoom,
+          minBars: parsedFraming.bars ?? null,
+          computedAtMs: payload.analyzedAtMs,
+          scanAtMs: telegramState.lastScanAt,
+          origin: 'live',
+          payload,
+        };
+      };
+
+      // Fast path for mode=auto: serve fresh prewarmed/warm cache immediately with exact timestamp
+      if (mode === 'auto') {
+        const nowMs = Date.now();
+        const lookup = signalAnalysisCache.lookup(cacheKey, nowMs, telegramState.lastScanAt);
+        if (lookup.hit && lookup.entry) {
+          signalAnalysisCache.recordHit();
+          const cacheState =
+            lookup.entry.origin === 'prewarm' ? 'prewarmed_cache' : 'warm_cache';
+          const decorated = signalAnalysisCache.decorateResponse({
+            entry: lookup.entry,
+            cacheState,
+            isFromCache: true,
+            isStale: false,
+            nowMs,
+            decisionOverlay,
+          });
+          res.setHeader(
+            'X-Analysis-Cache',
+            lookup.entry.origin === 'prewarm' ? 'prewarmed' : 'warm'
+          );
+          res.setHeader('X-Analysis-Computed-At', String(lookup.entry.computedAtMs));
+          res.setHeader('X-Analysis-Age-Ms', String(lookup.ageMs));
+
+          // Soft-TTL background refresh so the next request stays fresh without blocking this response
+          if (lookup.needsBackgroundRefresh) {
+            void signalAnalysisCache
+              .computeSingleFlight(cacheKey, computeLiveEntry, 'prewarm')
+              .catch(() => undefined);
+          }
+
+          res.json(decorated);
+          return;
+        }
+      }
+
+      // Cache miss or explicit mode=live -> single-flight coalesced + concurrency-limited live compute
+      signalAnalysisCache.recordMiss();
+      const flightKey = mode === 'live' ? `${cacheKey}|live` : cacheKey;
+
+      try {
+        const { entry, wasCoalesced } = await signalAnalysisCache.computeSingleFlight(
+          flightKey,
+          async () => {
+            const computed = await computeLiveEntry();
+            // Also populate the primary mode=auto cacheKey when mode=live succeeded cleanly
+            if (flightKey !== cacheKey && computed.payload.signal.status === 'available' && computed.payload.signal.geometry) {
+              signalAnalysisCache.set(computed);
+            }
+            return computed;
+          },
+          'foreground'
+        );
+
+        const nowMs = Date.now();
+        const ageMs = Math.max(0, nowMs - entry.computedAtMs);
+        const decorated = signalAnalysisCache.decorateResponse({
+          entry,
+          cacheState: 'live_fresh',
+          isFromCache: false,
+          isStale: false,
+          nowMs,
+          decisionOverlay,
+        });
+        res.setHeader('X-Analysis-Cache', wasCoalesced ? 'coalesced-live' : 'live-fresh');
+        res.setHeader('X-Analysis-Computed-At', String(entry.computedAtMs));
+        res.setHeader('X-Analysis-Age-Ms', String(ageMs));
+        res.json(decorated);
+      } catch (computeErr) {
+        if (computeErr instanceof AnalysisUpstreamError) {
+          // On mode=auto, fall back to an explicitly timestamped stale cached copy of THIS EXACT stableZoneId
+          if (mode === 'auto') {
+            const stale = signalAnalysisCache.getStaleFallback(cacheKey, Date.now());
+            if (stale) {
+              signalAnalysisCache.recordStaleFallback();
+              const decorated = signalAnalysisCache.decorateResponse({
+                entry: stale.entry,
+                cacheState: 'stale_fallback',
+                isFromCache: true,
+                isStale: true,
+                fallbackReason: computeErr.reason,
+                decisionOverlay,
+              });
+              res.setHeader('X-Analysis-Cache', 'stale-fallback');
+              res.setHeader('X-Analysis-Computed-At', String(stale.entry.computedAtMs));
+              res.setHeader('X-Analysis-Age-Ms', String(stale.ageMs));
+              res.json(decorated);
+              return;
+            }
+          }
+          res.status(503).json({
+            ok: false,
+            error: 'Upstream market data temporarily unavailable; please retry.',
+            errorFa: 'دریافت داده لحظه‌ای بازار موقتاً با اختلال روبه‌رو شد؛ لطفاً دوباره تلاش کنید.',
+            reason: computeErr.reason,
+            retryable: true,
+          });
+          return;
+        }
+        throw computeErr;
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to build signal analysis';
+      res.status(500).json({ ok: false, error: msg });
     }
-    res.json({ ok: true, id, decision: 'pending', decidedAt: null, note: null });
-    return;
   }
+);
 
-  const record = {
-    decision: rawDecision as 'confirm' | 'reject',
-    at: Date.now(),
-    note,
-    source: 'ios' as const,
-  };
-  telegramDecisions.set(id, record);
-  if (matchedHit) {
-    telegramDecisions.set(matchedHit.id, record);
-    telegramDecisions.set(matchedHit.dedupeKey, record);
-    telegramDecisions.set(buildHitActionKey(matchedHit, matchedHit.touchLevel ?? 1), record);
-  }
-  if (telegramDecisions.size > 2000) {
-    const firstKey = telegramDecisions.keys().next().value;
-    if (firstKey) telegramDecisions.delete(firstKey);
-  }
-
-  res.json({
-    ok: true,
-    id: matchedHit?.id ?? id,
-    symbol: matchedHit?.symbol ?? null,
-    timeframe: matchedHit?.timeframe ?? null,
-    decision: record.decision,
-    decidedAt: record.at,
-    note: record.note ?? null,
-  });
-});
-
-// GET /api/signals/:id/chart.png (and /signals/:id/chart.png alias) — Live annotated PNG chart screenshot
-app.get(['/api/signals/:id/chart.png', '/signals/:id/chart.png'], async (req, res) => {
-  try {
+// POST /api/v1/signals/:id/decision (plus /api/signals/:id/decision & /signals/:id/decision aliases)
+// Body: { "decision": "confirm" | "reject" | "pending", "note"?: string, "source"?: "ios"|"web"|"telegram"|"api",
+//         "registerJournal"?: boolean, "journalEntryId"?: string, "includeAnalysis"?: boolean }
+app.post(
+  ['/api/v1/signals/:id/decision', '/api/signals/:id/decision', '/signals/:id/decision'],
+  async (req, res) => {
     const id = decodeURIComponent(String(req.params.id ?? '').trim());
-    if (telegramState.lastHits.length === 0) {
-      await runMarketOteScan({ sendAlerts: false });
-    }
-    const hit = telegramState.lastHits.find((h) => h.id === id || h.dedupeKey === id);
-    if (!hit) {
-      res.status(404).json({ ok: false, error: 'Signal not found in active OTE list.' });
-      return;
-    }
-    const symDef = SYMBOL_MAP[hit.symbol];
-    if (!symDef) {
-      res.status(404).json({ ok: false, error: 'Symbol not found.' });
-      return;
-    }
-    const candles = await fetchScannerCandles(symDef, hit.timeframe);
-    if (candles.length < 40) {
-      res.status(503).json({ ok: false, error: 'Not enough live candle data.' });
-      return;
-    }
-    const analysis = analyzeMarketStructure(candles, hit.timeframe, telegramState.sensitivity);
-    const matchedZone =
-      analysis.oteZones.find(
-        (z) =>
-          `${hit.symbol}:${hit.timeframe}:${z.scope}:${z.kind}:${z.direction}:${z.startTime}:${z.endTime}` ===
-          hit.dedupeKey
-      ) ??
-      analysis.oteZones.find((z) => z.kind === hit.kind && z.direction === hit.direction) ??
-      analysis.oteZones[0];
+    const body = (req.body ?? {}) as {
+      decision?: unknown;
+      note?: unknown;
+      source?: unknown;
+      registerJournal?: unknown;
+      journalEntryId?: unknown;
+      journalNote?: unknown;
+      includeAnalysis?: unknown;
+      clearSnapshot?: unknown;
+    };
+    const rawDecision = typeof body.decision === 'string' ? body.decision.trim().toLowerCase() : '';
+    const note =
+      typeof body.note === 'string' && body.note.trim().length > 0
+        ? body.note.trim().slice(0, 300)
+        : undefined;
+    const sourceRaw = typeof body.source === 'string' ? body.source.trim().toLowerCase() : '';
+    const decisionSource: FeedDecisionSource =
+      sourceRaw === 'web' || sourceRaw === 'telegram' || sourceRaw === 'api' ? sourceRaw : 'ios';
+    const registerJournal = body.registerJournal === true;
+    const journalEntryId =
+      typeof body.journalEntryId === 'string' && body.journalEntryId.trim()
+        ? body.journalEntryId.trim().slice(0, 120)
+        : undefined;
+    const journalNote =
+      typeof body.journalNote === 'string' && body.journalNote.trim()
+        ? body.journalNote.trim().slice(0, 300)
+        : undefined;
+    const includeAnalysis = body.includeAnalysis === true;
 
-    if (!matchedZone) {
-      res.status(404).json({ ok: false, error: 'OTE zone no longer active.' });
+    if (!id) {
+      res.status(400).json({ ok: false, error: 'Signal id is required.' });
+      return;
+    }
+    if (rawDecision !== 'confirm' && rawDecision !== 'reject' && rawDecision !== 'pending') {
+      res.status(400).json({
+        ok: false,
+        error: 'Invalid decision. Expected "confirm", "reject", or "pending".',
+      });
       return;
     }
 
-    const pngBuffer = renderOteChartPng({
-      candles,
-      analysis,
-      zone: matchedZone,
-      symDef,
-      timeframe: hit.timeframe,
-      touchLevel: hit.touchLevel ?? 1,
-      retracementPct: hit.retracementPct,
+    const matchedHit =
+      telegramState.lastHits.find((h) => h.id === id || h.dedupeKey === id) ?? null;
+    const targetIdentity = matchedHit?.dedupeKey ?? id;
+    const nowMs = Date.now();
+
+    const mutation = signalFeedStore.setDecision({
+      idOrZoneId: targetIdentity,
+      decision: rawDecision as 'confirm' | 'reject' | 'pending',
+      note: note ?? null,
+      source: decisionSource,
+      nowMs,
+      registerJournal,
+      journalEntryId,
+      journalNote,
     });
-    res.setHeader('Content-Type', 'image/png');
-    res.setHeader('Cache-Control', 'public, max-age=20');
-    res.send(pngBuffer);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : 'Failed to render chart screenshot';
-    res.status(500).json({ ok: false, error: msg });
+
+    if (!mutation.ok) {
+      res.status(mutation.statusCode).json({
+        ok: false,
+        code: mutation.code,
+        error: mutation.error,
+        journal: mutation.state?.journal ?? null,
+        confirmation: mutation.state
+          ? {
+              status:
+                mutation.state.decision === 'confirm'
+                  ? 'confirmed'
+                  : mutation.state.decision === 'reject'
+                    ? 'rejected'
+                    : 'pending',
+              decision: mutation.state.decision,
+              decidedAtMs: mutation.state.decidedAtMs,
+              note: mutation.state.decisionNote,
+              source: mutation.state.decisionSource,
+              hasFrozenSnapshot: Boolean(
+                findConfirmedSnapshot(mutation.state.signalId, mutation.state.stableZoneId)
+              ),
+            }
+          : null,
+      });
+      return;
+    }
+
+    if (rawDecision === 'pending') {
+      telegramDecisions.delete(id);
+      if (matchedHit) {
+        telegramDecisions.delete(matchedHit.id);
+        telegramDecisions.delete(matchedHit.dedupeKey);
+        telegramDecisions.delete(buildHitActionKey(matchedHit, matchedHit.touchLevel ?? 1));
+      }
+      if (body.clearSnapshot === true) {
+        const existing = findConfirmedSnapshot(id, matchedHit?.dedupeKey);
+        if (existing) {
+          confirmedAnalysisSnapshots.delete(existing.signal.signalId);
+          confirmedSnapshotIdByZone.delete(existing.signal.stableZoneId);
+          saveConfirmedSnapshots();
+        }
+      }
+      res.json({
+        ok: true,
+        id: mutation.state.signalId,
+        stableZoneId: mutation.state.stableZoneId,
+        snapshotVersion: mutation.snapshotVersion,
+        contentHash: mutation.contentHash,
+        decision: 'pending',
+        decidedAt: null,
+        note: null,
+        hasConfirmedSnapshot: Boolean(
+          findConfirmedSnapshot(mutation.state.signalId, mutation.state.stableZoneId)
+        ),
+        confirmation: {
+          status: 'pending',
+          decision: 'pending',
+          decidedAtMs: null,
+          note: null,
+          source: null,
+          hasFrozenSnapshot: Boolean(
+            findConfirmedSnapshot(mutation.state.signalId, mutation.state.stableZoneId)
+          ),
+        },
+        journal: mutation.state.journal,
+        telegram: mutation.state.telegram,
+      });
+      return;
+    }
+
+    const record = {
+      decision: rawDecision as 'confirm' | 'reject',
+      at: nowMs,
+      note,
+      source: decisionSource === 'web' ? ('api' as const) : decisionSource,
+    };
+    telegramDecisions.set(id, record);
+    if (matchedHit) {
+      telegramDecisions.set(matchedHit.id, record);
+      telegramDecisions.set(matchedHit.dedupeKey, record);
+      telegramDecisions.set(buildHitActionKey(matchedHit, matchedHit.touchLevel ?? 1), record);
+    }
+    if (telegramDecisions.size > 2000) {
+      const firstKey = telegramDecisions.keys().next().value;
+      if (firstKey) telegramDecisions.delete(firstKey);
+    }
+
+    // Freeze an immutable primary + witness snapshot at confirmation time (never overwritten later)
+    let frozenSnapshot: SignalAnalysisResponse | null = findConfirmedSnapshot(
+      matchedHit?.id ?? mutation.state.signalId,
+      matchedHit?.dedupeKey ?? mutation.state.stableZoneId
+    );
+    if (rawDecision === 'confirm' && matchedHit && !frozenSnapshot) {
+      try {
+        frozenSnapshot = await captureAndFreezeConfirmedSnapshot(matchedHit, record);
+      } catch {
+        frozenSnapshot = null;
+      }
+    }
+
+    const finalSnap = signalFeedStore.getSnapshot();
+    const responsePayload: Record<string, unknown> = {
+      ok: true,
+      snapshotVersion: finalSnap.snapshotVersion,
+      contentHash: finalSnap.contentHash,
+      id: matchedHit?.id ?? mutation.state.signalId,
+      stableZoneId: matchedHit?.dedupeKey ?? mutation.state.stableZoneId,
+      symbol: matchedHit?.symbol ?? frozenSnapshot?.signal.symbol ?? null,
+      timeframe: matchedHit?.timeframe ?? frozenSnapshot?.signal.timeframe ?? null,
+      decision: record.decision,
+      decidedAt: record.at,
+      confirmedAtMs: rawDecision === 'confirm' ? (frozenSnapshot?.confirmedAtMs ?? record.at) : null,
+      note: record.note ?? null,
+      hasConfirmedSnapshot: Boolean(frozenSnapshot),
+      analysisUrl: `/api/v1/signals/${encodeURIComponent(matchedHit?.id ?? mutation.state.signalId)}/analysis`,
+      confirmation: {
+        status: rawDecision === 'confirm' ? 'confirmed' : 'rejected',
+        decision: record.decision,
+        decidedAtMs: record.at,
+        note: record.note ?? null,
+        source: decisionSource,
+        hasFrozenSnapshot: Boolean(frozenSnapshot),
+      },
+      journal: mutation.state.journal,
+      telegram: mutation.state.telegram,
+    };
+    if (includeAnalysis && frozenSnapshot) {
+      responsePayload.analysisSnapshot = frozenSnapshot;
+    }
+
+    res.json(responsePayload);
   }
-});
+);
+
+// POST /api/v1/signals/:id/journal (plus /api/signals/:id/journal & /signals/:id/journal aliases)
+// Registers a signal in the journal independently of Telegram delivery, freezes its confirmed snapshot,
+// and blocks registering an already-rejected signal (409 Conflict).
+app.post(
+  ['/api/v1/signals/:id/journal', '/api/signals/:id/journal', '/signals/:id/journal'],
+  async (req, res) => {
+    const id = decodeURIComponent(String(req.params.id ?? '').trim());
+    const body = (req.body ?? {}) as {
+      journalEntryId?: unknown;
+      note?: unknown;
+      source?: unknown;
+      includeAnalysis?: unknown;
+    };
+    if (!id) {
+      res.status(400).json({ ok: false, error: 'Signal id is required.' });
+      return;
+    }
+
+    const note =
+      typeof body.note === 'string' && body.note.trim().length > 0
+        ? body.note.trim().slice(0, 300)
+        : undefined;
+    const journalEntryId =
+      typeof body.journalEntryId === 'string' && body.journalEntryId.trim()
+        ? body.journalEntryId.trim().slice(0, 120)
+        : undefined;
+    const sourceRaw = typeof body.source === 'string' ? body.source.trim().toLowerCase() : '';
+    const decisionSource: FeedDecisionSource =
+      sourceRaw === 'web' || sourceRaw === 'telegram' || sourceRaw === 'api' ? sourceRaw : 'ios';
+    const includeAnalysis = body.includeAnalysis === true;
+
+    const matchedHit =
+      telegramState.lastHits.find((h) => h.id === id || h.dedupeKey === id) ?? null;
+    const targetIdentity = matchedHit?.dedupeKey ?? id;
+    const nowMs = Date.now();
+
+    const mutation = signalFeedStore.registerJournal({
+      idOrZoneId: targetIdentity,
+      journalEntryId,
+      note: note ?? null,
+      source: decisionSource,
+      nowMs,
+    });
+
+    if (!mutation.ok) {
+      res.status(mutation.statusCode).json({
+        ok: false,
+        code: mutation.code,
+        error: mutation.error,
+        journal: mutation.state?.journal ?? null,
+      });
+      return;
+    }
+
+    const decisionRecord = {
+      decision: 'confirm' as const,
+      at: mutation.state.decidedAtMs ?? nowMs,
+      note: mutation.state.decisionNote ?? undefined,
+      source: decisionSource === 'web' ? ('api' as const) : decisionSource,
+    };
+    if (matchedHit) {
+      telegramDecisions.set(matchedHit.id, decisionRecord);
+      telegramDecisions.set(matchedHit.dedupeKey, decisionRecord);
+      telegramDecisions.set(buildHitActionKey(matchedHit, matchedHit.touchLevel ?? 1), decisionRecord);
+    }
+
+    let frozenSnapshot: SignalAnalysisResponse | null = findConfirmedSnapshot(
+      matchedHit?.id ?? mutation.state.signalId,
+      matchedHit?.dedupeKey ?? mutation.state.stableZoneId
+    );
+    if (matchedHit && !frozenSnapshot) {
+      try {
+        frozenSnapshot = await captureAndFreezeConfirmedSnapshot(matchedHit, decisionRecord);
+      } catch {
+        frozenSnapshot = null;
+      }
+    }
+
+    const payload: Record<string, unknown> = {
+      ok: true,
+      snapshotVersion: mutation.snapshotVersion,
+      contentHash: mutation.contentHash,
+      id: mutation.state.signalId,
+      stableZoneId: mutation.state.stableZoneId,
+      decision: mutation.state.decision,
+      confirmedAtMs: frozenSnapshot?.confirmedAtMs ?? mutation.state.decidedAtMs,
+      hasConfirmedSnapshot: Boolean(frozenSnapshot),
+      analysisUrl: `/api/v1/signals/${encodeURIComponent(mutation.state.signalId)}/analysis`,
+      confirmation: {
+        status: 'confirmed',
+        decision: 'confirm',
+        decidedAtMs: mutation.state.decidedAtMs,
+        note: mutation.state.decisionNote,
+        source: mutation.state.decisionSource,
+        hasFrozenSnapshot: Boolean(frozenSnapshot),
+      },
+      journal: mutation.state.journal,
+      telegram: mutation.state.telegram,
+    };
+    if (includeAnalysis && frozenSnapshot) {
+      payload.analysisSnapshot = frozenSnapshot;
+    }
+    res.json(payload);
+  }
+);
+
+type ParsedChartQuery =
+  | {
+      ok: true;
+      zoom: ChartZoomMode;
+      bars?: number;
+      width?: number;
+      meta: boolean;
+    }
+  | {
+      ok: false;
+      error: string;
+    };
+
+function parseChartQueryParams(query: Record<string, unknown>): ParsedChartQuery {
+  const rawZoom = typeof query.zoom === 'string' ? query.zoom.trim().toLowerCase() : '';
+  let zoom: ChartZoomMode = 'auto';
+  if (rawZoom === '' || rawZoom === 'auto' || rawZoom === 'default' || rawZoom === 'fit') {
+    zoom = 'auto';
+  } else if (rawZoom === 'out' || rawZoom === 'wide' || rawZoom === 'macro') {
+    zoom = 'out';
+  } else {
+    return {
+      ok: false,
+      error: 'Invalid zoom parameter. Allowed values: auto (default/fit) or out (wide/macro).',
+    };
+  }
+
+  let bars: number | undefined;
+  if (query.bars !== undefined && String(query.bars).trim() !== '') {
+    const rawBars = String(query.bars).trim();
+    if (!/^\d+$/.test(rawBars)) {
+      return { ok: false, error: 'Invalid bars parameter. Must be an integer between 65 and 2500.' };
+    }
+    const parsed = Number(rawBars);
+    if (!Number.isSafeInteger(parsed) || parsed < 65 || parsed > 2500) {
+      return { ok: false, error: 'Invalid bars parameter. Must be an integer between 65 and 2500.' };
+    }
+    bars = parsed;
+  }
+
+  let width: number | undefined;
+  if (query.width !== undefined && String(query.width).trim() !== '') {
+    const rawW = String(query.width).trim();
+    if (!/^\d+$/.test(rawW)) {
+      return { ok: false, error: 'Invalid width parameter. Must be an integer between 640 and 1600.' };
+    }
+    const parsedW = Number(rawW);
+    if (!Number.isSafeInteger(parsedW) || parsedW < 640 || parsedW > 1600) {
+      return { ok: false, error: 'Invalid width parameter. Must be an integer between 640 and 1600.' };
+    }
+    width = parsedW;
+  }
+
+  const rawMeta = typeof query.meta === 'string' ? query.meta.trim().toLowerCase() : '';
+  const rawFormat = typeof query.format === 'string' ? query.format.trim().toLowerCase() : '';
+  const meta = rawMeta === '1' || rawMeta === 'true' || rawFormat === 'json';
+
+  return { ok: true, zoom, bars, width, meta };
+}
+
+async function fetchDeeperChartCandles(
+  symDef: SymbolDefinition,
+  interval: TimeframeId,
+  targetMinTimeSec?: number
+): Promise<CandleRecord[]> {
+  const cacheKey = `${symDef.id}-${interval}`;
+  const nowMs = Date.now();
+  const stepMs = INTERVAL_MS[interval] ?? 900_000;
+  const binanceLaunchMs = 1502928000000;
+
+  if (symDef.provider === 'binance') {
+    const cached = klineCache.get(cacheKey);
+    const desiredStartSec = targetMinTimeSec
+      ? targetMinTimeSec - Math.round((160 * stepMs) / 1000)
+      : null;
+    if (
+      cached &&
+      nowMs - cached.fetchedAt < SCANNER_CACHE_TTL_MS &&
+      cached.candles.length >= 1200 &&
+      (desiredStartSec === null || cached.candles[0].time <= desiredStartSec)
+    ) {
+      return cached.candles;
+    }
+
+    if (interval === '1d') {
+      const full = await fetchBinanceSymbolCandles(symDef.id, interval);
+      if (full.candles.length > 0) {
+        klineCache.set(cacheKey, { fetchedAt: Date.now(), source: full.source, candles: full.candles });
+      }
+      return full.candles;
+    }
+
+    const defaultLookback = interval === '4h' ? 2500 : interval === '30m' ? 2000 : 1500;
+    const maxLookback = 3200;
+    let startMs = Math.max(binanceLaunchMs, nowMs - defaultLookback * stepMs);
+    if (desiredStartSec !== null) {
+      const earliestAllowedMs = Math.max(binanceLaunchMs, nowMs - maxLookback * stepMs);
+      startMs = Math.max(earliestAllowedMs, Math.min(startMs, desiredStartSec * 1000));
+    }
+    const rows = dedupeAndSort(await fetchBinanceRange(symDef.id, interval, startMs, nowMs));
+    if (rows.length > 0) {
+      klineCache.set(cacheKey, { fetchedAt: Date.now(), source: 'binance-live', candles: rows });
+    }
+    return rows;
+  }
+
+  if (symDef.provider === 'btc_cross' && symDef.upstreamSymbol) {
+    const crossRes = await fetchBtcCrossCandles(symDef.upstreamSymbol, interval, 'full');
+    return crossRes.candles;
+  }
+
+  if (symDef.provider === 'index') {
+    await buildAndCacheAllCryptoIndices(interval);
+    return klineCache.get(cacheKey)?.candles ?? [];
+  }
+
+  if (symDef.provider === 'yahoo' && symDef.upstreamSymbol) {
+    return fetchYahooSymbolCandles(symDef.upstreamSymbol, interval, symDef.precision);
+  }
+
+  if (symDef.provider === 'iran_gold') {
+    const goldRes = await fetchIranGold18Candles(interval);
+    return goldRes.candles;
+  }
+
+  return [];
+}
+
+type SignalChartContextResolution =
+  | {
+      ok: true;
+      candles: CandleRecord[];
+      analysis: StructureAnalysisResult;
+      zone: OteZone;
+      matchStatus: 'exact' | 'origin_extended';
+      framing: SmartSnapshotWindowResult;
+      expandedHistory: boolean;
+    }
+  | {
+      ok: false;
+      statusCode: 404 | 422 | 503;
+      insufficientHistory: boolean;
+      upstreamError?: boolean;
+      reason: string;
+      error: string;
+      errorFa: string;
+      availableBars: number;
+      availableFromTime: number | null;
+      availableToTime: number | null;
+      requiredFromTime: number | null;
+      missingAnchors: ChartAnchorName[];
+    };
+
+async function resolveSignalChartContext(
+  hit: OteScanHit,
+  symDef: SymbolDefinition,
+  framingOpts?: ChartFramingOptions,
+  preloaded?: {
+    candles: CandleRecord[];
+    analysis: StructureAnalysisResult;
+    zone: OteZone;
+  }
+): Promise<SignalChartContextResolution> {
+  const tfSec = Math.round((INTERVAL_MS[hit.timeframe] ?? 900_000) / 1000);
+  const hitOriginTime = parseStableZoneId(hit.dedupeKey)?.startTime ?? null;
+
+  let candles: CandleRecord[] = [];
+  if (preloaded && preloaded.candles.length >= 40) {
+    candles = preloaded.candles;
+  } else {
+    try {
+      candles = await fetchScannerCandles(symDef, hit.timeframe);
+    } catch {
+      return {
+        ok: false,
+        statusCode: 503,
+        insufficientHistory: false,
+        upstreamError: true,
+        reason: 'upstream_fetch_failed',
+        error: 'Upstream market data fetch failed temporarily; please retry.',
+        errorFa: 'دریافت داده کندل از سرور بازار موقتاً با خطا روبه‌رو شد؛ لطفاً دوباره تلاش کنید.',
+        availableBars: 0,
+        availableFromTime: null,
+        availableToTime: null,
+        requiredFromTime: hitOriginTime,
+        missingAnchors: [],
+      };
+    }
+  }
+
+  const evaluate = (bars: CandleRecord[], preAnalysis?: StructureAnalysisResult) => {
+    if (bars.length < 40) {
+      return {
+        analysis: null as StructureAnalysisResult | null,
+        zone: null as OteZone | null,
+        matchStatus: 'unavailable' as const,
+        unavailableReason: 'insufficient_candle_history',
+        framing: null as SmartSnapshotWindowResult | null,
+      };
+    }
+    const analysis =
+      preAnalysis ?? analyzeMarketStructure(bars, hit.timeframe, telegramState.sensitivity);
+    const strict = matchOteZoneStrictly(hit.symbol, hit.timeframe, analysis.oteZones, hit.dedupeKey);
+    const zone = strict.zone;
+    const framing = zone
+      ? computeSmartSnapshotWindow(bars, analysis, zone, findTriggerBreak(analysis, zone), framingOpts)
+      : null;
+    return {
+      analysis,
+      zone,
+      matchStatus: strict.matchStatus,
+      unavailableReason: strict.unavailableReason,
+      framing,
+    };
+  };
+
+  let evalRes = evaluate(candles, preloaded?.analysis);
+  let expandedHistory = false;
+
+  const originBeforeOrNearLeftEdge =
+    candles.length === 0 ||
+    (hitOriginTime !== null && hitOriginTime <= candles[0].time + 20 * tfSec);
+  const needsDeeperHistory =
+    (!evalRes.zone && originBeforeOrNearLeftEdge) ||
+    Boolean(
+      evalRes.framing &&
+        (!evalRes.framing.allAnchorsInFrame || evalRes.framing.priorContextTruncated)
+    );
+
+  if (needsDeeperHistory) {
+    try {
+      const deeperCandles = await fetchDeeperChartCandles(
+        symDef,
+        hit.timeframe,
+        hitOriginTime ?? undefined
+      );
+      if (deeperCandles.length > candles.length) {
+        const deeperEval = evaluate(deeperCandles);
+        // Only adopt deeper history if it strictly matches the EXACT same zone (never guess another wave!)
+        if (deeperEval.zone && deeperEval.framing && deeperEval.framing.allAnchorsInFrame) {
+          candles = deeperCandles;
+          evalRes = deeperEval;
+          expandedHistory = true;
+        } else if (!evalRes.zone) {
+          // Scanner candles didn't have the zone either; keep deeper counts for accurate history diagnostics
+          candles = deeperCandles;
+          evalRes = deeperEval;
+        }
+      }
+    } catch {
+      // Keep initial candles if deeper fetch fails transiently
+    }
+  }
+
+  const availableBars = candles.length;
+  const availableFromTime = candles[0]?.time ?? null;
+  const availableToTime = candles.length > 0 ? candles[candles.length - 1].time : null;
+
+  if (availableBars < 40) {
+    return {
+      ok: false,
+      statusCode: 422,
+      insufficientHistory: true,
+      reason: 'insufficient_candle_history',
+      error: 'Insufficient historical candle data to render this signal without guessing another wave.',
+      errorFa: 'تاریخچه کندل موجود برای رسم کامل این سیگنال کافی نیست؛ موج دیگری جایگزین نشد.',
+      availableBars,
+      availableFromTime,
+      availableToTime,
+      requiredFromTime: hitOriginTime,
+      missingAnchors: ['origin_pivot', 'wave_extreme', 'ote_zone'],
+    };
+  }
+
+  if (!evalRes.zone || !evalRes.analysis || !evalRes.framing) {
+    const originClippedByHistory =
+      availableFromTime !== null &&
+      hitOriginTime !== null &&
+      hitOriginTime > 0 &&
+      hitOriginTime < availableFromTime;
+
+    if (originClippedByHistory) {
+      return {
+        ok: false,
+        statusCode: 422,
+        insufficientHistory: true,
+        reason: 'origin_before_available_history',
+        error:
+          'Available historical candles do not reach back to this signal origin pivot; refusing to guess another wave.',
+        errorFa:
+          'تاریخچه کندل موجود به زمان پیوت مبدأ این سیگنال نمی‌رسد؛ بنابراین از حدس زدن موج دیگر خودداری شد.',
+        availableBars,
+        availableFromTime,
+        availableToTime,
+        requiredFromTime: hitOriginTime,
+        missingAnchors: ['origin_pivot'],
+      };
+    }
+
+    return {
+      ok: false,
+      statusCode: 404,
+      insufficientHistory: false,
+      reason: evalRes.unavailableReason ?? 'exact_zone_not_found',
+      error: 'Exact OTE zone is no longer active; refusing to guess another wave.',
+      errorFa: 'ناحیه دقیق OTE این سیگنال دیگر فعال نیست؛ موج دیگری جایگزین نشد.',
+      availableBars,
+      availableFromTime,
+      availableToTime,
+      requiredFromTime: hitOriginTime,
+      missingAnchors: [],
+    };
+  }
+
+  if (!evalRes.framing.allAnchorsInFrame) {
+    return {
+      ok: false,
+      statusCode: 422,
+      insufficientHistory: true,
+      reason: 'mandatory_anchors_outside_history',
+      error:
+        'Available candle history is insufficient to frame the origin pivot, wave extreme, OTE zone, and triggering break together.',
+      errorFa:
+        'تاریخچه کندل موجود برای نمایش کامل پیوت مبدأ، انتهای موج، ناحیه OTE و خط شکست همین سیگنال در یک قاب کافی نیست.',
+      availableBars,
+      availableFromTime,
+      availableToTime,
+      requiredFromTime: hitOriginTime,
+      missingAnchors: evalRes.framing.missingAnchors,
+    };
+  }
+
+  return {
+    ok: true,
+    candles,
+    analysis: evalRes.analysis,
+    zone: evalRes.zone,
+    matchStatus: evalRes.matchStatus === 'origin_extended' ? 'origin_extended' : 'exact',
+    framing: evalRes.framing,
+    expandedHistory,
+  };
+}
+
+// GET /api/v1/signals/:id/chart.png (plus /api/signals/:id/chart.png & /signals/:id/chart.png aliases)
+// Live annotated PNG chart screenshot with guaranteed full-signal framing + optional zoom=out, bars, width, meta=1
+app.get(
+  ['/api/v1/signals/:id/chart.png', '/api/signals/:id/chart.png', '/signals/:id/chart.png'],
+  async (req, res) => {
+    try {
+      const id = decodeURIComponent(String(req.params.id ?? '').trim());
+      if (!id) {
+        res.status(400).json({ ok: false, error: 'Signal id is required.' });
+        return;
+      }
+
+      const parsed = parseChartQueryParams(req.query as Record<string, unknown>);
+      if (!parsed.ok) {
+        res.status(400).json({ ok: false, error: parsed.error });
+        return;
+      }
+
+      if (telegramState.lastHits.length === 0) {
+        await runMarketOteScan({ sendAlerts: false });
+      }
+      const hit = telegramState.lastHits.find((h) => h.id === id || h.dedupeKey === id);
+      if (!hit) {
+        res.status(404).json({ ok: false, error: 'Signal not found in active OTE list.' });
+        return;
+      }
+      const symDef = SYMBOL_MAP[hit.symbol];
+      if (!symDef) {
+        res.status(404).json({ ok: false, error: 'Symbol not found.' });
+        return;
+      }
+
+      const resolved = await resolveSignalChartContext(hit, symDef, {
+        zoom: parsed.zoom,
+        minBars: parsed.bars,
+      });
+
+      if (!resolved.ok) {
+        res.setHeader('Cache-Control', 'no-store');
+        if (resolved.insufficientHistory) {
+          res.setHeader('X-Chart-History-Status', 'insufficient');
+          res.setHeader('X-Chart-All-Anchors-In-Frame', 'false');
+        }
+        res.status(resolved.statusCode).json({
+          ok: false,
+          error: resolved.error,
+          errorFa: resolved.errorFa,
+          insufficientHistory: resolved.insufficientHistory,
+          historyStatus: resolved.insufficientHistory ? 'insufficient' : 'unavailable',
+          reason: resolved.reason,
+          signalId: hit.id,
+          stableZoneId: hit.dedupeKey,
+          symbol: hit.symbol,
+          timeframe: hit.timeframe,
+          availableBars: resolved.availableBars,
+          availableFromTime: resolved.availableFromTime,
+          availableToTime: resolved.availableToTime,
+          requiredFromTime: resolved.requiredFromTime,
+          missingAnchors: resolved.missingAnchors,
+        });
+        return;
+      }
+
+      const rendered = renderOteChartSnapshot({
+        candles: resolved.candles,
+        analysis: resolved.analysis,
+        zone: resolved.zone,
+        symDef,
+        timeframe: hit.timeframe,
+        touchLevel: hit.touchLevel ?? 1,
+        retracementPct: hit.retracementPct,
+        zoom: parsed.zoom,
+        minBars: parsed.bars,
+        width: parsed.width,
+      });
+
+      res.setHeader('X-Chart-Zoom', rendered.framing.zoom);
+      res.setHeader('X-Chart-Visible-Bars', String(rendered.framing.visibleBarCount));
+      res.setHeader('X-Chart-Total-Bars', String(rendered.framing.totalAvailableBars));
+      res.setHeader('X-Chart-From-Time', String(rendered.fromTime));
+      res.setHeader('X-Chart-To-Time', String(rendered.toTime));
+      res.setHeader('X-Chart-All-Anchors-In-Frame', String(rendered.framing.allAnchorsInFrame));
+      res.setHeader('X-Chart-History-Status', rendered.framing.historyStatus);
+      res.setHeader('X-Chart-Signal-Id', hit.id);
+      res.setHeader('X-Chart-Render-Ms', String(rendered.renderMs));
+
+      if (parsed.meta) {
+        const triggerBreak = findTriggerBreak(resolved.analysis, resolved.zone);
+        const querySuffix = new URLSearchParams();
+        if (parsed.zoom !== 'auto') querySuffix.set('zoom', parsed.zoom);
+        if (parsed.bars !== undefined) querySuffix.set('bars', String(parsed.bars));
+        if (parsed.width !== undefined) querySuffix.set('width', String(parsed.width));
+        const qs = querySuffix.toString();
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          ok: true,
+          signalId: hit.id,
+          stableZoneId: hit.dedupeKey,
+          symbol: hit.symbol,
+          timeframe: hit.timeframe,
+          chartUrl: `/api/signals/${encodeURIComponent(hit.id)}/chart.png${qs ? `?${qs}` : ''}`,
+          width: rendered.width,
+          height: rendered.height,
+          imageBytes: rendered.png.length,
+          renderMs: rendered.renderMs,
+          expandedHistory: resolved.expandedHistory,
+          framing: {
+            zoom: rendered.framing.zoom,
+            visibleBarCount: rendered.framing.visibleBarCount,
+            totalAvailableBars: rendered.framing.totalAvailableBars,
+            fromTime: rendered.fromTime,
+            toTime: rendered.toTime,
+            rightPadBars: rendered.framing.rightPadBars,
+            allAnchorsInFrame: rendered.framing.allAnchorsInFrame,
+            historyStatus: rendered.framing.historyStatus,
+            priorContextTruncated: rendered.framing.priorContextTruncated,
+            missingAnchors: rendered.framing.missingAnchors,
+            historyNotice: rendered.framing.historyNotice,
+          },
+          anchors: {
+            originTime: resolved.zone.startTime,
+            originPrice: resolved.zone.startPrice,
+            extremeTime: resolved.zone.endTime,
+            extremePrice: resolved.zone.endPrice,
+            oteFib618: resolved.zone.fib618,
+            oteFib786: resolved.zone.fib786,
+            triggerBreak: triggerBreak
+              ? {
+                  id: triggerBreak.id,
+                  type: triggerBreak.type,
+                  level: triggerBreak.level,
+                  startTime: triggerBreak.pivotTime,
+                  endTime: triggerBreak.breakTime,
+                }
+              : null,
+          },
+        });
+        return;
+      }
+
+      res.setHeader('Content-Type', 'image/png');
+      res.setHeader('Cache-Control', 'public, max-age=20');
+      res.send(rendered.png);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to render chart screenshot';
+      res.status(500).json({ ok: false, error: msg });
+    }
+  }
+);
 
 async function startServer() {
-  if (FORWARD_ONLY && (!process.env.FORWARD_DB_PATH || !process.env.FORWARD_API_TOKEN)) {
-    throw new Error('Forward-only mode requires a database path and API token');
-  }
-  // Forward testing is opt-in and requires a durable volume and private API token.
-  if (process.env.FORWARD_DB_PATH || process.env.FORWARD_API_TOKEN) {
-    const { mountTradeService } = await import('./ios/ForwardServer/trade-service.mjs');
-    mountTradeService(app, {
-      token: process.env.FORWARD_API_TOKEN,
-      databasePath: process.env.FORWARD_DB_PATH,
-      port: PORT,
-      validSymbol: (symbol: unknown) => typeof symbol === 'string' && Object.hasOwn(SYMBOL_MAP, symbol),
-      notificationReady: () => isTelegramConfigured(),
-      notify: async (item: { event: string; snapshot: { ticker?: string; symbol: string; direction: string; entryPrice: number; stopLoss: number; takeProfit: number }; reason?: string }) => {
-        if (!isTelegramConfigured()) return { ok: false, error: 'Telegram is not configured' };
-        const label = item.event === 'target' ? '✅ تارگت ثبت شد' : item.event === 'stop' ? '🛑 حد ضرر ثبت شد' : '⚠️ نتیجه نیاز به بررسی دارد';
-        const name = escapeHtml(item.snapshot.ticker || item.snapshot.symbol);
-        const side = item.snapshot.direction === 'bullish' ? 'خرید' : 'فروش';
-        const lines = [
-          `<b>فوروارد تست: ${label}</b>`,
-          `${name} · ${side}`,
-          `Entry: ${item.snapshot.entryPrice}`,
-          `SL: ${item.snapshot.stopLoss}`,
-          `TP: ${item.snapshot.takeProfit}`,
-        ];
-        if (item.event === 'unresolved') lines.push('ترتیب برخورد یا تاریخچه قیمت نامشخص است.');
-        return sendTelegramMessage(telegramState.botToken, telegramState.chatId, lines.join('\n'), { inline_keyboard: [] });
-      },
-    });
-  }
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -3556,29 +5218,17 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, FORWARD_ONLY ? '127.0.0.1' : '0.0.0.0', () => {
-    console.log(`Structura server running on http://${FORWARD_ONLY ? '127.0.0.1' : '0.0.0.0'}:${PORT}`);
-    // The local worker must not start a second scanner or Telegram callback poller.
-    if (FORWARD_ONLY) return;
-    if (!telegramState.isScanning) {
-      void runMarketOteScan({ sendAlerts: false });
-    }
-    setInterval(() => {
-      if (!telegramState.isScanning) {
-        void runMarketOteScan({ sendAlerts: isTelegramConfigured() && telegramState.autoScanEnabled });
-      }
-    }, 60_000);
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Structura server running on http://0.0.0.0:${PORT}`);
     if (isTelegramConfigured()) {
       rescheduleCallbackPoller();
     }
-    if (telegramState.autoScanEnabled && isTelegramConfigured()) {
-      rescheduleAutoScan();
-      setTimeout(() => {
-        if (!telegramState.isScanning && telegramState.autoScanEnabled && isTelegramConfigured()) {
-          void runMarketOteScan({ sendAlerts: true });
-        }
-      }, 2500);
-    }
+    rescheduleAutoScan();
+    setTimeout(() => {
+      if (!telegramState.isScanning) {
+        void runMarketOteScan({ sendAlerts: false });
+      }
+    }, 1500);
   });
 }
 

@@ -1,4 +1,4 @@
-import {
+import type {
   BreakType,
   Candle,
   CycleFrame,
@@ -20,8 +20,8 @@ import {
   WaveLegPower,
   WitnessOteSnapshot,
   WitnessPendingOte,
-} from '../types/market';
-import { getSymbolInfo } from './symbolCatalog';
+} from '../types/market.ts';
+import { getSymbolInfo } from './symbolCatalog.ts';
 
 interface SensitivityConfig {
   atrMultiplier: number;

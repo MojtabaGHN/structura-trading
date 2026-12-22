@@ -9,4 +9,6 @@ coverage/
 .aistudio/
 .ote_notified_cache.json
 .ote_signals_history.json
+.ote_confirmed_snapshots.json
+.ote_signal_decisions.json
 .telegram_config.json

@@ -260,6 +260,7 @@ interface LiveSignalsSideRailProps {
   reviewQueue: OteScanHit[];
   activeHitId: string | null;
   visitedHitIds: Set<string>;
+  width?: number;
   onSelectSignal: (sig: TelegramSignalLog) => void;
   onSelectHit: (hit: OteScanHit) => void;
   onClose: () => void;
@@ -274,10 +275,12 @@ export const LiveSignalsSideRail: React.FC<LiveSignalsSideRailProps> = ({
   reviewQueue,
   activeHitId,
   visitedHitIds,
+  width = 168,
   onSelectSignal,
   onSelectHit,
   onClose,
 }) => {
+  const isCompactWidth = width < 130;
   const hasReviewQueue = reviewQueue.length > 0 && Boolean(activeHitId);
   const [tab, setTab] = useState<'signals' | 'queue'>('signals');
   const [onlyUnseen, setOnlyUnseen] = useState(false);
@@ -428,10 +431,12 @@ export const LiveSignalsSideRail: React.FC<LiveSignalsSideRailProps> = ({
   return (
     <aside
       dir="rtl"
-      className="w-[168px] shrink-0 border-l border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 flex flex-col min-h-0 select-none"
+      data-testid="live-signals-side-rail"
+      style={{ width: `${width}px` }}
+      className="shrink-0 bg-white dark:bg-slate-950 flex flex-col min-h-0 min-w-0 overflow-hidden select-none"
     >
       {/* Ultra-Compact Header */}
-      <div className="px-2 py-1.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/75 dark:bg-slate-900/60 shrink-0">
+      <div className={`${isCompactWidth ? 'px-1.5' : 'px-2'} py-1.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/75 dark:bg-slate-900/60 shrink-0`}>
         <div className="flex items-center justify-between gap-1">
           {hasReviewQueue ? (
             <div className="flex items-center gap-0.5 bg-slate-200/70 dark:bg-slate-800 p-0.5 rounded text-[10px]">
@@ -485,10 +490,11 @@ export const LiveSignalsSideRail: React.FC<LiveSignalsSideRailProps> = ({
           <button
             type="button"
             onClick={onClose}
-            title="بستن نوار سیگنال‌ها"
-            className="p-0.5 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer shrink-0"
+            title="جمع کردن فهرست سیگنال‌ها"
+            aria-label="جمع کردن فهرست سیگنال‌ها"
+            className="p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-800 cursor-pointer shrink-0"
           >
-            <X className="w-3 h-3" />
+            <PanelRightClose className="w-3.5 h-3.5" />
           </button>
         </div>
 
@@ -517,8 +523,12 @@ export const LiveSignalsSideRail: React.FC<LiveSignalsSideRailProps> = ({
         <div className="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/80">
           {signals.length > 0 ? (
             signals.map((sig) => {
-              const isCurrent =
-                sig.symbol === activeSymbol && sig.timeframe === activeTimeframe;
+              const hasExactSelected =
+                Boolean(activeHitId) &&
+                signals.some((s) => s.id === activeHitId || s.dedupeKey === activeHitId);
+              const isCurrent = hasExactSelected
+                ? sig.id === activeHitId || sig.dedupeKey === activeHitId
+                : sig.symbol === activeSymbol && sig.timeframe === activeTimeframe;
               const isBuy = sig.direction === 'bullish';
               const zoneColor =
                 sig.kind === 'BOS'
@@ -547,7 +557,7 @@ export const LiveSignalsSideRail: React.FC<LiveSignalsSideRailProps> = ({
                     onSelectSignal(sig);
                   }}
                   title={`${sig.ticker} (${sig.faName}) · ${sig.tfLabel} · ${sig.label} ${isBuy ? 'خرید' : 'فروش'} · سطح 0.${levelShortTag(sig.touchLevel)} (${sig.retracementPct.toFixed(0)}%)${powerHint}${confHint}`}
-                  className={`w-full text-right px-2 py-1.5 transition-colors cursor-pointer border-r-2 ${
+                  className={`w-full text-right ${isCompactWidth ? 'px-1.5 py-1.5' : 'px-2 py-1.5'} transition-colors cursor-pointer border-r-2 ${
                     isCurrent
                       ? 'border-r-sky-500 bg-sky-50/85 dark:bg-sky-950/35'
                       : sig.confluence?.status === 'strong_ote'
@@ -556,15 +566,33 @@ export const LiveSignalsSideRail: React.FC<LiveSignalsSideRailProps> = ({
                   }`}
                 >
                   <div className="flex items-center justify-between gap-1">
-                    <span
-                      dir="ltr"
-                      className={`font-mono text-[10.5px] font-semibold truncate ${
-                        isCurrent
-                          ? 'text-sky-950 dark:text-white'
-                          : 'text-slate-900 dark:text-slate-100'
-                      }`}
-                    >
-                      {sig.ticker}
+                    <span className="inline-flex items-center gap-1 min-w-0">
+                      <span
+                        dir="ltr"
+                        className={`font-mono ${isCompactWidth ? 'text-[10px]' : 'text-[10.5px]'} font-semibold truncate ${
+                          isCurrent
+                            ? 'text-sky-950 dark:text-white'
+                            : 'text-slate-900 dark:text-slate-100'
+                        }`}
+                      >
+                        {sig.ticker}
+                      </span>
+                      {sig.decision === 'confirm' && (
+                        <span
+                          title={sig.journalRegistered ? 'تأیید و ثبت‌شده در ژورنال' : 'تأیید شده'}
+                          className="text-[8.5px] font-bold px-1 rounded bg-emerald-100 dark:bg-emerald-900/60 text-emerald-700 dark:text-emerald-300 shrink-0 leading-tight"
+                        >
+                          {sig.journalRegistered ? '✓J' : '✓'}
+                        </span>
+                      )}
+                      {sig.decision === 'reject' && (
+                        <span
+                          title="رد شده"
+                          className="text-[8.5px] font-bold px-1 rounded bg-rose-100 dark:bg-rose-900/60 text-rose-700 dark:text-rose-300 shrink-0 leading-tight"
+                        >
+                          ✕
+                        </span>
+                      )}
                     </span>
                     <span
                       dir="ltr"
@@ -581,7 +609,7 @@ export const LiveSignalsSideRail: React.FC<LiveSignalsSideRailProps> = ({
                       ) : (
                         <ArrowDownRight className="w-2.5 h-2.5 shrink-0" />
                       )}
-                      <span dir="ltr" className="font-mono">
+                      <span dir="ltr" className="font-mono shrink-0">
                         {sig.label === 'OTE CH M'
                           ? 'CH M'
                           : sig.label === 'OTE CH m'
@@ -590,20 +618,24 @@ export const LiveSignalsSideRail: React.FC<LiveSignalsSideRailProps> = ({
                               ? 'BOS'
                               : 'CH'}
                       </span>
-                      <span
-                        dir="ltr"
-                        className="font-mono text-[8.5px] px-1 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300"
-                      >
-                        {levelShortTag(sig.touchLevel)}
-                      </span>
-                      {sig.impulsePower !== undefined && sig.pullbackPower !== undefined && (
+                      {!isCompactWidth && (
                         <span
                           dir="ltr"
-                          className="font-mono text-[8.5px] text-emerald-700 dark:text-emerald-400 truncate"
+                          className="font-mono text-[8.5px] px-1 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 shrink-0"
                         >
-                          {sig.impulsePower.toFixed(1)}&gt;{sig.pullbackPower.toFixed(1)}
+                          {levelShortTag(sig.touchLevel)}
                         </span>
                       )}
+                      {!isCompactWidth &&
+                        sig.impulsePower !== undefined &&
+                        sig.pullbackPower !== undefined && (
+                          <span
+                            dir="ltr"
+                            className="font-mono text-[8.5px] text-emerald-700 dark:text-emerald-400 truncate"
+                          >
+                            {sig.impulsePower.toFixed(1)}&gt;{sig.pullbackPower.toFixed(1)}
+                          </span>
+                        )}
                     </span>
                     <span className="text-[9px] text-slate-400 dark:text-slate-500 whitespace-nowrap shrink-0">
                       {formatCompactAgo(sig.sentAt, nowTick)}
@@ -667,7 +699,7 @@ export const LiveSignalsSideRail: React.FC<LiveSignalsSideRailProps> = ({
                             ? `${hit.ticker} (${hit.faName}) · ${hit.tfLabel}\n${hit.confluence.noteFa}`
                             : `${hit.ticker} (${hit.faName}) · ${hit.tfLabel}`
                         }
-                        className={`w-full text-right px-2 py-1.5 transition-colors cursor-pointer border-r-2 ${
+                        className={`w-full text-right ${isCompactWidth ? 'px-1.5' : 'px-2'} py-1.5 transition-colors cursor-pointer border-r-2 ${
                           isCurrent
                             ? 'border-r-blue-500 bg-blue-50/75 dark:bg-blue-950/30'
                             : 'border-r-transparent hover:bg-slate-50 dark:hover:bg-slate-900/60'
@@ -697,13 +729,13 @@ export const LiveSignalsSideRail: React.FC<LiveSignalsSideRailProps> = ({
                           </span>
                         </div>
                         <div className="mt-0.5 flex items-center justify-between gap-1 text-[9.5px]">
-                          <span className={`inline-flex items-center gap-0.5 font-medium ${zoneColor}`}>
+                          <span className={`inline-flex items-center gap-0.5 font-medium min-w-0 ${zoneColor}`}>
                             {isBuy ? (
                               <ArrowUpRight className="w-2.5 h-2.5 shrink-0" />
                             ) : (
                               <ArrowDownRight className="w-2.5 h-2.5 shrink-0" />
                             )}
-                            <span dir="ltr" className="font-mono">
+                            <span dir="ltr" className="font-mono shrink-0">
                               {hit.label === 'OTE CH M'
                                 ? 'CH M'
                                 : hit.label === 'OTE CH m'
@@ -712,16 +744,16 @@ export const LiveSignalsSideRail: React.FC<LiveSignalsSideRailProps> = ({
                                     ? 'BOS'
                                     : 'CH'}
                             </span>
-                            {hit.comparison && (
+                            {!isCompactWidth && hit.comparison && (
                               <span
                                 dir="ltr"
-                                className="font-mono text-[8.5px] text-emerald-700 dark:text-emerald-400"
+                                className="font-mono text-[8.5px] text-emerald-700 dark:text-emerald-400 truncate"
                               >
                                 {hit.comparison.impulsePower.toFixed(1)}&gt;{hit.comparison.pullbackPower.toFixed(1)}
                               </span>
                             )}
                           </span>
-                          <span dir="ltr" className="font-mono text-[9px] text-slate-400 dark:text-slate-500">
+                          <span dir="ltr" className="font-mono text-[9px] text-slate-400 dark:text-slate-500 shrink-0">
                             {hit.retracementPct.toFixed(0)}%
                           </span>
                         </div>

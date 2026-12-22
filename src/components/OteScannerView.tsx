@@ -270,7 +270,7 @@ export const OteScannerView: React.FC<OteScannerViewProps> = ({
       const res = await fetch('/api/ote-scanner/scan', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sendAlerts: true }),
+        body: JSON.stringify({ sendAlerts: false }),
       });
       const json = await res.json();
       if (!res.ok) {
@@ -349,13 +349,6 @@ export const OteScannerView: React.FC<OteScannerViewProps> = ({
 
   const filteredHits = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    const tfRank: Record<TimeframeId, number> = {
-      '1d': 5,
-      '4h': 4,
-      '30m': 3,
-      '15m': 2,
-      '5m': 1,
-    };
     return hits
       .filter((hit) => {
         if (onlyUnseen && visitedHitIds.has(hit.id)) return false;
@@ -378,12 +371,16 @@ export const OteScannerView: React.FC<OteScannerViewProps> = ({
         return true;
       })
       .sort((a, b) => {
-        const tfDiff = (tfRank[b.timeframe] ?? 0) - (tfRank[a.timeframe] ?? 0);
-        if (tfDiff !== 0) return tfDiff;
+        if (b.detectedAt !== a.detectedAt) return b.detectedAt - a.detectedAt;
+        const confA = a.confluence?.status === 'strong_ote' ? 1 : 0;
+        const confB = b.confluence?.status === 'strong_ote' ? 1 : 0;
+        if (confB !== confA) return confB - confA;
         const scoreDiff = (b.comparison?.score ?? 0) - (a.comparison?.score ?? 0);
         if (scoreDiff !== 0) return scoreDiff;
         if (a.touchType !== b.touchType) return a.touchType === 'inside' ? -1 : 1;
-        return Math.abs(a.retracementPct - 70.5) - Math.abs(b.retracementPct - 70.5);
+        const distDiff = Math.abs(a.retracementPct - 70.5) - Math.abs(b.retracementPct - 70.5);
+        if (Math.abs(distDiff) > 1e-6) return distDiff;
+        return a.dedupeKey.localeCompare(b.dedupeKey);
       });
   }, [hits, filterMode, filterTf, searchQuery, onlyUnseen, visitedHitIds]);
 

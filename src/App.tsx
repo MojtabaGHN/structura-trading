@@ -7,7 +7,10 @@ import {
   Bell,
   Check,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   Columns2,
+  GripVertical,
   Loader2,
   Moon,
   Search,
@@ -132,6 +135,171 @@ export default function App() {
   const [chartFocusMode, setChartFocusMode] = useState(false);
   const [quickSendingHitId, setQuickSendingHitId] = useState<string | null>(null);
 
+  // Resizable & collapsible signal side rail width (persisted, viewport-clamped for mobile WebView)
+  const SIDE_RAIL_MIN_WIDTH = 96;
+  const SIDE_RAIL_COLLAPSE_THRESHOLD = 64;
+  const SIDE_RAIL_STORAGE_KEY = 'structura_signal_rail_width_v1';
+  const [viewportWidth, setViewportWidth] = useState<number>(() =>
+    typeof window !== 'undefined' ? window.innerWidth : 1280
+  );
+  const clampSideRailWidth = useCallback(
+    (rawWidth: number, vpWidth: number) => {
+      const maxWidth = Math.min(300, Math.max(150, Math.floor(vpWidth * 0.62)));
+      return Math.round(Math.max(SIDE_RAIL_MIN_WIDTH, Math.min(maxWidth, rawWidth)));
+    },
+    []
+  );
+  const [sideRailWidth, setSideRailWidth] = useState<number>(() => {
+    const initialVp = typeof window !== 'undefined' ? window.innerWidth : 1280;
+    const defaultW = initialVp < 640 ? 128 : 168;
+    try {
+      const saved = window.localStorage.getItem(SIDE_RAIL_STORAGE_KEY);
+      if (saved) {
+        const parsed = Number(saved);
+        if (Number.isFinite(parsed) && parsed >= SIDE_RAIL_MIN_WIDTH) {
+          const maxW = Math.min(300, Math.max(150, Math.floor(initialVp * 0.62)));
+          return Math.round(Math.max(SIDE_RAIL_MIN_WIDTH, Math.min(maxW, parsed)));
+        }
+      }
+    } catch {
+      // Ignore storage access errors in restricted WebViews
+    }
+    return defaultW;
+  });
+  const [isResizingRail, setIsResizingRail] = useState(false);
+  const viewportWidthRef = useRef<number>(viewportWidth);
+  viewportWidthRef.current = viewportWidth;
+  const railDragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startWidth: number;
+    startedCollapsed: boolean;
+    moved: boolean;
+    latestRawWidth: number;
+  } | null>(null);
+  const railDragCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    const onResize = () => {
+      const w = window.innerWidth;
+      setViewportWidth(w);
+      setSideRailWidth((prev) => clampSideRailWidth(prev, w));
+    };
+    window.addEventListener('resize', onResize);
+    return () => {
+      window.removeEventListener('resize', onResize);
+      railDragCleanupRef.current?.();
+      railDragCleanupRef.current = null;
+    };
+  }, [clampSideRailWidth]);
+
+  const effectiveSideRailWidth = useMemo(
+    () => clampSideRailWidth(sideRailWidth, viewportWidth),
+    [sideRailWidth, viewportWidth, clampSideRailWidth]
+  );
+
+  const persistSideRailWidth = useCallback((w: number) => {
+    try {
+      window.localStorage.setItem(SIDE_RAIL_STORAGE_KEY, String(Math.round(w)));
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
+
+  const handleSideRailResizeStart = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>, startedCollapsed: boolean) => {
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('[data-rail-toggle="true"]')) return;
+
+      e.preventDefault();
+      e.stopPropagation();
+      railDragCleanupRef.current?.();
+
+      const baseWidth = startedCollapsed ? 0 : effectiveSideRailWidth;
+      railDragRef.current = {
+        pointerId: e.pointerId,
+        startX: e.clientX,
+        startWidth: baseWidth,
+        startedCollapsed,
+        moved: false,
+        latestRawWidth: baseWidth,
+      };
+      setIsResizingRail(true);
+
+      const onWindowMove = (ev: PointerEvent) => {
+        const drag = railDragRef.current;
+        if (!drag || drag.pointerId !== ev.pointerId) return;
+
+        const deltaLeft = drag.startX - ev.clientX;
+        if (Math.abs(deltaLeft) >= 4) {
+          drag.moved = true;
+        }
+        if (!drag.moved) return;
+
+        const vpW = viewportWidthRef.current;
+        const rawWidth = drag.startWidth + deltaLeft;
+        drag.latestRawWidth = rawWidth;
+
+        if (drag.startedCollapsed) {
+          if (rawWidth >= 44) {
+            setOteDrawerOpen(true);
+            setSideRailWidth(clampSideRailWidth(Math.max(SIDE_RAIL_MIN_WIDTH, rawWidth), vpW));
+          }
+          return;
+        }
+
+        if (rawWidth >= SIDE_RAIL_MIN_WIDTH) {
+          setSideRailWidth(clampSideRailWidth(rawWidth, vpW));
+        } else {
+          setSideRailWidth(SIDE_RAIL_MIN_WIDTH);
+        }
+      };
+
+      const finishDrag = (ev: PointerEvent) => {
+        const drag = railDragRef.current;
+        if (!drag || drag.pointerId !== ev.pointerId) return;
+        cleanup();
+        railDragRef.current = null;
+        setIsResizingRail(false);
+
+        const vpW = viewportWidthRef.current;
+        if (drag.startedCollapsed) {
+          if (!drag.moved || drag.latestRawWidth >= 44) {
+            setOteDrawerOpen(true);
+            if (drag.moved) {
+              const nextW = clampSideRailWidth(Math.max(SIDE_RAIL_MIN_WIDTH, drag.latestRawWidth), vpW);
+              setSideRailWidth(nextW);
+              persistSideRailWidth(nextW);
+            }
+          }
+          return;
+        }
+
+        if (drag.moved && drag.latestRawWidth < SIDE_RAIL_COLLAPSE_THRESHOLD) {
+          setOteDrawerOpen(false);
+        } else if (drag.moved) {
+          const finalW = clampSideRailWidth(drag.latestRawWidth, vpW);
+          setSideRailWidth(finalW);
+          persistSideRailWidth(finalW);
+        }
+      };
+
+      const cleanup = () => {
+        window.removeEventListener('pointermove', onWindowMove);
+        window.removeEventListener('pointerup', finishDrag);
+        window.removeEventListener('pointercancel', finishDrag);
+        railDragCleanupRef.current = null;
+      };
+
+      railDragCleanupRef.current = cleanup;
+      window.addEventListener('pointermove', onWindowMove, { passive: true });
+      window.addEventListener('pointerup', finishDrag, { passive: true });
+      window.addEventListener('pointercancel', finishDrag, { passive: true });
+    },
+    [clampSideRailWidth, effectiveSideRailWidth, persistSideRailWidth]
+  );
+
   // Live Market Witness Confluence & 1-click Side-by-Side Split-Chart Comparison
   const [confluenceData, setConfluenceData] = useState<MarketConfluenceSnapshot | null>(null);
   const [splitWitnessSymbol, setSplitWitnessSymbol] = useState<SymbolId | null>(null);
@@ -166,6 +334,8 @@ export default function App() {
   }, []);
 
   const openSignalOnChart = useCallback((sig: TelegramSignalLog) => {
+    setActiveHitId(sig.id);
+    setLastViewedHitId(sig.id);
     setSymbol(sig.symbol);
     setTimeframe(sig.timeframe);
     setOverlays((prev) => ({
@@ -184,17 +354,17 @@ export default function App() {
         const res = await fetch('/api/ote-scanner/notify-hit', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ hitId: hit.id }),
+          body: JSON.stringify({ hitId: hit.id, source: 'web' }),
         });
         const json = await res.json();
         if (res.ok) {
           if (json.config) setScannerConfig(json.config as TelegramScannerConfig);
           if (Array.isArray(json.signals)) setRecentSignals(json.signals as TelegramSignalLog[]);
           setScannerHits((prev) =>
-            prev.map((h) => (h.id === hit.id ? { ...h, notifiedTelegram: true } : h))
+            prev.map((h) => (h.id === hit.id ? { ...h, notifiedTelegram: true, telegramStatus: 'sent' } : h))
           );
           setReviewQueue((prev) =>
-            prev.map((h) => (h.id === hit.id ? { ...h, notifiedTelegram: true } : h))
+            prev.map((h) => (h.id === hit.id ? { ...h, notifiedTelegram: true, telegramStatus: 'sent' } : h))
           );
         }
       } catch {
@@ -206,32 +376,151 @@ export default function App() {
     [scannerConfig.configured]
   );
 
-  const fetchScannerState = useCallback(async () => {
+  const scannerPollInFlightRef = useRef(false);
+  const lastFeedVersionRef = useRef<number | null>(null);
+  const telegramSettingsLoadedRef = useRef(false);
+
+  const fetchScannerState = useCallback(async (forceFull = false) => {
+    if (scannerPollInFlightRef.current) return;
+    scannerPollInFlightRef.current = true;
     try {
-      const res = await fetch('/api/telegram/config');
-      if (!res.ok) return;
-      const json = await res.json();
-      if (json.config) setScannerConfig(json.config as TelegramScannerConfig);
-      if (Array.isArray(json.signals)) {
-        setRecentSignals(json.signals as TelegramSignalLog[]);
+      const sinceParam =
+        !forceFull && lastFeedVersionRef.current !== null
+          ? `&sinceVersion=${lastFeedVersionRef.current}`
+          : '';
+      const res = await fetch(`/api/v1/signals/feed?_t=${Date.now()}${sinceParam}`, {
+        cache: 'no-store',
+      });
+      if (res.ok) {
+        const feed = await res.json();
+        if (typeof feed.snapshotVersion === 'number') {
+          lastFeedVersionRef.current = feed.snapshotVersion;
+        }
+
+        // Keep scanner status metadata synced directly from the unified feed
+        setScannerConfig((prev) => ({
+          ...prev,
+          configured:
+            typeof feed.telegramConfigured === 'boolean' ? feed.telegramConfigured : prev.configured,
+          isScanning: typeof feed.isScanning === 'boolean' ? feed.isScanning : prev.isScanning,
+          lastScanAt: typeof feed.lastScanAtMs === 'number' ? feed.lastScanAtMs : prev.lastScanAt,
+          lastScanDurationMs:
+            typeof feed.lastScanDurationMs === 'number'
+              ? feed.lastScanDurationMs
+              : prev.lastScanDurationMs,
+          scannedPairs:
+            typeof feed.scannedPairs === 'number' ? feed.scannedPairs : prev.scannedPairs,
+          marketScope: feed.filters?.scanner?.marketScope ?? prev.marketScope,
+          timeframes: Array.isArray(feed.filters?.scanner?.timeframes)
+            ? feed.filters.scanner.timeframes
+            : prev.timeframes,
+          includeBos:
+            typeof feed.filters?.scanner?.includeBos === 'boolean'
+              ? feed.filters.scanner.includeBos
+              : prev.includeBos,
+          includeChoch:
+            typeof feed.filters?.scanner?.includeChoch === 'boolean'
+              ? feed.filters.scanner.includeChoch
+              : prev.includeChoch,
+          sensitivity: feed.filters?.scanner?.sensitivity ?? prev.sensitivity,
+        }));
+
+        if (!feed.notModified && Array.isArray(feed.items)) {
+          const rawItems = feed.items as Array<Record<string, unknown>>;
+          const freshHits: OteScanHit[] = rawItems.map((it) => ({
+            id: String(it.id),
+            dedupeKey: String(it.stableZoneId ?? it.dedupeKey),
+            stableZoneId: String(it.stableZoneId ?? it.dedupeKey),
+            symbol: String(it.symbol),
+            ticker: String(it.ticker),
+            faName: String(it.faName),
+            category: it.category as OteScanHit['category'],
+            timeframe: it.timeframe as TimeframeId,
+            tfLabel: String(it.tfLabel),
+            kind: it.kind as 'BOS' | 'CHoCH',
+            scope: it.scope as 'major' | 'sub',
+            label: it.label as OteScanHit['label'],
+            direction: it.direction as 'bullish' | 'bearish',
+            price: Number(it.price),
+            fib618: Number(it.fib618),
+            fib786: Number(it.fib786),
+            zoneLow: Number(it.zoneLow),
+            zoneHigh: Number(it.zoneHigh),
+            retracementPct: Number(it.retracementPct),
+            touchType: (it.touchType === 'wick' ? 'wick' : 'inside') as 'inside' | 'wick',
+            touchLevel: (it.touchLevel === 3 ? 3 : it.touchLevel === 2 ? 2 : 1) as 1 | 2 | 3,
+            touchLevelLabel: typeof it.touchLevelLabel === 'string' ? it.touchLevelLabel : undefined,
+            waveStartPrice: Number(it.waveStartPrice),
+            waveEndPrice: Number(it.waveEndPrice),
+            detectedAt: Number(it.detectedAtMs ?? it.detectedAt ?? Date.now()),
+            notifiedTelegram: Boolean(it.notifiedTelegram),
+            decision: (it.decision as OteScanHit['decision']) ?? 'pending',
+            journalRegistered: Boolean(
+              (it.journal as { registered?: boolean } | undefined)?.registered
+            ),
+            telegramStatus: (it.telegram as { status?: OteScanHit['telegramStatus'] } | undefined)
+              ?.status,
+            comparison: (it.comparison as OteScanHit['comparison']) ?? undefined,
+            confluence: (it.confluence as OteScanHit['confluence']) ?? undefined,
+          }));
+
+          const freshSignals: TelegramSignalLog[] = freshHits.map((h) => ({
+            id: h.id,
+            dedupeKey: h.dedupeKey,
+            stableZoneId: h.stableZoneId,
+            symbol: h.symbol,
+            ticker: h.ticker,
+            faName: h.faName,
+            timeframe: h.timeframe,
+            tfLabel: h.tfLabel,
+            kind: h.kind,
+            label: h.label,
+            direction: h.direction,
+            touchLevel: h.touchLevel ?? 1,
+            retracementPct: h.retracementPct,
+            price: h.price,
+            sentAt: h.detectedAt,
+            impulsePower: h.comparison?.impulsePower,
+            pullbackPower: h.comparison?.pullbackPower,
+            powerRatio: h.comparison?.powerRatio,
+            grade: h.comparison?.grade,
+            confluence: h.confluence,
+            decision: h.decision,
+            journalRegistered: h.journalRegistered,
+            telegramStatus: h.telegramStatus,
+          }));
+
+          setScannerHits(freshHits);
+          setRecentSignals(freshSignals);
+          setReviewQueue((prev) => {
+            if (!prev.length) return prev;
+            const byId = new Map(freshHits.map((h) => [h.id, h]));
+            return prev.map((item) => byId.get(item.id) ?? item);
+          });
+        }
       }
-      if (Array.isArray(json.hits)) {
-        const freshHits = json.hits as OteScanHit[];
-        setScannerHits(freshHits);
-        setReviewQueue((prev) => {
-          if (!prev.length) return prev;
-          const byId = new Map(freshHits.map((h) => [h.id, h]));
-          return prev.map((item) => byId.get(item.id) ?? item);
+
+      // Fetch Telegram-specific settings (masked token/chatId/autoScan) only once on initial load
+      if (!telegramSettingsLoadedRef.current) {
+        telegramSettingsLoadedRef.current = true;
+        const cfgRes = await fetch(`/api/telegram/config?_t=${Date.now()}`, {
+          cache: 'no-store',
         });
+        if (cfgRes.ok) {
+          const cfgJson = await cfgRes.json();
+          if (cfgJson.config) setScannerConfig(cfgJson.config as TelegramScannerConfig);
+        }
       }
     } catch {
       // Ignore transient polling failures
+    } finally {
+      scannerPollInFlightRef.current = false;
     }
   }, []);
 
   useEffect(() => {
-    fetchScannerState();
-    const timer = setInterval(fetchScannerState, 30_000);
+    void fetchScannerState(true);
+    const timer = setInterval(() => void fetchScannerState(false), 5_000);
     return () => clearInterval(timer);
   }, [fetchScannerState]);
 
@@ -318,9 +607,14 @@ export default function App() {
       const delta = e.key === 'ArrowDown' ? 1 : -1;
       if (recentSignals.length > 0) {
         e.preventDefault();
-        const curIdx = recentSignals.findIndex(
-          (s) => s.symbol === symbol && s.timeframe === timeframe
-        );
+        let curIdx = activeHitId
+          ? recentSignals.findIndex((s) => s.id === activeHitId || s.dedupeKey === activeHitId)
+          : -1;
+        if (curIdx < 0) {
+          curIdx = recentSignals.findIndex(
+            (s) => s.symbol === symbol && s.timeframe === timeframe
+          );
+        }
         const nextIdx =
           curIdx < 0
             ? delta > 0
@@ -329,13 +623,19 @@ export default function App() {
             : (curIdx + delta + recentSignals.length) % recentSignals.length;
         const nextSig = recentSignals[nextIdx];
         if (nextSig) {
+          setActiveHitId(nextSig.id);
           setSymbol(nextSig.symbol);
           setTimeframe(nextSig.timeframe);
         }
       } else if (scannerHits.length > 0) {
         e.preventDefault();
         const list = scannerHits.slice(0, 20);
-        const curIdx = list.findIndex((h) => h.symbol === symbol && h.timeframe === timeframe);
+        let curIdx = activeHitId
+          ? list.findIndex((h) => h.id === activeHitId || h.dedupeKey === activeHitId)
+          : -1;
+        if (curIdx < 0) {
+          curIdx = list.findIndex((h) => h.symbol === symbol && h.timeframe === timeframe);
+        }
         const nextIdx =
           curIdx < 0
             ? delta > 0
@@ -344,6 +644,7 @@ export default function App() {
             : (curIdx + delta + list.length) % list.length;
         const nextHit = list[nextIdx];
         if (nextHit) {
+          setActiveHitId(nextHit.id);
           setSymbol(nextHit.symbol);
           setTimeframe(nextHit.timeframe);
         }
@@ -351,7 +652,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [view, oteDrawerOpen, chartFocusMode, recentSignals, scannerHits, symbol, timeframe]);
+  }, [view, oteDrawerOpen, chartFocusMode, recentSignals, scannerHits, symbol, timeframe, activeHitId]);
 
   // Automatically refresh active timeframe on every symbol or timeframe switch, then prefetch remaining timeframes
   useEffect(() => {
@@ -1678,21 +1979,89 @@ export default function App() {
               )}
             </section>
 
-            {/* Ultra-Compact Live Signals & OTE Side Rail on Right Edge of Chart */}
-            {oteDrawerOpen && !chartFocusMode && (
-              <LiveSignalsSideRail
-                signals={recentSignals}
-                fallbackHits={scannerHits}
-                activeSymbol={symbol}
-                activeTimeframe={timeframe}
-                autoScanEnabled={scannerConfig.autoScanEnabled}
-                reviewQueue={reviewQueue}
-                activeHitId={activeHitId}
-                visitedHitIds={visitedHitIds}
-                onSelectSignal={openSignalOnChart}
-                onSelectHit={(hit) => openHitOnChart(hit)}
-                onClose={() => setOteDrawerOpen(false)}
-              />
+            {/* Interactive Resizable & Collapsible Live Signals Rail on Right Edge of Chart */}
+            {!chartFocusMode && oteDrawerOpen && (
+              <div className="flex shrink-0 min-h-0">
+                {/* Touch-friendly drag resizer + 1-tap collapse handle */}
+                <div
+                  role="separator"
+                  aria-orientation="vertical"
+                  aria-label="تغییر عرض فهرست سیگنال‌ها"
+                  data-testid="signal-rail-resizer"
+                  onPointerDown={(e) => handleSideRailResizeStart(e, false)}
+                  title="بکشید برای تغییر عرض ستون سیگنال‌ها"
+                  className={`relative w-5 sm:w-3.5 shrink-0 flex flex-col items-center justify-center gap-1.5 border-l border-slate-200 dark:border-slate-800 cursor-col-resize touch-none select-none transition-colors ${
+                    isResizingRail
+                      ? 'bg-sky-100/90 dark:bg-sky-900/50'
+                      : 'bg-slate-50/90 dark:bg-slate-900/80 hover:bg-slate-100 dark:hover:bg-slate-800/80'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    data-rail-toggle="true"
+                    data-testid="signal-rail-collapse-btn"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setOteDrawerOpen(false);
+                    }}
+                    title="جمع کردن فهرست سیگنال‌ها"
+                    aria-label="جمع کردن فهرست سیگنال‌ها"
+                    className="w-5 sm:w-3.5 h-9 rounded-sm flex items-center justify-center text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-200/80 dark:hover:bg-slate-700/80 cursor-pointer"
+                  >
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                  <GripVertical className="w-3.5 h-3.5 text-slate-400 dark:text-slate-500 pointer-events-none" />
+                </div>
+
+                <LiveSignalsSideRail
+                  signals={recentSignals}
+                  fallbackHits={scannerHits}
+                  activeSymbol={symbol}
+                  activeTimeframe={timeframe}
+                  autoScanEnabled={scannerConfig.autoScanEnabled}
+                  reviewQueue={reviewQueue}
+                  activeHitId={activeHitId}
+                  visitedHitIds={visitedHitIds}
+                  width={effectiveSideRailWidth}
+                  onSelectSignal={openSignalOnChart}
+                  onSelectHit={(hit) => openHitOnChart(hit)}
+                  onClose={() => setOteDrawerOpen(false)}
+                />
+              </div>
+            )}
+
+            {/* Collapsed Right-Edge Handle (Docked outside chart so right price axis stays 100% unobstructed) */}
+            {!chartFocusMode && !oteDrawerOpen && (
+              <div
+                role="button"
+                tabIndex={0}
+                data-testid="signal-rail-expand-handle"
+                aria-label="باز کردن فهرست سیگنال‌ها"
+                title="برای باز کردن فهرست سیگنال‌ها ضربه بزنید یا به چپ بکشید"
+                onPointerDown={(e) => handleSideRailResizeStart(e, true)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    setOteDrawerOpen(true);
+                  }
+                }}
+                className={`w-6 shrink-0 border-l border-slate-200 dark:border-slate-800 flex flex-col items-center justify-center gap-1.5 cursor-pointer touch-none select-none transition-colors ${
+                  isResizingRail
+                    ? 'bg-sky-100 dark:bg-sky-900/60'
+                    : 'bg-slate-50/95 dark:bg-slate-900/90 hover:bg-sky-50 dark:hover:bg-slate-800'
+                }`}
+              >
+                <ChevronLeft className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400 shrink-0" />
+                <Bell className="w-3 h-3 text-slate-500 dark:text-slate-400 shrink-0" />
+                {(recentSignals.length > 0 || scannerHits.length > 0) && (
+                  <span
+                    dir="ltr"
+                    className="font-mono text-[9px] font-bold px-0.5 rounded bg-sky-100 dark:bg-sky-900/70 text-sky-800 dark:text-sky-200 leading-tight"
+                  >
+                    {recentSignals.length || scannerHits.length}
+                  </span>
+                )}
+              </div>
             )}
           </div>
         </main>
@@ -1731,7 +2100,7 @@ export default function App() {
               setVisitedHitIds(new Set());
               setLastViewedHitId(null);
             }}
-            onRefreshState={fetchScannerState}
+            onRefreshState={() => fetchScannerState(true)}
             onConfigUpdated={(nextConfig) => setScannerConfig(nextConfig)}
             onHitsUpdated={(nextHits, nextConfig, nextSignals) => {
               setScannerHits(nextHits);

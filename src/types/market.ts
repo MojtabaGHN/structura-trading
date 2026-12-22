@@ -1,3 +1,8 @@
+import type {
+  SignalReasonInfo,
+  SignalStrategyInfo,
+} from '../engine/signalStrategy.ts';
+
 export type SymbolId = string;
 
 export type TimeframeId = '5m' | '15m' | '30m' | '4h' | '1d';
@@ -343,9 +348,15 @@ export interface OteScanHit {
   waveEndPrice: number;
   detectedAt: number;
   notifiedTelegram: boolean;
+  stableZoneId?: string;
+  decision?: 'pending' | 'confirm' | 'reject';
+  journalRegistered?: boolean;
+  telegramStatus?: 'not_sent' | 'sent' | 'failed';
   comparison?: OtePowerComparison;
   flag?: OteFlagPattern;
   confluence?: OtePairConfluence;
+  strategy?: SignalStrategyInfo;
+  signalReason?: SignalReasonInfo;
 }
 
 export interface TelegramScannerConfig {
@@ -387,6 +398,10 @@ export interface TelegramSignalLog {
   powerRatio?: number;
   grade?: OteGrade;
   confluence?: OtePairConfluence;
+  stableZoneId?: string;
+  decision?: 'pending' | 'confirm' | 'reject';
+  journalRegistered?: boolean;
+  telegramStatus?: 'not_sent' | 'sent' | 'failed';
 }
 
 
