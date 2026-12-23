@@ -81,6 +81,21 @@ export function createCloudJournal({ projectURL, secretKey, marketURL, sendPush 
     }
   }
 
+  async function listAlerts() {
+    const rows = await database('signal_market_alerts', { query: {
+      select: 'stable_zone_id,initial_scan_ms,initial_snapshot,promoted_scan_ms,promoted_snapshot',
+      order: 'initial_scan_ms.desc',
+      limit: '100',
+    } });
+    if (!Array.isArray(rows)) return [];
+    return rows.map(row => ({
+      stableZoneId: row.stable_zone_id,
+      initialScanMs: row.initial_scan_ms,
+      promotedScanMs: row.promoted_scan_ms ?? null,
+      snapshot: row.promoted_snapshot ?? row.initial_snapshot,
+    }));
+  }
+
   async function create(request) {
     const input = await request.json().catch(() => null);
     const time = now();
@@ -188,8 +203,9 @@ export function createCloudJournal({ projectURL, secretKey, marketURL, sendPush 
     const path = new URL(request.url).pathname;
     const scheduled = path.endsWith('/monitor') && request.method === 'POST';
     const journal = path.endsWith('/api/forward/trades') && ['GET', 'POST', 'DELETE'].includes(request.method);
+    const alerts = path.endsWith('/api/forward/alerts') && request.method === 'GET';
     const device = path.endsWith('/api/forward/push-device') && request.method === 'POST';
-    if (!scheduled && !journal && !device) return json({ ok: false, error: 'Not found' }, 404);
+    if (!scheduled && !journal && !alerts && !device) return json({ ok: false, error: 'Not found' }, 404);
     const token = request.headers.get('Authorization')?.match(/^Bearer ([a-f0-9]{64})$/)?.[1];
     if (!token) return json({ ok: false, error: 'Unauthorized' }, 401);
     try {
@@ -205,6 +221,7 @@ export function createCloudJournal({ projectURL, secretKey, marketURL, sendPush 
         }
       }
       if (device) return await registerDevice(request);
+      if (alerts) return json({ ok: true, alerts: await listAlerts() });
       if (request.method === 'DELETE') return await remove(request);
       if (request.method === 'POST') return await create(request);
       return json({ ok: true, trades: await list() });

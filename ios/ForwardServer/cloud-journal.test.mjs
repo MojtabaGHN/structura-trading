@@ -82,3 +82,62 @@ test('one online confirmation survives retries and the scheduled worker records 
   assert.equal((await invoke(journal, 'DELETE', access, { signalId: 'example' })).status, 200);
   assert.deepEqual((await (await invoke(journal, 'GET', access)).json()).trades, []);
 });
+
+test('alerts endpoint requires access token and returns archived Telegram alerts', async () => {
+  const access = 'c'.repeat(64);
+  const scheduler = 'd'.repeat(64);
+  const projectURL = 'https://example.supabase.co';
+  const marketURL = 'https://market.example';
+  const rows = [
+    {
+      stable_zone_id: 'DOGEUSDT:5m:sub:BOS:bullish:100:200',
+      initial_scan_ms: 1_700_000_000_000,
+      initial_snapshot: { id: 'DOGE-1', symbol: 'DOGEUSDT', ticker: 'DOGE/USDT', timeframe: '5m', price: 0.12 },
+      promoted_scan_ms: null,
+      promoted_snapshot: null,
+    },
+    {
+      stable_zone_id: 'NEARUSDT:15m:major:CHoCH:bullish:100:200',
+      initial_scan_ms: 1_699_999_000_000,
+      initial_snapshot: { id: 'NEAR-1', symbol: 'NEARUSDT', ticker: 'NEAR/USDT', timeframe: '15m', price: 2.0 },
+      promoted_scan_ms: 1_699_999_600_000,
+      promoted_snapshot: { id: 'NEAR-1', symbol: 'NEARUSDT', ticker: 'NEAR/USDT', timeframe: '15m', price: 2.05 },
+    },
+  ];
+  const handler = createCloudJournal({
+    projectURL, secretKey: 'sb_secret_example', marketURL,
+    fetcher: async (url, options) => {
+      const body = options.body && JSON.parse(options.body);
+      if (url.pathname.endsWith('/authorize_forward_request')) {
+        return Response.json(body.token === (body.scheduled ? scheduler : access));
+      }
+      if (url.pathname.endsWith('/signal_market_alerts')) {
+        assert.equal(options.method, 'GET');
+        assert.equal(url.searchParams.get('order'), 'initial_scan_ms.desc');
+        return Response.json(rows);
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    },
+  });
+  function invoke(method, token) {
+    return handler(new Request(`${projectURL}/functions/v1/forward-journal/api/forward/alerts`, {
+      method,
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    }));
+  }
+
+  assert.equal((await invoke('GET')).status, 401);
+  assert.equal((await invoke('GET', scheduler)).status, 401);
+  assert.equal((await invoke('POST', access)).status, 404);
+
+  const response = await invoke('GET', access);
+  assert.equal(response.status, 200);
+  const payload = await response.json();
+  assert.equal(payload.ok, true);
+  assert.equal(payload.alerts.length, 2);
+  assert.equal(payload.alerts[0].stableZoneId, 'DOGEUSDT:5m:sub:BOS:bullish:100:200');
+  assert.equal(payload.alerts[0].promotedScanMs, null);
+  assert.equal(payload.alerts[0].snapshot.price, 0.12);
+  assert.equal(payload.alerts[1].promotedScanMs, 1_699_999_600_000);
+  assert.equal(payload.alerts[1].snapshot.price, 2.05);
+});

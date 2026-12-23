@@ -43,6 +43,9 @@ extension OteSignal {
 
 nonisolated func chartFormatPrice(_ value: Double) -> String {
     let a = abs(value)
+    if a >= 1000 && abs(value - value.rounded()) < 1e-6 {
+        return value.formatted(.number.locale(Locale(identifier: "en_US_POSIX")).grouping(.automatic).precision(.fractionLength(0)))
+    }
     if a >= 1000 { return String(format: "%.2f", value) }
     if a >= 1 { return String(format: "%.4f", value) }
     if a >= 0.01 { return String(format: "%.5f", value) }
@@ -67,11 +70,29 @@ final class CandleFeed: ObservableObject {
     @Published var errorMessage: String?
     @Published var isDisplayingCached = false
 
-    private struct CachedCandles {
+    private struct CachedCandles: Codable {
         let candles: [Candle]
         let savedAt: Date
     }
+
     private static var recentCandles: [String: CachedCandles] = [:]
+    private static var inFlightLoads: [String: Task<Result<[Candle], CandleLoadFailure>, Never>] = [:]
+    private static var lastPrefetchAttempt: [String: Date] = [:]
+    private static let session: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 20
+        config.timeoutIntervalForResource = 35
+        config.waitsForConnectivity = true
+        config.httpMaximumConnectionsPerHost = 6
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: config)
+    }()
+
+    private enum CandleLoadFailure: Error {
+        case message(String)
+        case staleCrypto
+        case cancelled
+    }
 
     private static func intervalSeconds(_ interval: String) -> TimeInterval? {
         guard let unit = interval.last, let value = Double(interval.dropLast()), value > 0 else { return nil }
@@ -84,90 +105,250 @@ final class CandleFeed: ObservableObject {
         }
     }
 
+    private static func diskCacheURL(for cacheKey: String) -> URL {
+        let safe = Data(cacheKey.utf8).base64EncodedString()
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "=", with: "")
+        return URL.cachesDirectory
+            .appending(path: "CandleCache", directoryHint: .isDirectory)
+            .appending(path: "\(safe).json")
+    }
+
+    private static func readCached(for cacheKey: String, interval: String, requiresFreshCrypto: Bool) -> CachedCandles? {
+        let candidate: CachedCandles?
+        if let mem = recentCandles[cacheKey] {
+            candidate = mem
+        } else if let data = try? Data(contentsOf: diskCacheURL(for: cacheKey)),
+                  let disk = try? JSONDecoder().decode(CachedCandles.self, from: data) {
+            recentCandles[cacheKey] = disk
+            candidate = disk
+        } else {
+            candidate = nil
+        }
+        guard let entry = candidate, !entry.candles.isEmpty else { return nil }
+        if requiresFreshCrypto, let last = entry.candles.last, let duration = intervalSeconds(interval) {
+            // Allow cached display up to 15m (or 4 candles) while refreshing live in background
+            let maxDisplayAge = max(duration * 4, 900)
+            if Date().timeIntervalSince1970 - last.time > maxDisplayAge {
+                return nil
+            }
+        }
+        return entry
+    }
+
+    private static func writeCached(_ candles: [Candle], for cacheKey: String) {
+        let entry = CachedCandles(candles: candles, savedAt: Date())
+        recentCandles[cacheKey] = entry
+        if recentCandles.count > 40,
+           let oldest = recentCandles.min(by: { $0.value.savedAt < $1.value.savedAt })?.key {
+            recentCandles.removeValue(forKey: oldest)
+        }
+        let url = diskCacheURL(for: cacheKey)
+        guard let encoded = try? JSONEncoder().encode(entry) else { return }
+        Task.detached(priority: .utility) {
+            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? encoded.write(to: url, options: .atomic)
+        }
+    }
+
+    private static func mergeCandles(existing: [Candle], incoming: [Candle], maxCount: Int) -> [Candle] {
+        guard !existing.isEmpty else {
+            return incoming.count > maxCount ? Array(incoming.suffix(maxCount)) : incoming
+        }
+        guard let firstIncomingTime = incoming.first?.time else { return existing }
+        if firstIncomingTime <= existing.first!.time && incoming.count >= existing.count {
+            return incoming.count > maxCount ? Array(incoming.suffix(maxCount)) : incoming
+        }
+        let prefix = existing.filter { $0.time < firstIncomingTime }
+        let combined = prefix + incoming
+        return combined.count > maxCount ? Array(combined.suffix(maxCount)) : combined
+    }
+
+    static func prefetch(baseURL: String, symbol: String, interval: String, requiresFreshCrypto: Bool = false) async {
+        guard !baseURL.isEmpty else { return }
+        let cacheKey = "\(baseURL)|\(symbol)|\(interval)|false"
+        let now = Date()
+        if let lastAttempt = lastPrefetchAttempt[cacheKey], now.timeIntervalSince(lastAttempt) < 25 {
+            return
+        }
+        let freshWindow: TimeInterval = interval == "1d" ? 180 : 30
+        if let mem = recentCandles[cacheKey],
+           now.timeIntervalSince(mem.savedAt) < freshWindow,
+           mem.candles.count >= 120 {
+            return
+        }
+        if inFlightLoads[cacheKey] != nil { return }
+        lastPrefetchAttempt[cacheKey] = now
+        if lastPrefetchAttempt.count > 64 {
+            lastPrefetchAttempt = lastPrefetchAttempt.filter { now.timeIntervalSince($0.value) < 60 }
+        }
+        if case .success(let list) = await fetchSharedCandles(
+            baseURL: baseURL, symbol: symbol, interval: interval,
+            requestLimit: "500", cacheKey: cacheKey, requiresFreshCrypto: requiresFreshCrypto
+        ), !list.isEmpty {
+            let existing = recentCandles[cacheKey]?.candles ?? []
+            let updated = mergeCandles(existing: existing, incoming: list, maxCount: 1500)
+            writeCached(updated, for: cacheKey)
+        }
+    }
+
+    private static func fetchSharedCandles(
+        baseURL: String,
+        symbol: String,
+        interval: String,
+        requestLimit: String,
+        cacheKey: String,
+        requiresFreshCrypto: Bool
+    ) async -> Result<[Candle], CandleLoadFailure> {
+        if let existingTask = inFlightLoads[cacheKey] {
+            return await existingTask.value
+        }
+        let task = Task<Result<[Candle], CandleLoadFailure>, Never> {
+            guard var comps = URLComponents(string: baseURL + "/api/klines") else {
+                return .failure(.message("آدرس سرور معتبر نیست."))
+            }
+            comps.queryItems = [
+                URLQueryItem(name: "symbol", value: symbol),
+                URLQueryItem(name: "interval", value: interval),
+                URLQueryItem(name: "limit", value: requestLimit),
+                URLQueryItem(name: "_t", value: String(Int64(Date().timeIntervalSince1970 * 1000)))
+            ]
+            guard let url = comps.url else {
+                return .failure(.message("آدرس سرور معتبر نیست."))
+            }
+            var req = URLRequest(url: url)
+            req.cachePolicy = .reloadIgnoringLocalCacheData
+            req.timeoutInterval = 20
+            req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+
+            var lastError: Error?
+            for attempt in 0..<2 {
+                if attempt > 0 {
+                    try? await Task.sleep(for: .milliseconds(500))
+                    if Task.isCancelled { return .failure(.cancelled) }
+                }
+                do {
+                    let (data, response) = try await Self.session.data(for: req)
+                    if Task.isCancelled { return .failure(.cancelled) }
+                    guard let http = response as? HTTPURLResponse else {
+                        return .failure(.message("پاسخ سرور چارت معتبر نیست."))
+                    }
+                    if (502...504).contains(http.statusCode), attempt == 0 {
+                        lastError = URLError(.badServerResponse)
+                        continue
+                    }
+                    guard (200...299).contains(http.statusCode) else {
+                        return .failure(.message("دریافت کندل‌ها ناموفق بود (HTTP \(http.statusCode))."))
+                    }
+                    let decoded = try JSONDecoder().decode(KlinesResponse.self, from: data)
+                    if let err = decoded.error {
+                        return .failure(.message("سرور کندل‌ها را برنگرداند: \(err)"))
+                    }
+                    guard (decoded.symbol == nil || decoded.symbol?.uppercased() == symbol.uppercased()),
+                          (decoded.interval == nil || decoded.interval == interval) else {
+                        return .failure(.message("نماد یا تایم‌فریم دادهٔ سرور با چارت مطابقت ندارد."))
+                    }
+                    guard let list = decoded.candles, !list.isEmpty else {
+                        return .failure(.message("داده‌ای برای این نماد/تایم‌فریم نیست."))
+                    }
+                    let sorted = zip(list, list.dropFirst()).allSatisfy { $0.time <= $1.time }
+                        ? list : list.sorted { $0.time < $1.time }
+                    if requiresFreshCrypto, let last = sorted.last,
+                       let duration = Self.intervalSeconds(interval),
+                       Date().timeIntervalSince1970 - last.time > max(duration * 2, 300) {
+                        return .failure(.staleCrypto)
+                    }
+                    return .success(sorted)
+                } catch let urlError as URLError where urlError.code == .cancelled {
+                    return .failure(.cancelled)
+                } catch let urlError as URLError where attempt == 0 && (
+                    urlError.code == .timedOut ||
+                    urlError.code == .networkConnectionLost ||
+                    urlError.code == .cannotConnectToHost ||
+                    urlError.code == .notConnectedToInternet
+                ) {
+                    lastError = urlError
+                    continue
+                } catch {
+                    if Task.isCancelled { return .failure(.cancelled) }
+                    return .failure(.message("خطا در دریافت چارت: \(error.localizedDescription)"))
+                }
+            }
+            return .failure(.message("خطا در دریافت چارت: \(lastError?.localizedDescription ?? "خطای شبکه")"))
+        }
+        inFlightLoads[cacheKey] = task
+        let result = await task.value
+        inFlightLoads.removeValue(forKey: cacheKey)
+        return result
+    }
+
     func reset() {
         candles = []
         errorMessage = nil
         isDisplayingCached = false
     }
 
+    func hydrateFromCache(baseURL: String, symbol: String, interval: String, includeHistory: Bool = false, requiresFreshCrypto: Bool = false) {
+        let cacheKey = "\(baseURL)|\(symbol)|\(interval)|\(includeHistory)"
+        errorMessage = nil
+        if let cached = Self.readCached(for: cacheKey, interval: interval, requiresFreshCrypto: requiresFreshCrypto) {
+            candles = cached.candles
+            isDisplayingCached = Date().timeIntervalSince(cached.savedAt) >= 6
+        } else {
+            candles = []
+            isDisplayingCached = false
+        }
+    }
+
     func load(baseURL: String, symbol: String, interval: String, includeHistory: Bool = false, requiresFreshCrypto: Bool = false) async {
-        guard !baseURL.isEmpty, var comps = URLComponents(string: baseURL + "/api/klines") else {
+        guard !baseURL.isEmpty else {
             errorMessage = "آدرس سرور معتبر نیست."
             return
         }
         let cacheKey = "\(baseURL)|\(symbol)|\(interval)|\(includeHistory)"
-        if candles.isEmpty, let cached = Self.recentCandles[cacheKey],
-           Date().timeIntervalSince(cached.savedAt) < 30 {
-            let candleAge = cached.candles.last.map { Date().timeIntervalSince1970 - $0.time } ?? .infinity
-            let maximumAge = Self.intervalSeconds(interval).map { max($0 * 2, 300) } ?? 0
-            if !requiresFreshCrypto || candleAge <= maximumAge {
-                candles = cached.candles
-                isDisplayingCached = true
-            }
+        if candles.isEmpty,
+           let cached = Self.readCached(for: cacheKey, interval: interval, requiresFreshCrypto: requiresFreshCrypto) {
+            candles = cached.candles
+            isDisplayingCached = Date().timeIntervalSince(cached.savedAt) >= 6
         }
-        comps.queryItems = [
-            URLQueryItem(name: "symbol", value: symbol),
-            URLQueryItem(name: "interval", value: interval),
-            URLQueryItem(name: "limit", value: "1500"),
-            URLQueryItem(name: "_t", value: String(Int64(Date().timeIntervalSince1970 * 1000)))
-        ]
-        guard let url = comps.url else {
-            errorMessage = "آدرس سرور معتبر نیست."
-            return
-        }
-        var req = URLRequest(url: url)
-        req.cachePolicy = .reloadIgnoringLocalCacheData
-        req.timeoutInterval = 20
-        req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
-
-        do {
-            let (data, response) = try await URLSession.shared.data(for: req)
-            if Task.isCancelled { return }
-            guard let http = response as? HTTPURLResponse else {
-                errorMessage = "پاسخ سرور چارت معتبر نیست."
-                return
-            }
-            guard (200...299).contains(http.statusCode) else {
-                errorMessage = "دریافت کندل‌ها ناموفق بود (HTTP \(http.statusCode))."
-                return
-            }
-            let decoded = try JSONDecoder().decode(KlinesResponse.self, from: data)
-            if let err = decoded.error {
-                errorMessage = "سرور کندل‌ها را برنگرداند: \(err)"
-                return
-            }
-            guard (decoded.symbol == nil || decoded.symbol?.uppercased() == symbol.uppercased()),
-                  (decoded.interval == nil || decoded.interval == interval) else {
-                errorMessage = "نماد یا تایم‌فریم دادهٔ سرور با چارت مطابقت ندارد."
-                return
-            }
-            guard let list = decoded.candles, !list.isEmpty else {
-                errorMessage = "داده‌ای برای این نماد/تایم‌فریم نیست."
-                return
-            }
-            let sorted = zip(list, list.dropFirst()).allSatisfy { $0.time <= $1.time }
-                ? list : list.sorted { $0.time < $1.time }
-            if requiresFreshCrypto, let last = sorted.last,
-               let duration = Self.intervalSeconds(interval),
-               Date().timeIntervalSince1970 - last.time > max(duration * 2, 300) {
-                candles = []
-                isDisplayingCached = false
-                Self.recentCandles.removeValue(forKey: cacheKey)
-                errorMessage = "کندل‌های دریافتی قدیمی هستند؛ چارت زنده قابل نمایش نیست."
-                return
-            }
-            let updated = includeHistory ? sorted : Array(sorted.suffix(1500))
-            if candles != updated { candles = updated }
-            Self.recentCandles[cacheKey] = CachedCandles(candles: updated, savedAt: Date())
-            if Self.recentCandles.count > 12,
-               let oldest = Self.recentCandles.min(by: { $0.value.savedAt < $1.value.savedAt })?.key {
-                Self.recentCandles.removeValue(forKey: oldest)
-            }
+        // Skip immediate duplicate network hit if prefetched within the last 5 seconds
+        if !includeHistory,
+           let mem = Self.recentCandles[cacheKey],
+           Date().timeIntervalSince(mem.savedAt) < 5,
+           mem.candles.count >= 120 {
+            if candles != mem.candles { candles = mem.candles }
             isDisplayingCached = false
             if errorMessage != nil { errorMessage = nil }
-        } catch {
-            if Task.isCancelled || (error as? URLError)?.code == .cancelled { return }
-            errorMessage = "خطا در دریافت چارت: \(error.localizedDescription)"
+            return
+        }
+
+        let isDeltaRefresh = !includeHistory && candles.count >= 200
+        let requestLimit = includeHistory ? "1500" : (isDeltaRefresh ? "120" : "500")
+        let result = await Self.fetchSharedCandles(
+            baseURL: baseURL, symbol: symbol, interval: interval,
+            requestLimit: requestLimit, cacheKey: cacheKey, requiresFreshCrypto: requiresFreshCrypto
+        )
+        if Task.isCancelled { return }
+        switch result {
+        case .success(let sorted):
+            let updated = includeHistory
+                ? sorted
+                : Self.mergeCandles(existing: candles, incoming: sorted, maxCount: 1500)
+            if candles != updated { candles = updated }
+            Self.writeCached(updated, for: cacheKey)
+            isDisplayingCached = false
+            if errorMessage != nil { errorMessage = nil }
+        case .failure(.staleCrypto):
+            candles = []
+            isDisplayingCached = false
+            Self.recentCandles.removeValue(forKey: cacheKey)
+            try? FileManager.default.removeItem(at: Self.diskCacheURL(for: cacheKey))
+            errorMessage = "کندل‌های دریافتی قدیمی هستند؛ چارت زنده قابل نمایش نیست."
+        case .failure(.message(let message)):
+            errorMessage = message
+        case .failure(.cancelled):
+            return
         }
     }
 }
@@ -694,9 +875,11 @@ struct CandleChartCanvas: View {
     @State private var priceScaleBase: Double?
     @State private var timeScaleBase: Double?
     @State private var activeDrag: ChartDragMode?
+    @State private var crosshairEnabled = false
+    @State private var crosshairLocation: CGPoint?
 
     private enum ChartDragMode {
-        case pan, drawing, priceAxis, timeAxis, ignored
+        case pan, drawing, priceAxis, timeAxis, crosshair, ignored
     }
 
     private func dragMode(at point: CGPoint, frame: CandleChartFrame) -> ChartDragMode {
@@ -706,7 +889,24 @@ struct CandleChartCanvas: View {
             return location.x < frame.plotSize.width ? .timeAxis : .ignored
         }
         if location.x >= frame.plotSize.width { return .priceAxis }
+        if crosshairEnabled { return .crosshair }
         return selectedTool == .pan ? .pan : .drawing
+    }
+
+    private func crosshairSnapshot(layout: ChartLayout, frame: CandleChartFrame) -> (candle: Candle, x: CGFloat, y: CGFloat, price: Double, timeText: String)? {
+        guard let loc = crosshairLocation else { return nil }
+        let plot = frame.plotSize
+        guard plot.width > 0, plot.height > 0, !layout.slice.isEmpty else { return nil }
+        let clampedX = min(max(loc.x, 0), plot.width)
+        let clampedY = min(max(loc.y, 0), plot.height)
+        let step = plot.width / CGFloat(max(layout.slots, 1))
+        let rawIndex = Int((clampedX / step - CGFloat(layout.pad)).rounded(.down))
+        let index = min(max(rawIndex, 0), layout.slice.count - 1)
+        let candle = layout.slice[index]
+        let snappedX = (CGFloat(index + layout.pad) + 0.5) * step
+        let span = max(layout.hi - layout.lo, 1e-12)
+        let price = layout.hi - Double(clampedY / plot.height) * span
+        return (candle, min(max(snappedX, 0), plot.width), clampedY, price, timeText(candle.time))
     }
 
     var body: some View {
@@ -731,6 +931,7 @@ struct CandleChartCanvas: View {
         GeometryReader { geo in
             let layout = makeLayout()
             let frame = CandleChartFrame(size: geo.size, serverStyle: serverStyle)
+            let snap = layout.flatMap { crosshairSnapshot(layout: $0, frame: frame) }
             Canvas { ctx, _ in
                 guard let layout else { return }
                 ctx.scaleBy(x: frame.scale, y: frame.scale)
@@ -740,11 +941,44 @@ struct CandleChartCanvas: View {
                 ctx.translateBy(x: frame.origin.x, y: frame.origin.y)
                 drawCandleChart(&ctx, frame: frame, layout: layout)
                 drawAnnotations(&ctx, plot: frame.plotSize, layout: layout)
+                if let snap {
+                    drawCrosshair(&ctx, snap: snap, frame: frame, layout: layout)
+                }
             }
             .accessibilityHidden(position != nil)
             .contentShape(Rectangle())
+            .onTapGesture(count: 2) {
+                crosshairLocation = nil
+                crosshairEnabled = false
+                withAnimation(.easeOut(duration: 0.2)) {
+                    resetViewport()
+                }
+            }
+            .simultaneousGesture(
+                LongPressGesture(minimumDuration: 0.35)
+                    .sequenced(before: DragGesture(minimumDistance: 0))
+                    .onChanged { value in
+                        switch value {
+                        case .second(true, let drag):
+                            if let drag {
+                                let local = frame.local(drag.location)
+                                crosshairLocation = CGPoint(
+                                    x: min(max(local.x, 0), frame.plotSize.width),
+                                    y: min(max(local.y, 0), frame.plotSize.height)
+                                )
+                            }
+                        default:
+                            break
+                        }
+                    }
+                    .onEnded { _ in
+                        if !crosshairEnabled {
+                            crosshairLocation = nil
+                        }
+                    }
+            )
             .gesture(
-                DragGesture(minimumDistance: selectedTool == .pan ? 4 : 0)
+                DragGesture(minimumDistance: selectedTool == .pan && !crosshairEnabled ? 4 : 0)
                     .onChanged { value in
                         let mode = activeDrag ?? dragMode(at: value.startLocation, frame: frame)
                         if activeDrag == nil {
@@ -753,6 +987,12 @@ struct CandleChartCanvas: View {
                             activeDrag = mode
                         }
                         switch mode {
+                        case .crosshair:
+                            let local = frame.local(value.location)
+                            crosshairLocation = CGPoint(
+                                x: min(max(local.x, 0), frame.plotSize.width),
+                                y: min(max(local.y, 0), frame.plotSize.height)
+                            )
                         case .priceAxis:
                             viewportAdjusted = true
                             let base = priceScaleBase ?? priceScale
@@ -798,6 +1038,29 @@ struct CandleChartCanvas: View {
                     }
                     .onEnded { _ in pinchBase = nil }
             )
+            .overlay(alignment: .topLeading) {
+                if let snap, let layout {
+                    let c = snap.candle
+                    let pct = c.open != 0 ? (c.close - c.open) / c.open * 100 : 0
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("\(snap.timeText)  (\(String(format: "%+.2f%%", pct)))")
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .foregroundStyle(c.isUp ? ChartPalette.up : ChartPalette.down)
+                        Text("O \(layout.priceText(c.open))  H \(layout.priceText(c.high))  L \(layout.priceText(c.low))  C \(layout.priceText(c.close))")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.6)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 6))
+                    .padding(6)
+                    .allowsHitTesting(false)
+                } else if !serverStyle {
+                    zoomControls.padding(8)
+                }
+            }
             .overlay(alignment: .bottomLeading) {
                 if !serverStyle { drawingControls.padding(8) }
             }
@@ -839,14 +1102,53 @@ struct CandleChartCanvas: View {
             }
             .onChange(of: storageKey) { loadDrawings() }
             .onChange(of: selectedTool) { firstAnchor = nil }
-            .overlay(alignment: .topLeading) {
-                if !serverStyle { zoomControls.padding(8) }
-            }
         }
+    }
+
+    private func drawCrosshair(
+        _ ctx: inout GraphicsContext,
+        snap: (candle: Candle, x: CGFloat, y: CGFloat, price: Double, timeText: String),
+        frame: CandleChartFrame,
+        layout: ChartLayout
+    ) {
+        let plot = frame.plotSize
+        let lineColor = Color.primary.opacity(0.55)
+        var vLine = Path()
+        vLine.move(to: CGPoint(x: snap.x, y: 0))
+        vLine.addLine(to: CGPoint(x: snap.x, y: plot.height))
+        ctx.stroke(vLine, with: .color(lineColor), style: StrokeStyle(lineWidth: 0.9, dash: [3, 3]))
+
+        var hLine = Path()
+        hLine.move(to: CGPoint(x: 0, y: snap.y))
+        hLine.addLine(to: CGPoint(x: plot.width, y: snap.y))
+        ctx.stroke(hLine, with: .color(lineColor), style: StrokeStyle(lineWidth: 0.9, dash: [3, 3]))
+
+        let badgeBg = Color(red: 0.22, green: 0.26, blue: 0.34)
+        let priceTag = CGRect(x: plot.width, y: min(max(snap.y - 8, 0), plot.height - 16), width: frame.axisWidth, height: 16)
+        ctx.fill(Path(roundedRect: priceTag, cornerRadius: 2), with: .color(badgeBg))
+        ctx.draw(
+            Text(layout.priceText(snap.price)).font(.system(size: 9, weight: .bold, design: .monospaced)).foregroundColor(.white),
+            at: CGPoint(x: priceTag.midX, y: priceTag.midY),
+            anchor: .center
+        )
+
+        let timeW: CGFloat = 76
+        let timeX = min(max(snap.x - timeW / 2, 0), max(0, plot.width - timeW))
+        let timeTag = CGRect(x: timeX, y: plot.height + 1, width: timeW, height: frame.axisHeight - 2)
+        ctx.fill(Path(roundedRect: timeTag, cornerRadius: 3), with: .color(badgeBg))
+        ctx.draw(
+            Text(snap.timeText).font(.system(size: 8.5, weight: .bold, design: .monospaced)).foregroundColor(.white),
+            at: CGPoint(x: timeTag.midX, y: timeTag.midY),
+            anchor: .center
+        )
     }
 
     private var zoomControls: some View {
         HStack(spacing: 6) {
+            zoomButton(crosshairEnabled ? "scope" : "plus", title: "نشانگر قیمت (Crosshair)", active: crosshairEnabled) {
+                crosshairEnabled.toggle()
+                if !crosshairEnabled { crosshairLocation = nil }
+            }
             zoomButton("plus.magnifyingglass", title: "بزرگ‌نمایی") {
                 viewportAdjusted = true
                 visibleCount = max(15, visibleCount * (serverStyle ? 0.75 : 0.7))
@@ -1080,13 +1382,13 @@ struct CandleChartCanvas: View {
         }
     }
 
-    private func zoomButton(_ icon: String, title: LocalizedStringKey, action: @escaping () -> Void) -> some View {
+    private func zoomButton(_ icon: String, title: LocalizedStringKey, active: Bool = false, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: icon)
                 .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(.primary)
+                .foregroundStyle(active ? Color.white : .primary)
                 .frame(width: 30, height: 28)
-                .background(Color.primary.opacity(0.12), in: RoundedRectangle(cornerRadius: 7))
+                .background(active ? Color.accentColor : Color.primary.opacity(0.12), in: RoundedRectangle(cornerRadius: 7))
         }
         .buttonStyle(.plain)
         .accessibilityLabel(title)
@@ -1345,7 +1647,9 @@ struct LiveChartPanel: View {
         }
         .environment(\.layoutDirection, .leftToRight)
         .onChange(of: "\(baseURL)|\(symbol)|\(interval)", initial: true) {
-            feed.reset()
+            let crypto = signal?.category == "crypto" || signal?.category == "crypto_btc"
+                || (signal?.category == nil && (symbol.hasSuffix("USDT") || symbol.hasSuffix("BTC")))
+            feed.hydrateFromCache(baseURL: baseURL, symbol: symbol, interval: interval, requiresFreshCrypto: crypto)
         }
         .task(id: "\(baseURL)|\(symbol)|\(interval)|\(isActive)|\(scenePhase == .active)|\(retryCount)") {
             guard isActive && scenePhase == .active else { return }
@@ -1392,7 +1696,7 @@ struct ChartsTabView: View {
     @ObservedObject var vm: SignalsViewModel
     var isActive = true
 
-    @State private var showNativeChart = false
+    @AppStorage("charts_tab_native_mode") private var showNativeChart = true
 
     var body: some View {
         NavigationStack {
@@ -1410,14 +1714,14 @@ struct ChartsTabView: View {
                 CryptoWeekendReminder()
                     .background(.background)
             }
-            .navigationTitle(showNativeChart ? "چارت داخل اپ" : "چارت سرور")
+            .navigationTitle(showNativeChart ? "چارت زنده" : "چارت سرور (وب)")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu("نمای چارت", systemImage: "chart.xyaxis.line") {
                         Picker("نمای چارت", selection: $showNativeChart) {
-                            Text("چارت سرور").tag(false)
-                            Text("چارت داخل اپ با پوزیشن").tag(true)
+                            Text("چارت سریع داخل اپ (پیشنهادی)").tag(true)
+                            Text("چارت سرور (وب)").tag(false)
                         }
                     }
                 }
@@ -1482,6 +1786,10 @@ private struct NativeChartsView: View {
     private let intervals: [(id: String, label: String)] = [
         ("5m", "5m"), ("15m", "15m"), ("30m", "30m"), ("4h", "4H"), ("1d", "1D")
     ]
+    private let iranStockSymbols: [String] = [
+        "فولاد", "فملی", "شستا", "فارس", "شبندر",
+        "شپنا", "وبملت", "وتجارت", "خودرو", "خساپا"
+    ]
     private var symbolOptions: [String] {
         watchlistData.split(separator: ",").map(String.init)
     }
@@ -1505,7 +1813,7 @@ private struct NativeChartsView: View {
 
     private var activeSignal: OteSignal? {
         let matches = vm.signals.filter {
-            $0.symbol == symbol && $0.timeframe == interval && vm.effectiveDecision(for: $0) != "reject"
+            ($0.symbol == symbol || $0.ticker == symbol) && $0.timeframe == interval && vm.effectiveDecision(for: $0) != "reject"
         }
         return matches.first { $0.id == selectedSignalID } ?? matches.first
     }
@@ -1517,6 +1825,25 @@ private struct NativeChartsView: View {
                     withAnimation { showWatchlist.toggle() }
                 }
                 Spacer()
+                Menu("بورس ایران", systemImage: "building.columns") {
+                    ForEach(iranStockSymbols, id: \.self) { stock in
+                        let liveMatch = vm.signals.first {
+                            ($0.symbol == stock || $0.ticker == stock) && vm.effectiveDecision(for: $0) != "reject"
+                        }
+                        Button {
+                            selectedSignalID = liveMatch?.id
+                            symbol = liveMatch?.symbol ?? stock
+                            interval = "1d"
+                        } label: {
+                            if let liveMatch {
+                                Label("\(stock) · \(liveMatch.isBuy ? "خرید" : "فروش")",
+                                      systemImage: liveMatch.isBuy ? "arrow.up.right" : "arrow.down.right")
+                            } else {
+                                Text(stock)
+                            }
+                        }
+                    }
+                }
                 if !positionSignals.isEmpty {
                     Menu("پوزیشن سیگنال‌ها", systemImage: "chart.line.uptrend.xyaxis") {
                         ForEach(positionSignals) { signal in
@@ -1621,11 +1948,14 @@ private struct NativeChartsView: View {
             .uppercased()
             .replacingOccurrences(of: "/", with: "")
             .replacingOccurrences(of: " ", with: "")
-        guard !cleaned.isEmpty, cleaned.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "." || $0 == "-" || $0 == "=") }) else { return }
+        guard !cleaned.isEmpty, cleaned.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "." || $0 == "-" || $0 == "=" || $0 == ":" || $0 == "_" }) else { return }
         if !symbolOptions.contains(cleaned) {
             watchlistData = (symbolOptions + [cleaned]).joined(separator: ",")
         }
         symbol = cleaned
+        if cleaned.unicodeScalars.contains(where: { (0x0600...0x06FF).contains($0.value) }) || cleaned.hasPrefix("TSE:") {
+            interval = "1d"
+        }
         customSymbol = ""
     }
 }

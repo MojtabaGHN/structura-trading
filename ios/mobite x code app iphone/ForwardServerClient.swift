@@ -115,6 +115,51 @@ struct ForwardServerTrade: Decodable {
     let updatedAt: Int64
 }
 
+struct TelegramSignalAlert: Codable, Identifiable, Hashable {
+    let stableZoneId: String
+    let initialScanMs: Double
+    let promotedScanMs: Double?
+    let snapshot: OteSignal
+
+    var id: String { stableZoneId }
+    var alertedAtMs: Double { promotedScanMs ?? initialScanMs }
+    var isMultiWitness: Bool { promotedScanMs != nil }
+    var isPromoted: Bool {
+        guard let promotedScanMs else { return false }
+        return promotedScanMs > initialScanMs
+    }
+
+    var relativeAlertText: String {
+        let diffSec = max(0, Int(Date().timeIntervalSince1970 - alertedAtMs / 1000.0))
+        if diffSec < 60 { return "الان" }
+        let mins = diffSec / 60
+        if mins < 60 { return "\(mins)د پیش" }
+        let hrs = mins / 60
+        if hrs < 24 { return "\(hrs)س پیش" }
+        let days = hrs / 24
+        return "\(days)ر پیش"
+    }
+
+    var alertDateText: String {
+        Self.formatPersianDate(ms: alertedAtMs)
+    }
+
+    var initialDateText: String {
+        Self.formatPersianDate(ms: initialScanMs)
+    }
+
+    private static let persianDateStyle = Date.FormatStyle(
+        date: .numeric,
+        time: .shortened,
+        locale: Locale(identifier: "fa_IR"),
+        calendar: Calendar(identifier: .persian)
+    )
+
+    private static func formatPersianDate(ms: Double) -> String {
+        Date(timeIntervalSince1970: ms / 1000.0).formatted(persianDateStyle)
+    }
+}
+
 struct ForwardDelivery: Decodable {
     let configured: Bool
     let pending: Int
@@ -130,6 +175,19 @@ private struct ForwardResponse: Decodable {
     let delivery: ForwardDelivery?
     let trades: [ForwardServerTrade]?
     let trade: ForwardServerTrade?
+    let error: String?
+}
+
+private struct LossyTelegramAlert: Decodable {
+    let value: TelegramSignalAlert?
+    init(from decoder: Decoder) {
+        self.value = try? TelegramSignalAlert(from: decoder)
+    }
+}
+
+private struct ForwardAlertsResponse: Decodable {
+    let ok: Bool
+    let alerts: [LossyTelegramAlert]?
     let error: String?
 }
 
@@ -160,6 +218,19 @@ enum ForwardServerClient {
         let response = try await send(request(baseURL: baseURL, token: token, method: "GET"))
         guard let trades = response.trades else { throw ServerError.invalidResponse }
         return ForwardReport(trades: trades, delivery: response.delivery)
+    }
+
+    static func listAlerts(baseURL: String, token: String) async throws -> [TelegramSignalAlert] {
+        let req = try request(baseURL: baseURL, token: token, method: "GET", resource: "alerts")
+        let (data, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse else { throw ServerError.invalidResponse }
+        if http.statusCode == 404 || http.statusCode == 405 { throw ServerError.alertsUnavailable }
+        if http.statusCode == 401 { throw ServerError.unauthorized }
+        if http.statusCode == 403 { throw ServerError.forbidden }
+        guard (200...299).contains(http.statusCode),
+              let decoded = try? JSONDecoder().decode(ForwardAlertsResponse.self, from: data),
+              decoded.ok, let items = decoded.alerts else { throw ServerError.unavailable }
+        return items.compactMap(\.value)
     }
 
     static func create(baseURL: String, token: String, trade: ConfirmedTrade, note: String?) async throws -> ForwardServerTrade {
@@ -203,7 +274,7 @@ enum ForwardServerClient {
     }
 
     enum ServerError: LocalizedError {
-        case invalidURL, unauthorized, unavailable, invalidResponse, deleteUnavailable, invalidTrade, forbidden
+        case invalidURL, unauthorized, unavailable, invalidResponse, deleteUnavailable, alertsUnavailable, invalidTrade, forbidden
         var errorDescription: String? {
             switch self {
             case .invalidURL: return "اتصال به سرور فوروارد به آدرس HTTPS معتبر نیاز دارد."
@@ -213,6 +284,7 @@ enum ForwardServerClient {
             case .unavailable: return "سرویس ژورنال پاسخ معتبر نداد؛ اتصال یا وضعیت سرور را بررسی کنید."
             case .invalidResponse: return "پاسخ سرویس فوروارد معتبر نیست."
             case .deleteUnavailable: return "حذف هنوز در سرور فوروارد فعال نشده است؛ معامله حذف نشد."
+            case .alertsUnavailable: return "بخش تاریخچه اعلان‌ها هنوز روی سرور فوروارد (Supabase) دیپلوی نشده است."
             }
         }
     }

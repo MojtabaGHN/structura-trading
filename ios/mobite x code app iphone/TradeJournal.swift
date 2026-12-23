@@ -67,6 +67,9 @@ enum PriceFormatterHelper {
     static func format(_ value: Double, reference: String?) -> String {
         let parts = reference?.components(separatedBy: ".") ?? []
         let referenceDecimals = parts.count == 2 ? parts[1].count : 0
+        if reference != nil && referenceDecimals == 0 && abs(value) >= 100 {
+            return value.formatted(.number.locale(Locale(identifier: "en_US_POSIX")).grouping(.automatic).precision(.fractionLength(0)))
+        }
         let significantDecimals = value != 0 && abs(value) < 1 ? Int(ceil(-log10(abs(value)))) + 3 : 4
         let decimals = min(referenceDecimals, 15)
         let extra = min(max(decimals + 3, significantDecimals, 4), 15)
@@ -343,27 +346,43 @@ struct TradePlanCardView: View {
 }
 
 enum TradePriceService {
-    static func latestPrice(baseURL: String, symbol: String) async throws -> Double {
+    private static let session: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 12
+        config.timeoutIntervalForResource = 20
+        config.waitsForConnectivity = true
+        config.httpMaximumConnectionsPerHost = 6
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: config)
+    }()
+
+    static func latestPrice(baseURL: String, symbol: String, isIranStock: Bool = false) async throws -> Double {
         guard var components = URLComponents(string: baseURL + "/api/klines") else {
             throw PriceError.unavailable
         }
-        components.queryItems = [
+        let interval = isIranStock ? "1d" : "5m"
+        var query = [
             URLQueryItem(name: "symbol", value: symbol),
-            URLQueryItem(name: "interval", value: "5m"),
-            URLQueryItem(name: "refresh", value: "1")
+            URLQueryItem(name: "interval", value: interval),
+            URLQueryItem(name: "limit", value: "5")
         ]
+        if !isIranStock {
+            query.append(URLQueryItem(name: "refresh", value: "1"))
+        }
+        components.queryItems = query
         guard let url = components.url else { throw PriceError.unavailable }
         var request = URLRequest(url: url)
-        request.timeoutInterval = 20
+        request.timeoutInterval = 12
         request.cachePolicy = .reloadIgnoringLocalCacheData
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
               let decoded = try? JSONDecoder().decode(KlinesResponse.self, from: data),
               decoded.error == nil,
               let candle = decoded.candles?.max(by: { $0.time < $1.time }),
               candle.close.isFinite, candle.close > 0 else { throw PriceError.unavailable }
         let age = Date().timeIntervalSince1970 - candle.time
-        guard age >= -60 && age <= 600 else { throw PriceError.stale }
+        let maxAge: TimeInterval = isIranStock ? 7 * 86400 : 600
+        guard age >= -60 && age <= maxAge else { throw PriceError.stale }
         return candle.close
     }
 

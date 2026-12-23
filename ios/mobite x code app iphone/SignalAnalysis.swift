@@ -187,7 +187,100 @@ nonisolated struct AnalysisPalette: Decodable {
 }
 
 enum SignalAnalysisService {
-    static func loadLive(baseURL: String, signalID: String, symbol: String, timeframe: String, wide: Bool) async throws -> SignalAnalysisResponse {
+    private actor LiveCache {
+        struct Entry {
+            let response: SignalAnalysisResponse
+            let savedAt: Date
+        }
+        private var entries: [String: Entry] = [:]
+        private var inFlight: [String: Task<SignalAnalysisResponse, Error>] = [:]
+        private var lastPrefetch: [String: Date] = [:]
+
+        func get(_ key: String) -> SignalAnalysisResponse? {
+            guard let entry = entries[key], Date().timeIntervalSince(entry.savedAt) < 30 else {
+                entries.removeValue(forKey: key)
+                return nil
+            }
+            return entry.response
+        }
+
+        func set(_ key: String, response: SignalAnalysisResponse) {
+            entries[key] = Entry(response: response, savedAt: Date())
+            if entries.count > 40,
+               let oldest = entries.min(by: { $0.value.savedAt < $1.value.savedAt })?.key {
+                entries.removeValue(forKey: oldest)
+            }
+        }
+
+        func shouldPrefetch(_ key: String) -> Bool {
+            if get(key) != nil || inFlight[key] != nil { return false }
+            let now = Date()
+            if let last = lastPrefetch[key], now.timeIntervalSince(last) < 25 {
+                return false
+            }
+            lastPrefetch[key] = now
+            if lastPrefetch.count > 64 {
+                lastPrefetch = lastPrefetch.filter { now.timeIntervalSince($0.value) < 60 }
+            }
+            return true
+        }
+
+        func task(for key: String, bypassCache: Bool, create: @escaping @Sendable () async throws -> SignalAnalysisResponse) -> Task<SignalAnalysisResponse, Error> {
+            if !bypassCache, let existing = inFlight[key] {
+                return existing
+            }
+            let created = Task {
+                defer { clearInFlight(key) }
+                let response = try await create()
+                set(key, response: response)
+                return response
+            }
+            inFlight[key] = created
+            return created
+        }
+
+        private func clearInFlight(_ key: String) {
+            inFlight.removeValue(forKey: key)
+        }
+    }
+
+    private static let cache = LiveCache()
+    private static let session: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 20
+        config.timeoutIntervalForResource = 35
+        config.waitsForConnectivity = true
+        config.httpMaximumConnectionsPerHost = 6
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: config)
+    }()
+
+    static func cachedLive(baseURL: String, signalID: String, wide: Bool = false) async -> SignalAnalysisResponse? {
+        await cache.get("\(baseURL)|\(signalID)|\(wide)")
+    }
+
+    static func prefetchLive(baseURL: String, signalID: String, symbol: String, timeframe: String) async {
+        let cacheKey = "\(baseURL)|\(signalID)|false"
+        guard await cache.shouldPrefetch(cacheKey) else { return }
+        _ = try? await loadLive(baseURL: baseURL, signalID: signalID, symbol: symbol, timeframe: timeframe, wide: false)
+    }
+
+    static func loadLive(baseURL: String, signalID: String, symbol: String, timeframe: String, wide: Bool, bypassCache: Bool = false) async throws -> SignalAnalysisResponse {
+        let cacheKey = "\(baseURL)|\(signalID)|\(wide)"
+        if !bypassCache, let hit = await cache.get(cacheKey) {
+            return hit
+        }
+        let sharedTask = await cache.task(for: cacheKey, bypassCache: bypassCache) {
+            try await fetchLiveRemote(baseURL: baseURL, signalID: signalID, symbol: symbol, timeframe: timeframe, wide: wide)
+        }
+        return try await withTaskCancellationHandler {
+            try await sharedTask.value
+        } onCancel: {
+            // Keep shared prefetch/load alive if another view awaits it, or let it complete naturally.
+        }
+    }
+
+    private static func fetchLiveRemote(baseURL: String, signalID: String, symbol: String, timeframe: String, wide: Bool) async throws -> SignalAnalysisResponse {
         guard var components = URLComponents(string: baseURL),
               let encodedID = signalID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))) else {
             throw AnalysisError.unavailable
@@ -198,27 +291,60 @@ enum SignalAnalysisService {
         if wide { components.queryItems?.append(URLQueryItem(name: "zoom", value: "out")) }
         guard let url = components.url else { throw AnalysisError.unavailable }
         var request = URLRequest(url: url)
-        request.timeoutInterval = 15
+        request.timeoutInterval = 20
         request.cachePolicy = .reloadIgnoringLocalCacheData
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse else { throw AnalysisError.unavailable }
-        guard (200...299).contains(http.statusCode) else { throw AnalysisError.server(http.statusCode) }
-        let result: SignalAnalysisResponse
-        do {
-            result = try JSONDecoder().decode(SignalAnalysisResponse.self, from: data)
-        } catch {
-            throw AnalysisError.invalidResponse
+
+        var lastError: Error = AnalysisError.unavailable
+        for attempt in 0..<2 {
+            if attempt > 0 {
+                try? await Task.sleep(for: .milliseconds(500))
+                try Task.checkCancellation()
+            }
+            do {
+                let (data, response) = try await session.data(for: request)
+                try Task.checkCancellation()
+                guard let http = response as? HTTPURLResponse else { throw AnalysisError.unavailable }
+                if (502...504).contains(http.statusCode), attempt == 0 {
+                    lastError = AnalysisError.server(http.statusCode)
+                    continue
+                }
+                if http.statusCode == 404 {
+                    throw AnalysisError.expiredOnServer
+                }
+                guard (200...299).contains(http.statusCode) else { throw AnalysisError.server(http.statusCode) }
+                let result: SignalAnalysisResponse
+                do {
+                    result = try JSONDecoder().decode(SignalAnalysisResponse.self, from: data)
+                } catch {
+                    throw AnalysisError.invalidResponse
+                }
+                guard result.ok, result.schemaVersion == "1.0", result.timestampUnit == "unix_seconds",
+                      result.isFrozenSnapshot != true, result.signal.signalId == signalID,
+                      result.signal.symbol == symbol, result.signal.timeframe == timeframe,
+                      result.signal.status == "available", result.signal.zoneMatchStatus == "exact",
+                      let id = result.signal.stableZoneId, !id.isEmpty,
+                      let geometry = result.signal.geometry, geometry.oteZone?.stableZoneId == id,
+                      !wide || geometry.viewport?.zoom == "out" else {
+                    throw AnalysisError.unavailable
+                }
+                return result
+            } catch let error as CancellationError {
+                throw error
+            } catch let urlError as URLError where urlError.code == .cancelled {
+                throw urlError
+            } catch let urlError as URLError where attempt == 0 && (
+                urlError.code == .timedOut ||
+                urlError.code == .networkConnectionLost ||
+                urlError.code == .cannotConnectToHost ||
+                urlError.code == .notConnectedToInternet
+            ) {
+                lastError = urlError
+                continue
+            } catch {
+                throw error
+            }
         }
-        guard result.ok, result.schemaVersion == "1.0", result.timestampUnit == "unix_seconds",
-              result.isFrozenSnapshot != true, result.signal.signalId == signalID,
-              result.signal.symbol == symbol, result.signal.timeframe == timeframe,
-              result.signal.status == "available", result.signal.zoneMatchStatus == "exact",
-              let id = result.signal.stableZoneId, !id.isEmpty,
-              let geometry = result.signal.geometry, geometry.oteZone?.stableZoneId == id,
-              !wide || geometry.viewport?.zoom == "out" else {
-            throw AnalysisError.unavailable
-        }
-        return result
+        throw lastError
     }
 
     /// Analysis frozen by the server when the signal was confirmed. Frozen data never changes,
@@ -264,8 +390,9 @@ enum SignalAnalysisService {
             .appending(path: name + ".json")
     }
 
-    enum AnalysisError: LocalizedError {
+    enum AnalysisError: LocalizedError, Equatable {
         case unavailable
+        case expiredOnServer
         case server(Int)
         case invalidResponse
 
@@ -273,6 +400,8 @@ enum SignalAnalysisService {
             switch self {
             case .unavailable:
                 return "سرور مختصات دقیق همین سیگنال را تأیید نکرد."
+            case .expiredOnServer:
+                return "این سیگنال هم‌اکنون از لیست فعال OTE سرور خارج شده است؛ محدودهٔ OTE ثبت‌شده به‌صورت زنده روی چارت نمایش داده می‌شود."
             case .server(let status):
                 return "درخواست تحلیل به سرور ناموفق بود (HTTP \(status))."
             case .invalidResponse:
@@ -562,7 +691,10 @@ nonisolated struct ServerTradeChartHeader {
         context.stroke(rule, with: .color(ServerChartStyle.border), lineWidth: 1)
 
         let ink = ServerChartStyle.axis
-        let symbol = context.resolve(Text(verbatim: ticker).font(ServerChartFonts.heading(20)).foregroundColor(ink))
+        let headingFont = ticker.unicodeScalars.allSatisfy { $0.isASCII }
+            ? ServerChartFonts.heading(20)
+            : Font.system(size: 20, weight: .bold)
+        let symbol = context.resolve(Text(verbatim: ticker).font(headingFont).foregroundColor(ink))
         context.draw(symbol, at: CGPoint(x: 18, y: 28), anchor: .leading)
         var nextX = 28 + symbol.measure(in: CGSize(width: 400, height: 32)).width
 
