@@ -125,7 +125,7 @@ final class TradeStore: ObservableObject {
         lastServerSync != nil && !trades.contains { $0.signalId == signalID }
     }
 
-    func register(signal: OteSignal, plan: TradePlan, note: String?) async throws {
+    func register(signal: OteSignal, plan: TradePlan, note: String?, frozenAnalysis: SignalAnalysisResponse? = nil) async throws {
         let token = try accessToken()
         let trade = ConfirmedTrade(signalId: signal.id, symbol: signal.symbol, ticker: signal.ticker,
                                    timeframe: signal.timeframe, tfLabel: signal.tfLabel, label: signal.label,
@@ -133,10 +133,11 @@ final class TradeStore: ObservableObject {
                                    originPivotPrice: plan.originPivotPrice, stopLoss: plan.stopLoss,
                                    takeProfit: plan.takeProfit, rrRatio: plan.rrRatio,
                                    priceReference: signal.priceFormatted, confirmedAt: Date())
+        let trimmedFrozen = frozenAnalysis?.trimmedForForwardSnapshot()
         let record: ForwardServerTrade
         do {
             record = try await ForwardServerClient.create(baseURL: ForwardServerAddress.cloud, token: token,
-                                                          trade: trade, note: note)
+                                                          trade: trade, note: note, frozenAnalysis: trimmedFrozen)
         } catch {
             // A lost response may follow a successful write. Check the journal before allowing another attempt.
             journalRevision += 1
@@ -147,12 +148,18 @@ final class TradeStore: ObservableObject {
                saved.direction == trade.direction, saved.entryPrice == trade.entryPrice,
                saved.stopLoss == trade.stopLoss, saved.takeProfit == trade.takeProfit,
                saved.rrRatio == trade.rrRatio {
+                if let trimmedFrozen {
+                    await SignalAnalysisService.storeFrozenInMemory(trimmedFrozen, signalID: signal.id)
+                }
                 return
             }
             throw error
         }
         let confirmed = try displayTrade(record)
         guard confirmed.signalId == signal.id else { throw ForwardServerClient.ServerError.invalidResponse }
+        if let trimmedFrozen {
+            await SignalAnalysisService.storeFrozenInMemory(trimmedFrozen, signalID: signal.id)
+        }
         journalRevision += 1
         if let index = trades.firstIndex(where: { $0.signalId == confirmed.signalId }) {
             if (trades[index].serverUpdatedAt ?? 0) <= record.updatedAt { trades[index] = confirmed }
@@ -160,6 +167,11 @@ final class TradeStore: ObservableObject {
             trades.insert(confirmed, at: 0)
         }
         serverSyncError = nil
+    }
+
+    func fetchFrozenAnalysis(signalID: String) async -> SignalAnalysisResponse? {
+        guard let token = try? accessToken() else { return nil }
+        return try? await ForwardServerClient.fetchFrozenAnalysis(signalID: signalID, token: token)
     }
 
     func delete(_ trade: ConfirmedTrade) async -> String? {

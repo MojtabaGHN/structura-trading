@@ -1,7 +1,50 @@
-import { CANDLE_MS, evaluateClosedCandles } from './trade-evaluator.mjs';
+import { CANDLE_MS, DAY_MS, evaluateClosedCandles } from './trade-evaluator.mjs';
 
 const owner = 'private-journal';
 const pageSize = 200;
+const ANALYSIS_TTL_MS = 14 * DAY_MS;
+const MAX_ANALYSIS_BYTES = 48_000;
+
+function isValidSymbol(symbol) {
+  if (typeof symbol !== 'string' || symbol.length < 1 || symbol.length > 32) return false;
+  if (/^[A-Z0-9._=-]{1,32}$/.test(symbol)) return true;
+  if (/[\s/?#&%<>'"`\\]/.test(symbol)) return false;
+  return /[\u0600-\u06FF]/.test(symbol);
+}
+
+function isIranStockSymbol(symbol) {
+  if (typeof symbol !== 'string') return false;
+  const upper = symbol.toUpperCase();
+  if (upper.startsWith('TSE:') || upper.startsWith('IR:') || upper.startsWith('TSE_')) return true;
+  return /[\u0600-\u06FF]/.test(symbol);
+}
+
+function tradeInterval(snapshot) {
+  if (isIranStockSymbol(snapshot?.symbol)) return '1d';
+  return '5m';
+}
+
+function stripFrozenAnalysis(snapshot) {
+  if (!snapshot || typeof snapshot !== 'object' || !('frozenAnalysis' in snapshot)) return snapshot;
+  const { frozenAnalysis: _ignored, ...rest } = snapshot;
+  return rest;
+}
+
+function sanitizeFrozenAnalysis(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const trimmed = { ...raw, isFrozenSnapshot: true };
+  if (trimmed.witness && typeof trimmed.witness === 'object' && !Array.isArray(trimmed.witness)) {
+    const { geometry: _dropWitnessGeo, pendingOte: _dropPending, ...restWitness } = trimmed.witness;
+    trimmed.witness = restWitness;
+  }
+  try {
+    const serialized = JSON.stringify(trimmed);
+    if (serialized.length > MAX_ANALYSIS_BYTES) return undefined;
+    return trimmed;
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * @param {{
@@ -62,7 +105,7 @@ export function createCloudJournal({ projectURL, secretKey, marketURL, sendPush 
 
   function record(row) {
     return {
-      signalId: row.signal_id, snapshot: row.snapshot, status: row.status,
+      signalId: row.signal_id, snapshot: stripFrozenAnalysis(row.snapshot), status: row.status,
       reason: row.reason, outcomeCandle: row.outcome_candle, updatedAt: row.updated_at,
     };
   }
@@ -79,6 +122,19 @@ export function createCloudJournal({ projectURL, secretKey, marketURL, sendPush 
       if (rows.length < pageSize) return trades;
       after = rows.at(-1).signal_id;
     }
+  }
+
+  async function readAnalysis(request) {
+    const signalId = new URL(request.url).searchParams.get('signalId') ?? '';
+    if (!signalId || signalId.length > 512) return json({ ok: false, error: 'Invalid signal ID' }, 400);
+    const rows = await database('forward_trades', { query: {
+      owner: `eq.${owner}`, signal_id: `eq.${signalId}`, select: 'status,snapshot', limit: '1',
+    } });
+    const row = Array.isArray(rows) ? rows[0] : undefined;
+    if (!row || ['target', 'stop'].includes(row.status)) return json({ ok: true, analysis: null });
+    const confirmedAt = row.snapshot?.confirmedAt ?? now();
+    if (now() - confirmedAt > ANALYSIS_TTL_MS) return json({ ok: true, analysis: null });
+    return json({ ok: true, analysis: row.snapshot?.frozenAnalysis ?? null });
   }
 
   async function listAlerts() {
@@ -100,7 +156,7 @@ export function createCloudJournal({ projectURL, secretKey, marketURL, sendPush 
     const input = await request.json().catch(() => null);
     const time = now();
     if (!input || typeof input.signalId !== 'string' || !input.signalId.length || input.signalId.length > 512 ||
-        typeof input.symbol !== 'string' || !/^[A-Z0-9._=-]{1,32}$/.test(input.symbol) ||
+        !isValidSymbol(input.symbol) ||
         !['ticker', 'timeframe', 'tfLabel', 'label'].every(key => typeof input[key] === 'string' && input[key].length <= 512) ||
         !Number.isFinite(input.originPivotPrice) || !Number.isFinite(input.rrRatio) || input.rrRatio <= 0 ||
         (input.priceReference != null && typeof input.priceReference !== 'string') ||
@@ -109,11 +165,15 @@ export function createCloudJournal({ projectURL, secretKey, marketURL, sendPush 
     }
     const { signalId, symbol, ticker, timeframe, tfLabel, label, direction, entryPrice, originPivotPrice,
       stopLoss, takeProfit, rrRatio, priceReference, note } = input;
+    const frozenAnalysis = sanitizeFrozenAnalysis(input.frozenAnalysis);
     const snapshot = { signalId, symbol, ticker, timeframe, tfLabel, label, direction, entryPrice, originPivotPrice,
-      stopLoss, takeProfit, rrRatio, priceReference, note, confirmedAt: time };
-    const cursor = Math.floor(time / CANDLE_MS) * CANDLE_MS;
+      stopLoss, takeProfit, rrRatio, priceReference, note, confirmedAt: time,
+      ...(frozenAnalysis ? { frozenAnalysis } : {}) };
+    const interval = tradeInterval(snapshot);
+    const stepMs = interval === '1d' ? DAY_MS : CANDLE_MS;
+    const cursor = Math.floor(time / stepMs) * stepMs;
     try {
-      evaluateClosedCandles({ ...snapshot, nextCandleAt: cursor }, [], time);
+      evaluateClosedCandles({ ...snapshot, interval, nextCandleAt: cursor }, [], time);
     } catch {
       return json({ ok: false, error: 'Invalid trade levels' }, 400);
     }
@@ -139,16 +199,19 @@ export function createCloudJournal({ projectURL, secretKey, marketURL, sendPush 
     return json({ ok: true });
   }
 
-  async function candlesFor(symbol, time) {
+  async function candlesFor(symbol, time, interval = '5m') {
     const url = new URL('/api/klines', marketURL);
-    url.search = new URLSearchParams({ symbol, interval: '5m', refresh: '1' }).toString();
+    const params = { symbol, interval };
+    if (interval !== '1d') params.refresh = '1';
+    url.search = new URLSearchParams(params).toString();
     const response = await fetcher(url, { signal: AbortSignal.timeout(12_000) });
     if (!response.ok) throw new Error(`Market data returned ${response.status}`);
     const payload = await response.json();
     if (!Array.isArray(payload.candles)) throw new Error('Market data has no candles');
+    const stepMs = interval === '1d' ? DAY_MS : CANDLE_MS;
     return payload.candles.map(candle => ({
       time: candle.time * 1000, low: candle.low, high: candle.high,
-    })).filter(candle => candle.time + CANDLE_MS <= time);
+    })).filter(candle => candle.time + stepMs <= time);
   }
 
   async function monitor() {
@@ -160,27 +223,40 @@ export function createCloudJournal({ projectURL, secretKey, marketURL, sendPush 
     const groups = new Map();
     for (const row of active) {
       const symbol = row.snapshot.symbol;
-      if (!groups.has(symbol)) groups.set(symbol, []);
-      groups.get(symbol).push(row);
+      const interval = tradeInterval(row.snapshot);
+      const key = `${symbol}|${interval}`;
+      if (!groups.has(key)) groups.set(key, { symbol, interval, rows: [] });
+      groups.get(key).rows.push(row);
     }
     let failures = 0;
-    const symbols = [...groups.keys()];
-    for (let start = 0; start < symbols.length; start += 10) {
-      await Promise.all(symbols.slice(start, start + 10).map(async symbol => {
-        const rows = groups.get(symbol);
+    const entries = [...groups.values()];
+    for (let start = 0; start < entries.length; start += 10) {
+      await Promise.all(entries.slice(start, start + 10).map(async ({ symbol, interval, rows }) => {
+        const stepMs = interval === '1d' ? DAY_MS : CANDLE_MS;
+        const maxStaleMs = interval === '1d' ? 7 * DAY_MS : 2 * CANDLE_MS;
         try {
-          const candles = await candlesFor(symbol, time);
+          const candles = await candlesFor(symbol, time, interval);
           const latest = Math.max(-Infinity, ...candles.map(candle => candle.time));
-          if (time - (latest + CANDLE_MS) > 2 * CANDLE_MS) throw new Error('Market data is stale');
+          if (time - (latest + stepMs) > maxStaleMs) throw new Error('Market data is stale');
           for (const row of rows) {
             if (row.cursor > latest) continue;
-            const result = evaluateClosedCandles({ ...row.snapshot, nextCandleAt: row.cursor },
-              candles, Math.min(time, latest + CANDLE_MS));
+            const result = evaluateClosedCandles({ ...row.snapshot, interval, nextCandleAt: row.cursor },
+              candles, Math.min(time, latest + stepMs));
+            const isClosed = result.status === 'target' || result.status === 'stop';
+            const hasAnalysis = Boolean(row.snapshot?.frozenAnalysis);
+            const isExpiredAnalysis = hasAnalysis && (time - (row.snapshot.confirmedAt ?? time)) > ANALYSIS_TTL_MS;
+            const shouldPruneAnalysis = hasAnalysis && (isClosed || isExpiredAnalysis);
             await database('forward_trades', {
               method: 'PATCH',
               query: { owner: `eq.${owner}`, signal_id: `eq.${row.signal_id}`, status: 'eq.open', cursor: `eq.${row.cursor}` },
-              body: { status: result.status, cursor: result.nextCandleAt, reason: result.reason ?? null,
-                outcome_candle: result.candleAt ?? null, updated_at: Math.max(time, row.updated_at + 1) },
+              body: {
+                status: result.status,
+                cursor: result.nextCandleAt,
+                reason: result.reason ?? null,
+                outcome_candle: result.candleAt ?? null,
+                updated_at: Math.max(time, row.updated_at + 1),
+                ...(shouldPruneAnalysis ? { snapshot: stripFrozenAnalysis(row.snapshot) } : {}),
+              },
             });
           }
         } catch {
@@ -203,9 +279,10 @@ export function createCloudJournal({ projectURL, secretKey, marketURL, sendPush 
     const path = new URL(request.url).pathname;
     const scheduled = path.endsWith('/monitor') && request.method === 'POST';
     const journal = path.endsWith('/api/forward/trades') && ['GET', 'POST', 'DELETE'].includes(request.method);
+    const analysis = path.endsWith('/api/forward/analysis') && request.method === 'GET';
     const alerts = path.endsWith('/api/forward/alerts') && request.method === 'GET';
     const device = path.endsWith('/api/forward/push-device') && request.method === 'POST';
-    if (!scheduled && !journal && !alerts && !device) return json({ ok: false, error: 'Not found' }, 404);
+    if (!scheduled && !journal && !analysis && !alerts && !device) return json({ ok: false, error: 'Not found' }, 404);
     const token = request.headers.get('Authorization')?.match(/^Bearer ([a-f0-9]{64})$/)?.[1];
     if (!token) return json({ ok: false, error: 'Unauthorized' }, 401);
     try {
@@ -221,6 +298,7 @@ export function createCloudJournal({ projectURL, secretKey, marketURL, sendPush 
         }
       }
       if (device) return await registerDevice(request);
+      if (analysis) return await readAnalysis(request);
       if (alerts) return json({ ok: true, alerts: await listAlerts() });
       if (request.method === 'DELETE') return await remove(request);
       if (request.method === 'POST') return await create(request);

@@ -906,7 +906,7 @@ final class SignalsViewModel: ObservableObject {
     }
 
     @discardableResult
-    func submitDecision(for signal: OteSignal, decision: String, note: String? = nil, plan: TradePlan? = nil) async -> Bool {
+    func submitDecision(for signal: OteSignal, decision: String, note: String? = nil, plan: TradePlan? = nil, frozenAnalysis: SignalAnalysisResponse? = nil) async -> Bool {
         guard let encodedId = signal.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
               let url = URL(string: "\(cleanedBaseURL)/api/signals/\(encodedId)/decision") else {
             errorMessage = "ساخت آدرس ارسال تصمیم ناموفق بود."
@@ -929,7 +929,7 @@ final class SignalsViewModel: ObservableObject {
 
         if decision == "confirm", let plan {
             do {
-                try await tradeStore.register(signal: signal, plan: plan, note: note)
+                try await tradeStore.register(signal: signal, plan: plan, note: note, frozenAnalysis: frozenAnalysis)
             } catch {
                 errorMessage = String(localized: "ثبت معامله در ژورنال آنلاین تأیید نشد. دوباره تلاش کنید. \(error.localizedDescription)")
                 return false
@@ -1633,37 +1633,32 @@ struct SignalCardRow: View {
                         .foregroundStyle(.green)
                 }
             }
-            if !signal.isStrongWitness, let note = signal.confluence?.noteFa, !note.isEmpty {
-                Text(note)
-                    .font(.caption2)
-                    .foregroundStyle(signal.confluence?.status == "conflict" ? .orange : .secondary)
-                    .lineLimit(2)
+            if !signal.isStrongWitness, let confluence = signal.confluence {
+                let pairLabel = confluence.pairTicker ?? confluence.pairSymbol ?? ""
+                if confluence.status == "conflict" {
+                    Text(pairLabel.isEmpty ? "⚠️ خلاف جهت جفت" : "⚠️ تضاد با \(pairLabel)")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                        .lineLimit(1)
+                } else if confluence.status == "waiting_ote" {
+                    Text(pairLabel.isEmpty ? "⏳ جفت در انتظار OTE" : "⏳ \(pairLabel) در انتظار OTE")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
             }
             if signal.hasStrongAlignedPair && signal.hasAlignedBitcoin {
-                VStack(alignment: .leading, spacing: 3) {
-                    Label("گواه چندگانه: بیت‌کوین هم‌جهت در OTE", systemImage: "checkmark.seal.fill")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.purple)
-                    ForEach(["TOTAL2", "TOTAL3"], id: \.self) { symbol in
-                        witnessStatus(symbol)
-                    }
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                }
+                let alignedMarkets = (signal.confluence?.marketWitnesses ?? [])
+                    .filter { $0.status == "aligned_ote" }
+                    .map { $0.symbol == "BTCUSDT" ? "BTC" : $0.symbol }
+                    .joined(separator: " · ")
+                Label(alignedMarkets.isEmpty ? "گواه چندگانه: BTC هم‌جهت" : "گواه: \(alignedMarkets)", systemImage: "checkmark.seal.fill")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.purple)
+                    .lineLimit(1)
             }
         }
         .padding(.vertical, 6)
-    }
-
-    @ViewBuilder
-    private func witnessStatus(_ symbol: String) -> some View {
-        let status = signal.confluence?.marketWitnesses?.first { $0.symbol == symbol }?.status
-        switch status {
-        case "aligned_ote": Text("\(symbol): هم‌جهت در OTE")
-        case "waiting_ote": Text("\(symbol): در انتظار OTE")
-        case "not_aligned": Text("\(symbol): تأیید نشده")
-        default: Text("\(symbol): نامشخص")
-        }
     }
 }
 
@@ -2264,30 +2259,8 @@ struct SignalDetailSheet: View {
                             .environment(\.layoutDirection, .leftToRight)
                     }
 
-                    if signal.confluence?.noteFa != nil || signal.confluence?.marketSummaryFa != nil || signal.signalReason?.summary != nil {
-                        VStack(alignment: .leading, spacing: 5) {
-                            if let note = signal.confluence?.noteFa, !note.isEmpty {
-                                Text(note)
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(
-                                        signal.isStrongWitness ? .green :
-                                        signal.confluence?.status == "conflict" ? .orange : .primary
-                                    )
-                            }
-                            if let market = signal.confluence?.marketSummaryFa, !market.isEmpty {
-                                Text(market)
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                            }
-                            if let reason = signal.signalReason?.summary, !reason.isEmpty {
-                                Text(reason)
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        .padding(10)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                    if let confluence = signal.confluence {
+                        witnessCompactBar(confluence)
                     }
 
                     let registeredTrade = tradeStore.trades.first { $0.signalId == signal.id }
@@ -2302,9 +2275,9 @@ struct SignalDetailSheet: View {
                     .id(signal.id)
                     if showChartComparison, let pair = pairedSymbol {
                         PairedSignalChartSheet(baseURL: vm.cleanedBaseURL, pair: pair, timeframe: signal.timeframe,
-                                               mainDirection: signal.direction, witness: pairedAnalysis, compact: true,
+                                               mainDirection: signal.direction, witness: pairedAnalysis,
+                                               signals: vm.signals, compact: true,
                                                synchronizedVisibleBars: $comparisonVisibleBars)
-                            .chartContent
                     }
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack {
@@ -2442,7 +2415,8 @@ struct SignalDetailSheet: View {
             .sheet(isPresented: $showPairedChart) {
                 if let pair = pairedSymbol {
                     PairedSignalChartSheet(baseURL: vm.cleanedBaseURL, pair: pair, timeframe: signal.timeframe,
-                                           mainDirection: signal.direction, witness: pairedAnalysis)
+                                           mainDirection: signal.direction, witness: pairedAnalysis,
+                                           signals: vm.signals)
                         .presentationDragIndicator(.visible)
                 }
             }
@@ -2554,13 +2528,67 @@ struct SignalDetailSheet: View {
             let risk = freshPlan.riskPercent.formatted(.number.precision(.fractionLength(2)))
             let reward = freshPlan.rewardPercent.formatted(.number.precision(.fractionLength(2)))
             let summary = "Entry: \(format(freshPlan.entryPrice)) | SL: \(format(freshPlan.stopLoss)) (-\(risk)%) | TP: \(format(freshPlan.takeProfit)) (+\(reward)%) | R:R 1:\(freshPlan.rrRatio)"
-            if await vm.submitDecision(for: signal, decision: "confirm", note: summary, plan: freshPlan) {
+            let frozenAnalysis = await SignalAnalysisService.cachedLive(baseURL: vm.cleanedBaseURL, signalID: signal.id, wide: false)
+            if await vm.submitDecision(for: signal, decision: "confirm", note: summary, plan: freshPlan, frozenAnalysis: frozenAnalysis) {
                 if hasNext { next() }
             } else {
                 confirmError = vm.errorMessage ?? "ثبت معامله ناموفق بود."
             }
         } catch {
             confirmError = error.localizedDescription
+        }
+    }
+
+    @ViewBuilder
+    private func witnessCompactBar(_ confluence: SignalConfluence) -> some View {
+        let pairLabel = confluence.pairTicker ?? confluence.pairSymbol ?? ""
+        let pairText: String? = switch confluence.status {
+        case "strong_ote":
+            pairLabel.isEmpty ? "🔥 گواه جفت همسو" : "🔥 \(pairLabel): در OTE"
+        case "conflict":
+            pairLabel.isEmpty ? "⚠️ تضاد جفت" : "⚠️ \(pairLabel): خلاف جهت"
+        case "waiting_ote":
+            pairLabel.isEmpty ? "⏳ جفت در انتظار" : "⏳ \(pairLabel): در انتظار"
+        default:
+            pairLabel.isEmpty ? nil : "\(pairLabel): بدون OTE"
+        }
+        let pairColor: Color = switch confluence.status {
+        case "strong_ote": .green
+        case "conflict": .orange
+        default: .secondary
+        }
+        let total = confluence.totalLeaders ?? 0
+        let aligned = confluence.alignedLeaders ?? 0
+        let alignedNames = (confluence.marketWitnesses ?? [])
+            .filter { $0.status == "aligned_ote" }
+            .map { $0.symbol == "BTCUSDT" ? "BTC" : $0.symbol }
+            .joined(separator: " · ")
+
+        if pairText != nil || total > 0 {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    if let pairText {
+                        Text(pairText)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(pairColor)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(pairColor.opacity(0.12), in: Capsule())
+                    }
+                    if total > 0 {
+                        let marketText = aligned > 0
+                            ? (alignedNames.isEmpty ? "✅ بازار \(aligned)/\(total)" : "✅ \(alignedNames) (\(aligned)/\(total))")
+                            : "بازار \(aligned)/\(total) OTE"
+                        let marketColor: Color = aligned > 0 ? .green : .secondary
+                        Text(marketText)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(marketColor)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(marketColor.opacity(0.12), in: Capsule())
+                    }
+                }
+            }
         }
     }
 
@@ -2664,21 +2692,82 @@ private struct PairedSignalChartSheet: View {
     let timeframe: String
     let mainDirection: String
     let witness: AnalysisWitness?
+    var signals: [OteSignal] = []
     var compact = false
     var synchronizedVisibleBars: Binding<Double>? = nil
     @Environment(\.dismiss) private var dismiss
 
+    @State private var selectedTimeframe: String
+    @State private var loadedPairAnalysis: SignalAnalysisResponse?
+
+    private let timeframes: [(id: String, label: String)] = [
+        ("5m", "5m"), ("15m", "15m"), ("30m", "30m"), ("4h", "4H"), ("1d", "1D")
+    ]
+
+    init(
+        baseURL: String,
+        pair: String,
+        timeframe: String,
+        mainDirection: String,
+        witness: AnalysisWitness?,
+        signals: [OteSignal] = [],
+        compact: Bool = false,
+        synchronizedVisibleBars: Binding<Double>? = nil
+    ) {
+        self.baseURL = baseURL
+        self.pair = pair
+        self.timeframe = timeframe
+        self.mainDirection = mainDirection
+        self.witness = witness
+        self.signals = signals
+        self.compact = compact
+        self.synchronizedVisibleBars = synchronizedVisibleBars
+        _selectedTimeframe = State(initialValue: timeframe)
+    }
+
+    private var activeInterval: String {
+        compact ? timeframe : selectedTimeframe
+    }
+
+    private func activePairSignal(for tf: String) -> OteSignal? {
+        signals.first {
+            $0.symbol.uppercased() == pair.uppercased() && $0.timeframe == tf && $0.decision != "reject"
+        }
+    }
+
     private var verifiedGeometry: AnalysisGeometry? {
-        guard let witness, witness.status == "in_ote", witness.identificationStatus == "exact",
-              witness.symbol?.uppercased() == pair, witness.timeframe == timeframe,
-              let stableID = witness.stableZoneId, !stableID.isEmpty,
-              let geometry = witness.geometry, geometry.oteZone?.stableZoneId == stableID else { return nil }
+        guard activeInterval == timeframe,
+              let witness,
+              witness.symbol?.uppercased() == pair.uppercased(),
+              witness.timeframe == timeframe,
+              ["in_ote", "waiting_ote"].contains(witness.status),
+              let geometry = witness.geometry,
+              geometry.oteZone != nil || geometry.wave != nil else { return nil }
+        if witness.status == "in_ote",
+           let stableID = witness.stableZoneId, !stableID.isEmpty,
+           let zoneID = geometry.oteZone?.stableZoneId, zoneID != stableID {
+            return nil
+        }
         return geometry
     }
 
+    private var resolvedGeometry: AnalysisGeometry? {
+        if let verifiedGeometry { return verifiedGeometry }
+        if let loadedPairAnalysis,
+           loadedPairAnalysis.signal.symbol.uppercased() == pair.uppercased(),
+           loadedPairAnalysis.signal.timeframe == activeInterval {
+            return loadedPairAnalysis.signal.geometry
+        }
+        return nil
+    }
+
     private var pendingOverlay: ChartOverlay? {
-        guard let witness, witness.status == "waiting_ote",
-              witness.symbol?.uppercased() == pair, witness.timeframe == timeframe,
+        if let signal = activePairSignal(for: activeInterval) {
+            return signal.chartOverlay
+        }
+        guard activeInterval == timeframe,
+              let witness, witness.status == "waiting_ote",
+              witness.symbol?.uppercased() == pair.uppercased(), witness.timeframe == timeframe,
               let pending = witness.pendingOte,
               let first = pending.fib618, let second = pending.fib786,
               first.isFinite, second.isFinite, first > 0, second > 0, first != second,
@@ -2687,50 +2776,122 @@ private struct PairedSignalChartSheet: View {
                             fib618: first, fib786: second, isBuy: direction == "bullish")
     }
 
-    var chartContent: some View {
-        VStack(alignment: .leading, spacing: 12) {
+    private var chartContent: some View {
+        let matchedSignal = activePairSignal(for: activeInterval)
+        let geometry = resolvedGeometry
+        let isBaseTf = activeInterval == timeframe
+        let headerTicker = matchedSignal?.ticker ?? (isBaseTf ? witness?.ticker : nil) ?? pair
+        let headerLabel = geometry?.oteZone?.label
+            ?? matchedSignal?.label
+            ?? (isBaseTf ? witness?.pendingOte?.label : nil)
+            ?? ""
+        let headerDirection = geometry != nil
+            ? (loadedPairAnalysis?.signal.direction ?? (isBaseTf ? witness?.actualDirection : nil) ?? matchedSignal?.direction ?? "")
+            : (matchedSignal?.direction ?? (isBaseTf ? witness?.pendingOte?.direction : nil) ?? "")
+        let priceRef = matchedSignal?.priceFormatted ?? (isBaseTf ? witness?.priceFormatted : nil)
+        let otherActiveTf = timeframes.first { $0.id != activeInterval && activePairSignal(for: $0.id) != nil }
+
+        return VStack(alignment: .leading, spacing: 10) {
+            if !compact {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(timeframes, id: \.id) { item in
+                            let hasSignal = activePairSignal(for: item.id) != nil || (item.id == timeframe && verifiedGeometry != nil)
+                            Button {
+                                selectedTimeframe = item.id
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Text(item.label)
+                                    if hasSignal {
+                                        Circle()
+                                            .fill(Color.green)
+                                            .frame(width: 6, height: 6)
+                                    }
+                                }
+                                .font(.caption.bold())
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(selectedTimeframe == item.id ? Color.accentColor : Color.secondary.opacity(0.14))
+                                .foregroundStyle(selectedTimeframe == item.id ? Color.white : Color.primary)
+                                .clipShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+
             LiveChartPanel(
-                baseURL: baseURL, symbol: pair, interval: timeframe,
-                overlay: pendingOverlay, fixedHeight: compact ? 300 : 350, analysis: verifiedGeometry,
+                baseURL: baseURL, symbol: pair, interval: activeInterval,
+                overlay: pendingOverlay, fixedHeight: compact ? 300 : 350, analysis: geometry,
+                signal: matchedSignal,
                 customServerHeader: ServerTradeChartHeader(
-                    ticker: witness?.ticker ?? pair, timeframe: timeframe,
-                    priceReference: witness?.priceFormatted,
-                    label: verifiedGeometry?.oteZone?.label ?? "",
-                    direction: verifiedGeometry != nil ? (witness?.actualDirection ?? "") : "",
-                    analysis: verifiedGeometry
+                    ticker: headerTicker, timeframe: activeInterval,
+                    priceReference: priceRef,
+                    label: headerLabel,
+                    direction: headerDirection,
+                    analysis: geometry
                 ),
                 comparisonVisibleBars: compact ? 180 : nil,
                 synchronizedVisibleBars: synchronizedVisibleBars
             )
-            if verifiedGeometry != nil, let direction = witness?.actualDirection,
-               ["bullish", "bearish"].contains(direction),
+            .id("\(pair)|\(activeInterval)")
+
+            if geometry != nil,
+               ["bullish", "bearish"].contains(headerDirection),
                ["bullish", "bearish"].contains(mainDirection) {
-                Text(direction == mainDirection ? "جهت دو تحلیل همسو است" : "جهت دو تحلیل مخالف است")
-                    .font(.subheadline.weight(.semibold))
+                Text(headerDirection == mainDirection ? "✅ جهت با سیگنال اصلی هم‌سو است" : "⚠️ جهت خلاف سیگنال اصلی است")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(headerDirection == mainDirection ? .green : .orange)
+            } else if geometry == nil {
+                HStack(spacing: 8) {
+                    Text(pendingOverlay != nil
+                         ? "⏳ در انتظار OTE — خطوط کامل موج از سرور برای وضعیت انتظار ارسال نشده است"
+                         : "روی تایم‌فریم \(activeInterval) تحلیل فعالی ثبت نشده است")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    if !compact, let otherActiveTf {
+                        Button("نمایش \(otherActiveTf.label)") {
+                            selectedTimeframe = otherActiveTf.id
+                        }
+                        .font(.caption.bold())
+                        .buttonStyle(.bordered)
+                    }
+                }
             }
-            if verifiedGeometry == nil {
-                if pendingOverlay != nil {
-                    Text("فقط سطوح ناحیهٔ در انتظار که سرور فرستاده نمایش داده می‌شود؛ خطوط کامل تحلیل دریافت نشده است.")
-                        .font(.caption).foregroundStyle(.secondary)
-                } else {
-                    Text("کندل‌ها نمایش داده می‌شوند؛ تحلیل ساختار جفت مقابل از سرور دریافت نشده است.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                if let reason = witness?.reasonFa {
-                    Text(reason).font(.caption).foregroundStyle(.secondary)
-                }
+        }
+        .task(id: "\(baseURL)|\(pair)|\(activeInterval)|\(matchedSignal?.id ?? "")") {
+            if verifiedGeometry != nil {
+                loadedPairAnalysis = nil
+                return
+            }
+            guard let target = activePairSignal(for: activeInterval) else {
+                loadedPairAnalysis = nil
+                return
+            }
+            if let cached = await SignalAnalysisService.cachedLive(baseURL: baseURL, signalID: target.id, wide: false) {
+                loadedPairAnalysis = cached
+            }
+            if let fresh = try? await SignalAnalysisService.loadLive(
+                baseURL: baseURL, signalID: target.id, symbol: target.symbol, timeframe: target.timeframe, wide: false
+            ), !Task.isCancelled {
+                loadedPairAnalysis = fresh
             }
         }
     }
 
     var body: some View {
-        NavigationStack {
-            ScrollView { chartContent.padding() }
-                .navigationTitle(witness?.ticker ?? pair)
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("بستن") { dismiss() } } }
+        if compact {
+            chartContent
+        } else {
+            NavigationStack {
+                ScrollView { chartContent.padding() }
+                    .navigationTitle(witness?.ticker ?? pair)
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("بستن") { dismiss() } } }
+            }
+            .environment(\.layoutDirection, .rightToLeft)
         }
-        .environment(\.layoutDirection, .rightToLeft)
     }
 }
 

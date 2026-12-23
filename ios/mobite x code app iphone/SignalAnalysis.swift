@@ -1,7 +1,7 @@
 import SwiftUI
 
 // All chart coordinates in this API are Unix seconds; metadata timestamps are milliseconds.
-nonisolated struct SignalAnalysisResponse: Decodable {
+nonisolated struct SignalAnalysisResponse: Codable {
     let ok: Bool
     let schemaVersion: String
     let timestampUnit: String
@@ -10,14 +10,42 @@ nonisolated struct SignalAnalysisResponse: Decodable {
     let confirmedAtMs: Double?
     let signal: AnalysisSignal
     let witness: AnalysisWitness?
+
+    func trimmedForForwardSnapshot(confirmedAtMs: Double = Date().timeIntervalSince1970 * 1000) -> SignalAnalysisResponse {
+        let compactWitness = witness.map {
+            AnalysisWitness(
+                status: $0.status,
+                identificationStatus: $0.identificationStatus,
+                symbol: $0.symbol,
+                ticker: $0.ticker,
+                timeframe: $0.timeframe,
+                priceFormatted: $0.priceFormatted,
+                actualDirection: $0.actualDirection,
+                stableZoneId: $0.stableZoneId,
+                reasonFa: $0.reasonFa,
+                pendingOte: nil,
+                geometry: nil
+            )
+        }
+        return SignalAnalysisResponse(
+            ok: ok,
+            schemaVersion: schemaVersion,
+            timestampUnit: timestampUnit,
+            source: source,
+            isFrozenSnapshot: true,
+            confirmedAtMs: confirmedAtMs,
+            signal: signal,
+            witness: compactWitness
+        )
+    }
 }
 
-nonisolated struct AnalysisConfluence: Decodable {
+nonisolated struct AnalysisConfluence: Codable {
     let marketSummaryFa: String?
     let noteFa: String?
 }
 
-nonisolated struct AnalysisSignal: Decodable {
+nonisolated struct AnalysisSignal: Codable {
     let confluenceSummary: AnalysisConfluence?
     let signalId: String
     let stableZoneId: String?
@@ -32,7 +60,7 @@ nonisolated struct AnalysisSignal: Decodable {
     let geometry: AnalysisGeometry?
 }
 
-nonisolated struct AnalysisWitness: Decodable {
+nonisolated struct AnalysisWitness: Codable {
     let status: String
     let identificationStatus: String?
     let symbol: String?
@@ -46,14 +74,14 @@ nonisolated struct AnalysisWitness: Decodable {
     let geometry: AnalysisGeometry?
 }
 
-nonisolated struct PendingOteAnalysis: Decodable {
+nonisolated struct PendingOteAnalysis: Codable {
     let label: String?
     let direction: String?
     let fib618: Double?
     let fib786: Double?
 }
 
-nonisolated struct AnalysisGeometry: Decodable {
+nonisolated struct AnalysisGeometry: Codable {
     let viewport: AnalysisViewport?
     let wave: AnalysisWave?
     let oteZone: AnalysisZone?
@@ -67,14 +95,14 @@ nonisolated struct AnalysisGeometry: Decodable {
     let powerComparison: AnalysisPower?
 }
 
-nonisolated struct AnalysisPower: Decodable {
+nonisolated struct AnalysisPower: Codable {
     let impulsePower: Double?
     let pullbackPower: Double?
     let powerRatio: Double?
     let grade: String?
 }
 
-nonisolated struct AnalysisViewport: Decodable {
+nonisolated struct AnalysisViewport: Codable {
     let fromTime: Double
     let toTime: Double
     let visibleBarCount: Int?
@@ -84,27 +112,27 @@ nonisolated struct AnalysisViewport: Decodable {
     let paddedMaxPrice: Double?
     let yPaddingRatio: Double?
 }
-nonisolated struct AnalysisLiveCandle: Decodable {
+nonisolated struct AnalysisLiveCandle: Codable {
     let time: Double
     let close: Double?
     let retracementPct: Double?
     let touchLevelCode: String?
 }
-nonisolated struct AnalysisAnchor: Decodable {
+nonisolated struct AnalysisAnchor: Codable {
     let time: Double
     let price: Double
     let badgeText: String?
 }
-nonisolated struct AnalysisWave: Decodable {
+nonisolated struct AnalysisWave: Codable {
     let origin: AnalysisAnchor
     let extreme: AnalysisAnchor
     let impulseGuideStyle: AnalysisGuideStyle?
 }
-nonisolated struct AnalysisGuideStyle: Decodable {
+nonisolated struct AnalysisGuideStyle: Codable {
     let dashed: Bool?
     let colorHex: String?
 }
-nonisolated struct AnalysisZone: Decodable {
+nonisolated struct AnalysisZone: Codable {
     let stableZoneId: String?
     let label: String?
     let direction: String?
@@ -118,18 +146,18 @@ nonisolated struct AnalysisZone: Decodable {
     let levels: [AnalysisLevel]?
     let colors: AnalysisColors?
 }
-nonisolated struct AnalysisLevel: Decodable {
+nonisolated struct AnalysisLevel: Codable {
     let tag: String
     let price: Double
     let isHitLevel: Bool?
     let lineStyle: String?
 }
-nonisolated struct AnalysisColors: Decodable {
+nonisolated struct AnalysisColors: Codable {
     let line: String?
     let fillHex: String?
     let text: String?
 }
-nonisolated struct AnalysisBreak: Decodable {
+nonisolated struct AnalysisBreak: Codable {
     let id: String
     let shortLabel: String?
     let badgeText: String?
@@ -141,14 +169,14 @@ nonisolated struct AnalysisBreak: Decodable {
     let colorHex: String?
     let drawLayer: String?
 }
-nonisolated struct AnalysisPivot: Decodable {
+nonisolated struct AnalysisPivot: Codable {
     let time: Double
     let price: Double
     let label: String?
     let type: String?
     let colorHex: String?
 }
-nonisolated struct AnalysisLeg: Decodable {
+nonisolated struct AnalysisLeg: Codable {
     let startTime: Double
     let endTime: Double
     let startPrice: Double
@@ -158,11 +186,11 @@ nonisolated struct AnalysisLeg: Decodable {
     let isSignalPullback: Bool?
     let colorHex: String?
 }
-nonisolated struct AnalysisCallouts: Decodable {
+nonisolated struct AnalysisCallouts: Codable {
     let impulse: AnalysisCallout?
     let pullback: AnalysisCallout?
 }
-nonisolated struct AnalysisCallout: Decodable {
+nonisolated struct AnalysisCallout: Codable {
     let label: String
     let startTime: Double
     let endTime: Double
@@ -172,13 +200,13 @@ nonisolated struct AnalysisCallout: Decodable {
     let bgHex: String?
     let borderHex: String?
 }
-nonisolated struct AnalysisRules: Decodable {
+nonisolated struct AnalysisRules: Codable {
     let showMidLevel705: Bool?
     let hideWaveLegPowerWhenCalloutPresent: Bool?
     let liveCandleHighlightColorHex: String?
     let palette: AnalysisPalette?
 }
-nonisolated struct AnalysisPalette: Decodable {
+nonisolated struct AnalysisPalette: Codable {
     let text: String?
     let line: String?
     let fillHex: String?
@@ -347,12 +375,50 @@ enum SignalAnalysisService {
         throw lastError
     }
 
-    /// Analysis frozen by the server when the signal was confirmed. Frozen data never changes,
-    /// so a validated copy is kept in the caches directory in case the server later drops it.
+    private actor FrozenMemoryCache {
+        private var entries: [String: SignalAnalysisResponse] = [:]
+        private var order: [String] = []
+        private var cleanedLegacyDisk = false
+
+        func get(_ signalID: String) -> SignalAnalysisResponse? {
+            cleanupLegacyIfNeeded()
+            return entries[signalID]
+        }
+
+        func set(_ response: SignalAnalysisResponse, for signalID: String) {
+            cleanupLegacyIfNeeded()
+            entries[signalID] = response
+            order.removeAll { $0 == signalID }
+            order.append(signalID)
+            while order.count > 12 {
+                let oldest = order.removeFirst()
+                entries.removeValue(forKey: oldest)
+            }
+        }
+
+        private func cleanupLegacyIfNeeded() {
+            guard !cleanedLegacyDisk else { return }
+            cleanedLegacyDisk = true
+            let caches = URL.cachesDirectory
+            try? FileManager.default.removeItem(at: caches.appending(path: "FrozenAnalysis", directoryHint: .isDirectory))
+            try? FileManager.default.removeItem(at: caches.appending(path: "TradeOutcomeCandles", directoryHint: .isDirectory))
+        }
+    }
+
+    private static let frozenCache = FrozenMemoryCache()
+
+    static func cachedFrozen(signalID: String) async -> SignalAnalysisResponse? {
+        await frozenCache.get(signalID)
+    }
+
+    static func storeFrozenInMemory(_ response: SignalAnalysisResponse, signalID: String) async {
+        await frozenCache.set(response, for: signalID)
+    }
+
+    /// Analysis frozen for an open forward trade; kept in RAM only (zero persistent disk bloat).
     static func loadFrozen(baseURL: String, signalID: String) async throws -> SignalAnalysisResponse {
-        if let data = try? Data(contentsOf: cacheFile(for: signalID)),
-           let cached = validatedFrozen(data, signalID: signalID) {
-            return cached
+        if let hit = await frozenCache.get(signalID) {
+            return hit
         }
         guard var components = URLComponents(string: baseURL),
               let encodedID = signalID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))) else {
@@ -365,14 +431,12 @@ enum SignalAnalysisService {
         var request = URLRequest(url: url)
         request.timeoutInterval = 15
         request.cachePolicy = .reloadIgnoringLocalCacheData
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
               let result = validatedFrozen(data, signalID: signalID) else {
             throw AnalysisError.unavailable
         }
-        let file = cacheFile(for: signalID)
-        try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? data.write(to: file, options: .atomic)
+        await frozenCache.set(result, for: signalID)
         return result
     }
 
@@ -382,12 +446,6 @@ enum SignalAnalysisService {
               result.isFrozenSnapshot == true, result.signal.signalId == signalID,
               result.signal.status == "available", result.signal.geometry != nil else { return nil }
         return result
-    }
-
-    private static func cacheFile(for signalID: String) -> URL {
-        let name = signalID.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "signal"
-        return URL.cachesDirectory.appending(path: "FrozenAnalysis", directoryHint: .isDirectory)
-            .appending(path: name + ".json")
     }
 
     enum AnalysisError: LocalizedError, Equatable {

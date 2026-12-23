@@ -191,6 +191,49 @@ private struct ForwardAlertsResponse: Decodable {
     let error: String?
 }
 
+private struct ForwardCreatePayload: Encodable {
+    let signalId: String
+    let symbol: String
+    let ticker: String
+    let timeframe: String
+    let tfLabel: String
+    let label: String
+    let direction: String
+    let entryPrice: Double
+    let originPivotPrice: Double
+    let stopLoss: Double
+    let takeProfit: Double
+    let rrRatio: Double
+    let priceReference: String?
+    let confirmedAt: Int64
+    let note: String?
+    let frozenAnalysis: SignalAnalysisResponse?
+
+    init(snapshot: ForwardSnapshot, frozenAnalysis: SignalAnalysisResponse?) {
+        signalId = snapshot.signalId
+        symbol = snapshot.symbol
+        ticker = snapshot.ticker
+        timeframe = snapshot.timeframe
+        tfLabel = snapshot.tfLabel
+        label = snapshot.label
+        direction = snapshot.direction
+        entryPrice = snapshot.entryPrice
+        originPivotPrice = snapshot.originPivotPrice
+        stopLoss = snapshot.stopLoss
+        takeProfit = snapshot.takeProfit
+        rrRatio = snapshot.rrRatio
+        priceReference = snapshot.priceReference
+        confirmedAt = snapshot.confirmedAt
+        note = snapshot.note
+        self.frozenAnalysis = frozenAnalysis
+    }
+}
+
+private struct ForwardAnalysisResponse: Decodable {
+    let ok: Bool
+    let analysis: SignalAnalysisResponse?
+}
+
 enum ForwardServerClient {
     private static let session = URLSession(configuration: .ephemeral)
 
@@ -233,12 +276,36 @@ enum ForwardServerClient {
         return items.compactMap(\.value)
     }
 
-    static func create(baseURL: String, token: String, trade: ConfirmedTrade, note: String?) async throws -> ForwardServerTrade {
+    static func create(baseURL: String, token: String, trade: ConfirmedTrade, note: String?, frozenAnalysis: SignalAnalysisResponse? = nil) async throws -> ForwardServerTrade {
         var request = try request(baseURL: baseURL, token: token, method: "POST")
-        request.httpBody = try JSONEncoder().encode(ForwardSnapshot(trade: trade, note: note))
+        let snapshot = ForwardSnapshot(trade: trade, note: note)
+        request.httpBody = try JSONEncoder().encode(ForwardCreatePayload(snapshot: snapshot, frozenAnalysis: frozenAnalysis))
         let response = try await send(request)
         guard let trade = response.trade else { throw ServerError.invalidResponse }
         return trade
+    }
+
+    static func fetchFrozenAnalysis(signalID: String, token: String) async throws -> SignalAnalysisResponse? {
+        try validateBaseURL(ForwardServerAddress.cloud)
+        guard var components = URLComponents(string: ForwardServerAddress.cloud + "/api/forward/analysis") else {
+            throw ServerError.invalidURL
+        }
+        components.queryItems = [URLQueryItem(name: "signalId", value: signalID)]
+        guard let url = components.url else { throw ServerError.invalidURL }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 12
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        req.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+        let (data, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse else { throw ServerError.invalidResponse }
+        if http.statusCode == 404 || http.statusCode == 405 { return nil }
+        if http.statusCode == 401 { throw ServerError.unauthorized }
+        if http.statusCode == 403 { throw ServerError.forbidden }
+        guard (200...299).contains(http.statusCode),
+              let decoded = try? JSONDecoder().decode(ForwardAnalysisResponse.self, from: data),
+              decoded.ok else { return nil }
+        return decoded.analysis
     }
 
     static func delete(signalID: String, token: String) async throws {

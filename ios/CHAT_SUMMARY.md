@@ -5,43 +5,47 @@
 
 ## ۱. وضعیت فعلی سرویس‌ها و معماری
 - **کد اپ آیفون:** `ios/mobite x code app iphone/` — بیلد Xcode در آخرین بررسی با **۰ خطا و ۰ هشدار** موفق بود.
+- **تست‌های سمت سرور ژورنال (`ForwardServer`):** اجرای `/opt/homebrew/bin/node --test ForwardServer/*.test.mjs` با **۳۰/۳۰ تست پاس** موفق بود.
 - **سرور تحلیل و کندل (AI Studio):** `https://remix-remix-structura-6724.ai.studio`
   - **نکته مهم معماری:** پروژه **AI Studio** روی فضای ابری خودش فایل `server.ts` مستقل خودش را اجرا می‌کند و به فایل `server.ts` محلیِ داخل مک شما متصل نیست. هر تغییری در AI Studio فقط پس از زدن دکمه **Publish** روی دامنه عمومی فعال می‌شود.
 - **سرور ژورنال فوروارد تست و اعلان‌ها (Supabase):** `https://mjrubxmysidzcmbvawys.supabase.co/functions/v1/forward-journal`
-  - کد و تست‌های مربوطه در `ios/ForwardServer/cloud-journal.mjs` و `ios/ForwardServer/cloud-journal.test.mjs` نگهداری می‌شوند.
+  - کد و تست‌های مربوطه در `ios/ForwardServer/cloud-journal.mjs`، `ios/ForwardServer/trade-evaluator.mjs` و `ios/supabase/functions/forward-journal/index.ts` نگهداری می‌شوند.
+  - **نکته مهم دیپلوی:** پس از تغییرات جدید در `cloud-journal.mjs` و `trade-evaluator.mjs`، لازم است Edge Function با دستور `supabase functions deploy forward-journal --project-ref mjrubxmysidzcmbvawys --no-verify-jwt` روی Supabase دیپلوی شود.
 
 ## ۲. کارهای انجام‌شده در این گفت‌وگو
 
-### الف) تب «اعلان‌ها» (تاریخچه اعلان‌های تلگرام)
-- اضافه شدن بخش **اعلان‌ها** در صفحه سیگنال‌ها (`ContentView.swift`) و مدل [`TelegramSignalAlert`](file:///Users/mojtabaghn/Documents/mobite%20x%20code%20app%20iphone/xcoodok/ios/mobite%20x%20code%20app%20iphone/mobite%20x%20code%20app%20iphone/ForwardServerClient.swift) همراه با نمایش زمان شمسی، حالت ارتقایافته (`Multi-Witness`) و جزئیات سیگنال.
-- اضافه شدن endpoint `GET /api/forward/alerts` در `ios/ForwardServer/cloud-journal.mjs` برای خواندن آخرین ۱۰۰ اعلان از جدول `signal_market_alerts` و پاس شدن تست‌های `node --test ForwardServer/cloud-journal.test.mjs` (۲/۲ موفق).
+### الف) تب «اعلان‌ها» و فشرده‌سازی گواه (`Witness`) + چارت جفت‌سیگنال
+- اضافه شدن بخش **اعلان‌ها** در صفحه سیگنال‌ها (`ContentView.swift`) و اندپوینت `GET /api/forward/alerts` در `cloud-journal.mjs`.
+- خلاصه‌سازی نمایش گواه در کارت سیگنال و افزودن `witnessCompactBar` در `SignalDetailSheet` برای جلوگیری از اشغال فضای عمودی صفحه.
+- بهبود `PairedSignalChartSheet` برای پذیرش هندسه `waiting_ote` در صورت ارسال از سرور، افزودن نوار انتخاب تایم‌فریم با نقطه سبز سیگنال‌های فعال و برچسب دقیق وضعیت `pendingOte`.
 
 ### ب) پشتیبانی از بورس ایران (`iran_stocks`) — ۱۰ نماد روی تایم‌فریم `1d`
-- منبع داده زنده تست و تأیید شد: سرویس `BrsApi.ir` (اندپوینت `Candlestick.php` با `type=3`، کندل‌های تعدیل‌شده روزانه زیر کلید `candle_daily_adjusted`). هر ۱۰ نماد (`فولاد`, `فملی`, `شستا`, `فارس`, `شبندر`, `شپنا`, `وبملت`, `وتجارت`, `خودرو`, `خساپا`) در تست زنده پاسخ کامل دادند.
 - **سمت iOS (کامل و بیلدشده):**
   - تشخیص خودکار `isIranStock`، گروه بازار `بورس ایران` (`MarketGroup.iranStocks`) و باکس فیلتر تعاملی در خلاصه بازار (`ContentView.swift`).
   - فرمت قیمت ریالی بدون اعشار اضافه با جداکننده هزارگان (`TradeJournal.swift`، `ContentView.swift`، `LiveChartView.swift`).
   - نمایش راست‌به‌چپ نام نماد فارسی و استفاده از فونت سیستم خوانا برای عنوان نمادهای غیرانگلیسی در هدر چارت (`SignalAnalysis.swift`).
-  - افزودن منوی سریع **«بورس ایران»** در تب چارت با تنظیم خودکار تایم‌فریم `1d` و پشتیبانی از جست‌وجوی نماد فارسی در `LiveChartView.swift`.
-- **سمت AI Studio (در انتظار Publish کاربر):**
-  - کلید `BRSAPI_KEY` در Secrets سرویس AI Studio قرار داده شده و پرامپت پیاده‌سازی به AI Studio ارسال شده است. پس از **Publish** در AI Studio، دریافت سیگنال‌ها و کندل‌های `فولاد` و بقیه نمادهای بورس روی سرور زنده تست خواهد شد.
+  - افزودن منوی سریع **«بورس ایران»** در تب چارت با تنظیم خودکار تایم‌فریم `1d` و پشتیبانی از جست‌وجوی نماد فارسی (`LiveChartView.swift`).
+  - پشتیبانی کامل معاملات روزانه در چارت فوروارد تست (`ForwardTradeChartView.swift`): حذف درخواست کندل ۵ دقیقه‌ای برای نمادهای بورس ایران و بررسی/نمایش نتیجه مستقیم روی کندل `1d`.
+- **سمت ژورنال و ارزیاب (`ForwardServer`):**
+  - پذیرش نمادهای فارسی (`isValidSymbol` / `isIranStockSymbol`) در `cloud-journal.mjs` و تنظیم خودکار تایم‌فریم ارزیابی `1d` با تلرانس ۷ روزه.
+  - افزودن شاخه اختصاصی `trade.interval === '1d'` در `trade-evaluator.mjs` برای رد کردن شکاف روزهای تعطیل بورس (پنج‌شنبه/جمعه) و تطابق با ساعت باز شدن کندل تهران (`+03:30`).
+- **وضعیت فعلی AI Studio (پشتیبانی سمت سرور تحلیل):**
+  - تست زنده نشان داد AI Studio اندپوینت بورس ایران را پابلیش کرده، اما درخواست `/api/klines?symbol=فولاد&interval=1d&limit=5` با خطای `502` و پیام `BrsApi HTTP 402` مواجه می‌شود (سرویس `BrsApi.ir` کد `402 Payment Required` برمی‌گرداند؛ یعنی وضعیت اشتراک/سهمیه پنل `BrsApi.ir` برای `BRSAPI_KEY` باید بررسی شود).
 
-### ج) بهینه‌سازی سرعت، مصرف شبکه و روانی برنامه
-- **بارگذاری تنبل تصویر سرور (`chart.png`):** دانلود خودکار تصویر PNG سرور هنگام باز کردن `SignalDetailSheet` حذف شد؛ تصویر سرور فقط هنگام زدن دکمه **«تصویر سرور»** در [`FullscreenChartSheet`](file:///Users/mojtabaghn/Documents/mobite%20x%20code%20app%20iphone/xcoodok/ios/mobite%20x%20code%20app%20iphone/mobite%20x%20code%20app%20iphone/ContentView.swift) و به‌صورت تنبل دریافت می‌شود.
-- **پیش‌بارگذاری و یکی‌سازی درخواست‌ها:** پیش‌بارگذاری کندل و تحلیل ۴ سیگنال بالای لیست با اولویت `.utility` (`scheduleTopSignalPrefetch`) و جلوگیری از لغو شدن یا تکرار درخواست‌های هم‌زمان (`in-flight deduplication`) در `CandleFeed` و `SignalAnalysisService`.
-- **کاهش ۹۹٪ حجم استعلام قیمت هنگام تأیید معامله:** افزودن `limit=5` در `TradePriceService.latestPrice` (فقط ۵ کندل آخر ≈ ۲۵۰ بایت به‌جای ۱۵۰ کیلوبایت)، حذف استعلام اضافی هنگام باز کردن جزئیات سیگنال و پشتیبانی از تایم‌فریم `1d` (با بازه ۷ روزه برای روزهای تعطیل بورس).
-- **کش تقویم شمسی و شمارنده بازار:** ذخیره `persianDateStyle` به‌صورت استاتیک در `OteSignal` و `TelegramSignalAlert` و به‌روزرسانی `marketCounts` فقط هنگام تغییر لیست سیگنال‌ها.
+### ج) بهینه‌سازی سرعت، مصرف شبکه و صفر بودن اشغال حافظه آیفون
+- **بارگذاری تنبل تصویر سرور (`chart.png`):** دانلود خودکار تصویر PNG سرور هنگام باز کردن `SignalDetailSheet` حذف شد؛ تصویر سرور فقط هنگام زدن دکمه **«تصویر سرور»** در `FullscreenChartSheet` دریافت می‌شود.
+- **پیش‌بارگذاری و یکی‌سازی درخواست‌ها:** پیش‌بارگذاری کندل و تحلیل ۴ سیگنال بالای لیست و جلوگیری از تکرار درخواست‌های هم‌زمان (`in-flight deduplication`).
+- **کاهش ۹۹٪ حجم استعلام قیمت هنگام تأیید معامله:** استفاده از `limit=5` در `TradePriceService.latestPrice` (فقط ۵ کندل آخر) و کش کردن `persianDateStyle` و `marketCounts`.
+- **تحلیل فریز شده با پاک‌سازی خودکار در سرور و صفر اشغال دیسک روی آیفون:**
+  - هنگام تأیید معامله (`TradeStore.register` / `ForwardServerClient.create`)، نسخهٔ سبک‌سازی‌شدهٔ `SignalAnalysisResponse` (`trimmedForForwardSnapshot`) فقط به Supabase فرستاده می‌شود.
+  - `GET /api/forward/trades` همچنان بدون `frozenAnalysis` ارسال می‌شود تا شروع اپ و همگام‌سازی ۳۰ ثانیه‌ای سریع بمانند (`stripFrozenAnalysis`).
+  - هنگام باز کردن معامله باز در `ForwardTradeChartView`، اگر تحلیل در RAM نباشد از `GET /api/forward/analysis?signalId=...` گرفته می‌شود.
+  - به محض رسیدن معامله به `target` یا `stop` (یا انقضای ۱۴ روز)، `cloud-journal.mjs` فیلد `frozenAnalysis` را خودکار از دیتابیس Supabase پاک می‌کند.
+  - روی آیفون هیچ فایل تحلیل یا کندل نتیجه‌ای روی دیسک ذخیره نمی‌شود (`FrozenMemoryCache` فقط در RAM با سقف ۱۲ مورد)، و پوشه‌های کش قدیمی (`FrozenAnalysis` و `TradeOutcomeCandles`) هنگام اجرا حذف می‌شوند.
+  - بخش `تصویر تحلیل سرور` در `ForwardTradeChartView` فقط برای معاملات باز به‌صورت تنبل باز می‌شود و در صورت خروج سیگنال از لیست فعال سرور (`404`) خودکار مخفی می‌گردد.
 
-## ۳. مشکل باز و راه‌حل پیشنهادی: خطای «از لیست فعال OTE سرور خارج شده» در فوروارد تست
-- **علت مشکل:**
-  - وقتی معامله‌ای در فوروارد تست باز می‌شود، پس از حرکت قیمت یا تشکیل پیوت جدید، سرور AI Studio آن سیگنال را از لیست فعال خود حذف می‌کند.
-  - در نتیجه در صفحه **چارت معامله (`ForwardTradeChartView`)** هم درخواست تصویر `chart.png` و هم درخواست تحلیل `mode=auto` با خطای `404` مواجه می‌شوند، در حالی که خود **چارت تعاملی بالای صفحه** از قبل روی گوشی رسم شده و تمام اطلاعات قیمت/ورود/SL/TP در دسترس است.
-- **بهترین و کم‌مصرف‌ترین راه‌حل (صفر بایت تصویر اضافه روی سرور):**
-  1. **ذخیره JSON سبک تحلیل (~۲ تا ۵ کیلوبایت) در لحظه «تأیید معامله»:** بدون ذخیره هیچ عکس PNG سنگین، همان ساختار `SignalAnalysisResponse` که در لحظه تأیید روی صفحه لود شده، هم به‌صورت دائمی روی گوشی ذخیره شود و هم به‌صورت اختیاری داخل `snapshot` موجود در جدول `forward_trades` سوپابیس بنشیند (بدون جدول جدید و بدون درخواست اضافه).
-  2. **پشتیبانی چارت تعاملی از همان JSON برای همیشه:** چارت نیتیو بالای صفحه همیشه کندل‌ها + سطوح OTE + موج + «دلیل کامل سیگنال» را برای همیشه نمایش می‌دهد؛ حتی اگر سیگنال از لیست فعال سرور خارج شود یا کاربر گوشی را عوض کند.
-  3. **جایگزینی هوشمند بخش «تصویر تحلیل سرور»:** اگر تصویر سرور `404` داد، به‌جای نمایش متن خطا، یا این بخش برای معاملات قدیمی مخفی/جمع شود یا در صورت نیاز خروجی تصویر با `ImageRenderer` از روی همان داده‌های ذخیره‌شده تولید شود (۰ بایت مصرف سرور).
-
-## ۴. گام‌های بعدی
-1. پس از اتمام و **Publish** شدن تغییرات بورس ایران در AI Studio، تست زنده اندپوینت‌ها روی `فولاد` و سایر نمادهای بورس.
-2. پیاده‌سازی راه‌حل کم‌مصرفِ ذخیره دائمی JSON تحلیل OTE هنگام تأیید معامله (گام ۳ بالا) پس از تأیید کاربر.
+## ۳. گام‌های بعدی
+1. **دیپلوی Supabase Edge Function:** اجرای دستور زیر روی مک دارای `supabase` CLI یا آپدیت کد در داشبورد Supabase تا قابلیت `frozenAnalysis`، پاک‌سازی خودکار روی TP/SL و پشتیبانی `1d` بورس ایران روی سرور ژورنال فعال شوند:
+   `supabase functions deploy forward-journal --project-ref mjrubxmysidzcmbvawys --no-verify-jwt`
+2. **بررسی پنل `BrsApi.ir` برای خطای `HTTP 402`:** بررسی وضعیت پلن/اعتبار کلید `BRSAPI_KEY` در پنل `BrsApi.ir` و سپس تست مجدد `/api/klines?symbol=فولاد&interval=1d&limit=5` و `/api/v1/signals/feed`.
 3. برای بیلد سریع و روان روی آیفون: در Xcode گزینه Build Configuration را روی **Release** قرار دهید و با کابل USB نصب کنید.

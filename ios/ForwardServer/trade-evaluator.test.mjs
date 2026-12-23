@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { CANDLE_MS, evaluateClosedCandles } from './trade-evaluator.mjs';
+import { CANDLE_MS, DAY_MS, evaluateClosedCandles } from './trade-evaluator.mjs';
 
 const start = 1_800_000_000_000;
 const base = { confirmedAt: start, direction: 'bullish', entryPrice: 100, stopLoss: 90, takeProfit: 115 };
@@ -41,4 +41,15 @@ test('a persisted cursor resumes without rescanning', () => {
 test('invalid candles and levels are rejected', () => {
   assert.throws(() => evaluateClosedCandles(base, [candle(start, 120, 100)], start + CANDLE_MS));
   assert.throws(() => evaluateClosedCandles({ ...base, stopLoss: 101 }, [], start));
+});
+
+test('daily 1d evaluation skips weekend gaps and evaluates closed trading days', () => {
+  const day0 = 1_800_000_000_000;
+  const result = evaluateClosedCandles(
+    { ...base, interval: '1d', confirmedAt: day0 + 3600_000 },
+    [candle(day0, 96, 105), candle(day0 + 3 * DAY_MS, 98, 118)],
+    day0 + 4 * DAY_MS + 1000
+  );
+  assert.equal(result.status, 'target');
+  assert.equal(result.candleAt, day0 + 3 * DAY_MS);
 });

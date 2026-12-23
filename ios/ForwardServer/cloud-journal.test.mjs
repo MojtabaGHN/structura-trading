@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createCloudJournal } from './cloud-journal.mjs';
-import { CANDLE_MS } from './trade-evaluator.mjs';
+import { CANDLE_MS, DAY_MS } from './trade-evaluator.mjs';
 
 test('one online confirmation survives retries and the scheduled worker records its outcome', async () => {
   const access = 'a'.repeat(64);
@@ -140,4 +140,74 @@ test('alerts endpoint requires access token and returns archived Telegram alerts
   assert.equal(payload.alerts[0].snapshot.price, 0.12);
   assert.equal(payload.alerts[1].promotedScanMs, 1_699_999_600_000);
   assert.equal(payload.alerts[1].snapshot.price, 2.05);
+});
+
+test('Iran stock 1d trades are accepted, keep frozen analysis only while open, and prune it on TP/SL', async () => {
+  const access = 'e'.repeat(64);
+  const scheduler = 'f'.repeat(64);
+  const projectURL = 'https://example.supabase.co';
+  const marketURL = 'https://market.example';
+  const start = 20_000 * DAY_MS;
+  let time = start + 3600_000;
+  let row;
+  const handler = createCloudJournal({
+    projectURL, secretKey: 'sb_secret_example', marketURL, now: () => time,
+    fetcher: async (url, options) => {
+      if (url.origin === marketURL) {
+        assert.equal(url.searchParams.get('symbol'), 'فولاد');
+        assert.equal(url.searchParams.get('interval'), '1d');
+        return Response.json({
+          candles: [
+            { time: start / 1000, low: 4000, high: 4300 },
+            { time: (start + 3 * DAY_MS) / 1000, low: 4100, high: 5100 },
+          ],
+        });
+      }
+      const body = options.body && JSON.parse(options.body);
+      if (url.pathname.endsWith('/authorize_forward_request')) {
+        return Response.json(body.token === (body.scheduled ? scheduler : access));
+      }
+      if (options.method === 'POST') {
+        row ??= body;
+        return new Response(null, { status: 201 });
+      }
+      if (options.method === 'PATCH') {
+        Object.assign(row, body);
+        return new Response(null, { status: 204 });
+      }
+      return Response.json(row ? [row] : []);
+    },
+  });
+  function invoke(path, method, token, body) {
+    return handler(new Request(`${projectURL}/functions/v1/forward-journal/${path}`, {
+      method,
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      body: body === undefined ? undefined : JSON.stringify(body),
+    }));
+  }
+
+  const frozenAnalysis = { ok: true, signal: { signalId: 'foolad-1' }, witness: { status: 'waiting_ote', geometry: { huge: 1 } } };
+  const trade = {
+    signalId: 'foolad-1', symbol: 'فولاد', ticker: 'فولاد', timeframe: '1d', tfLabel: '1D',
+    label: 'OTE BOS', direction: 'bullish', entryPrice: 4200, originPivotPrice: 3900,
+    stopLoss: 3900, takeProfit: 5000, rrRatio: 2.0, frozenAnalysis,
+  };
+  const created = await (await invoke('api/forward/trades', 'POST', access, trade)).json();
+  assert.equal(created.ok, true);
+  assert.equal('frozenAnalysis' in created.trade.snapshot, false);
+
+  const listed = await (await invoke('api/forward/trades', 'GET', access)).json();
+  assert.equal('frozenAnalysis' in listed.trades[0].snapshot, false);
+
+  const activeAnalysis = await (await invoke('api/forward/analysis?signalId=foolad-1', 'GET', access)).json();
+  assert.equal(activeAnalysis.analysis.isFrozenSnapshot, true);
+  assert.equal('geometry' in activeAnalysis.analysis.witness, false);
+
+  time = start + 4 * DAY_MS + 1000;
+  assert.equal((await invoke('monitor', 'POST', scheduler)).status, 200);
+  assert.equal(row.status, 'target');
+  assert.equal('frozenAnalysis' in row.snapshot, false);
+
+  const closedAnalysis = await (await invoke('api/forward/analysis?signalId=foolad-1', 'GET', access)).json();
+  assert.equal(closedAnalysis.analysis, null);
 });
