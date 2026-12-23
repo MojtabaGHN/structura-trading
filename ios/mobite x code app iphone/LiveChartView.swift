@@ -873,8 +873,12 @@ struct CandleChartCanvas: View {
     @State private var dragBase: Double?
     @State private var priceScale: Double = 1
     @State private var priceScaleBase: Double?
+    @State private var priceOffset: Double = 0
+    @State private var priceOffsetBase: Double?
+    @State private var dragSpanBase: Double?
     @State private var timeScaleBase: Double?
     @State private var activeDrag: ChartDragMode?
+    @State private var longPressCrosshairActive = false
     @State private var crosshairEnabled = false
     @State private var crosshairLocation: CGPoint?
 
@@ -960,6 +964,7 @@ struct CandleChartCanvas: View {
                     .onChanged { value in
                         switch value {
                         case .second(true, let drag):
+                            longPressCrosshairActive = true
                             if let drag {
                                 let local = frame.local(drag.location)
                                 crosshairLocation = CGPoint(
@@ -972,18 +977,19 @@ struct CandleChartCanvas: View {
                         }
                     }
                     .onEnded { _ in
+                        longPressCrosshairActive = false
                         if !crosshairEnabled {
                             crosshairLocation = nil
                         }
                     }
             )
-            .gesture(
+            .highPriorityGesture(
                 DragGesture(minimumDistance: selectedTool == .pan && !crosshairEnabled ? 4 : 0)
                     .onChanged { value in
-                        let mode = activeDrag ?? dragMode(at: value.startLocation, frame: frame)
-                        if activeDrag == nil {
-                            if drawingContext != nil, mode == .pan,
-                               abs(value.translation.height) > abs(value.translation.width) { return }
+                        let mode: ChartDragMode = longPressCrosshairActive
+                            ? .crosshair
+                            : (activeDrag ?? dragMode(at: value.startLocation, frame: frame))
+                        if activeDrag == nil && !longPressCrosshairActive {
                             activeDrag = mode
                         }
                         switch mode {
@@ -1012,19 +1018,35 @@ struct CandleChartCanvas: View {
                             let step = max(0.1, frame.plotSize.width * frame.scale / CGFloat(slots))
                             let proposed = base + Double(value.translation.width / step)
                             moveViewport(to: proposed)
+
+                            let span = dragSpanBase ?? max((layout?.hi ?? 1) - (layout?.lo ?? 0), 1e-12)
+                            dragSpanBase = span
+                            let plotScreenHeight = max(1.0, Double(frame.plotSize.height * frame.scale))
+                            let baseY = priceOffsetBase ?? priceOffset
+                            priceOffsetBase = baseY
+                            let deltaPrice = Double(value.translation.height) / plotScreenHeight * span
+                            priceOffset = min(max(baseY + deltaPrice, -span * 4), span * 4)
                         case .drawing, .ignored:
                             break
                         }
                     }
                     .onEnded { value in
-                        let mode = activeDrag ?? dragMode(at: value.startLocation, frame: frame)
+                        let mode: ChartDragMode = longPressCrosshairActive
+                            ? .crosshair
+                            : (activeDrag ?? dragMode(at: value.startLocation, frame: frame))
                         if mode == .drawing, let layout {
                             addAnchor(at: frame.local(value.location), plot: frame.plotSize, layout: layout)
                         }
                         activeDrag = nil
                         dragBase = nil
+                        priceOffsetBase = nil
+                        dragSpanBase = nil
                         priceScaleBase = nil
                         timeScaleBase = nil
+                        if longPressCrosshairActive {
+                            longPressCrosshairActive = false
+                            if !crosshairEnabled { crosshairLocation = nil }
+                        }
                     }
             )
             .simultaneousGesture(
@@ -1160,8 +1182,11 @@ struct CandleChartCanvas: View {
             if serverStyle {
                 zoomButton("arrow.counterclockwise", title: "بازنشانی نمای چارت") { resetViewport() }
             } else {
-                if abs(priceScale - 1) > 0.01 {
-                    zoomButton("arrow.up.left.and.arrow.down.right", title: "بازنشانی محور قیمت") { priceScale = 1 }
+                if abs(priceScale - 1) > 0.01 || abs(priceOffset) > 1e-12 {
+                    zoomButton("arrow.up.left.and.arrow.down.right", title: "بازنشانی محور قیمت") {
+                        priceScale = 1
+                        priceOffset = 0
+                    }
                 }
                 if abs(scrollBack) > 0.5 {
                     zoomButton("forward.end.fill", title: "آخرین کندل") { scrollBack = 0 }
@@ -1229,6 +1254,7 @@ struct CandleChartCanvas: View {
         let count = wideServerViewport && viewport?.zoom != "out" ? max(220, usualCount * 2) : usualCount
         visibleCount = Double(min(1500, max(15, count)))
         priceScale = 1
+        priceOffset = 0
         scrollBack = 0
         if let snapshotEndTime, let index = chartCandles.lastIndex(where: { $0.time <= snapshotEndTime }) {
             scrollBack = Double(chartCandles.count - index - 1)
@@ -1467,8 +1493,8 @@ struct CandleChartCanvas: View {
             let midpoint = (lo + hi) / 2
             let serverPadding = min(0.5, max(0, viewport?.yPaddingRatio ?? 0.12))
             let halfRange = range * (serverStyle ? 0.5 + serverPadding : 0.56) * priceScale
-            lo = midpoint - halfRange
-            hi = midpoint + halfRange
+            lo = midpoint - halfRange + priceOffset
+            hi = midpoint + halfRange + priceOffset
         }
 
         var labels: [ChartTimeLabel] = []

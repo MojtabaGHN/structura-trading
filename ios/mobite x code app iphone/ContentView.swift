@@ -1237,13 +1237,48 @@ struct SignalsListView: View {
                     )
                 }
 
-                // Filter Segmented Control
-                Picker("فیلتر", selection: $vm.selectedFilter) {
+                // Filter Segmented Control with live counts
+                HStack(spacing: 3) {
                     ForEach(SignalFilter.allCases) { filter in
-                        Text(filter.rawValue).tag(filter)
+                        let isSelected = vm.selectedFilter == filter
+                        let itemCount = vm.count(for: filter)
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.15)) {
+                                vm.selectedFilter = filter
+                            }
+                        } label: {
+                            HStack(spacing: 3) {
+                                Text(filter.rawValue)
+                                    .font(.system(size: 11, weight: isSelected ? .bold : .medium))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.68)
+                                Text("\(itemCount)")
+                                    .font(.system(size: 9.5, weight: .bold).monospacedDigit())
+                                    .foregroundStyle(isSelected ? Color.accentColor : .secondary)
+                                    .padding(.horizontal, 4)
+                                    .padding(.vertical, 1)
+                                    .background(
+                                        (isSelected ? Color.accentColor : Color.secondary).opacity(0.14),
+                                        in: Capsule()
+                                    )
+                                    .lineLimit(1)
+                                    .fixedSize()
+                            }
+                            .foregroundStyle(isSelected ? .primary : .secondary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 6)
+                            .background(
+                                RoundedRectangle(cornerRadius: 8)
+                                    .fill(isSelected ? Color(.systemBackground) : Color.clear)
+                                    .shadow(color: isSelected ? .black.opacity(0.08) : .clear, radius: 1.5, y: 1)
+                            )
+                        }
+                        .buttonStyle(.plain)
                     }
                 }
-                .pickerStyle(.segmented)
+                .padding(3)
+                .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
                 .padding(.horizontal)
                 .padding(.top, 8)
                 .padding(.bottom, 4)
@@ -1501,9 +1536,7 @@ struct ContentView: View {
                 try? await Task.sleep(for: .seconds(SignalsViewModel.syncIntervalSeconds))
                 guard !Task.isCancelled else { break }
                 await vm.fetchSignals(forceScan: false)
-                if vm.selectedFilter == .alerts {
-                    await vm.fetchTelegramAlerts(force: false)
-                }
+                await vm.fetchTelegramAlerts(force: false)
             }
         }
     }
@@ -1617,45 +1650,41 @@ struct SignalCardRow: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            if let aligned = signal.confluence?.alignedLeaders,
-               let total = signal.confluence?.totalLeaders,
-               total > 0, aligned > 0 {
-                HStack(spacing: 4) {
-                    Text("\(aligned)/\(total) OTE")
-                        .font(.caption2.bold().monospacedDigit())
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1.5)
-                        .background(Color.green.opacity(0.14))
-                        .foregroundStyle(.green)
-                        .clipShape(RoundedRectangle(cornerRadius: 4))
-                    Text("گواه بازار در OTE")
-                        .font(.caption2)
-                        .foregroundStyle(.green)
+            let aligned = signal.confluence?.alignedLeaders ?? 0
+            let total = signal.confluence?.totalLeaders ?? 0
+            let showMarketBadge = total > 0 && aligned > 0
+            let nonStrongStatus = !signal.isStrongWitness ? signal.confluence?.status : nil
+            let pairLabel = signal.confluence?.pairTicker ?? signal.confluence?.pairSymbol ?? ""
+            let showMulti = signal.hasStrongAlignedPair && signal.hasAlignedBitcoin
+            if showMarketBadge || nonStrongStatus == "conflict" || nonStrongStatus == "waiting_ote" || showMulti {
+                HStack(spacing: 6) {
+                    if showMarketBadge {
+                        Text("\(aligned)/\(total) OTE")
+                            .font(.caption2.bold().monospacedDigit())
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(Color.green.opacity(0.14))
+                            .foregroundStyle(.green)
+                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                    }
+                    if nonStrongStatus == "conflict" {
+                        Text(pairLabel.isEmpty ? "⚠️ خلاف جفت" : "⚠️ \(pairLabel)")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                            .lineLimit(1)
+                    } else if nonStrongStatus == "waiting_ote" {
+                        Text(pairLabel.isEmpty ? "⏳ جفت" : "⏳ \(pairLabel)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    if showMulti {
+                        Label("گواه چندگانه", systemImage: "checkmark.seal.fill")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.purple)
+                            .lineLimit(1)
+                    }
                 }
-            }
-            if !signal.isStrongWitness, let confluence = signal.confluence {
-                let pairLabel = confluence.pairTicker ?? confluence.pairSymbol ?? ""
-                if confluence.status == "conflict" {
-                    Text(pairLabel.isEmpty ? "⚠️ خلاف جهت جفت" : "⚠️ تضاد با \(pairLabel)")
-                        .font(.caption2)
-                        .foregroundStyle(.orange)
-                        .lineLimit(1)
-                } else if confluence.status == "waiting_ote" {
-                    Text(pairLabel.isEmpty ? "⏳ جفت در انتظار OTE" : "⏳ \(pairLabel) در انتظار OTE")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-            }
-            if signal.hasStrongAlignedPair && signal.hasAlignedBitcoin {
-                let alignedMarkets = (signal.confluence?.marketWitnesses ?? [])
-                    .filter { $0.status == "aligned_ote" }
-                    .map { $0.symbol == "BTCUSDT" ? "BTC" : $0.symbol }
-                    .joined(separator: " · ")
-                Label(alignedMarkets.isEmpty ? "گواه چندگانه: BTC هم‌جهت" : "گواه: \(alignedMarkets)", systemImage: "checkmark.seal.fill")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.purple)
-                    .lineLimit(1)
             }
         }
         .padding(.vertical, 6)
@@ -1958,33 +1987,8 @@ struct ExpiredAlertDetailSheet: View {
                     .background(Color.secondary.opacity(0.08))
                     .clipShape(RoundedRectangle(cornerRadius: 12))
 
-                    if let noteFa = signal.confluence?.noteFa, !noteFa.isEmpty {
-                        Text(noteFa)
-                            .font(.caption)
-                            .padding(10)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color.green.opacity(0.1))
-                            .clipShape(RoundedRectangle(cornerRadius: 10))
-                    }
-
-                    if let summary = signal.confluence?.marketSummaryFa, !summary.isEmpty {
-                        Text(summary)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .padding(10)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color.secondary.opacity(0.08))
-                            .clipShape(RoundedRectangle(cornerRadius: 10))
-                    }
-
-                    if let reason = signal.signalReason?.summary, !reason.isEmpty {
-                        Text(reason)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .padding(10)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color.blue.opacity(0.08))
-                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                    if let confluence = signal.confluence {
+                        WitnessCompactBar(confluence: confluence)
                     }
                 }
                 .padding()
@@ -2260,7 +2264,7 @@ struct SignalDetailSheet: View {
                     }
 
                     if let confluence = signal.confluence {
-                        witnessCompactBar(confluence)
+                        WitnessCompactBar(confluence: confluence)
                     }
 
                     let registeredTrade = tradeStore.trades.first { $0.signalId == signal.id }
@@ -2539,18 +2543,32 @@ struct SignalDetailSheet: View {
         }
     }
 
-    @ViewBuilder
-    private func witnessCompactBar(_ confluence: SignalConfluence) -> some View {
+    private func infoRow(_ title: String, _ value: String) -> some View {
+        HStack {
+            Text(title)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            Spacer()
+            Text(value)
+                .font(.footnote.weight(.semibold))
+        }
+    }
+}
+
+private struct WitnessCompactBar: View {
+    let confluence: SignalConfluence
+
+    var body: some View {
         let pairLabel = confluence.pairTicker ?? confluence.pairSymbol ?? ""
         let pairText: String? = switch confluence.status {
         case "strong_ote":
-            pairLabel.isEmpty ? "🔥 گواه جفت همسو" : "🔥 \(pairLabel): در OTE"
+            pairLabel.isEmpty ? "🔥 جفت همسو" : "🔥 \(pairLabel)"
         case "conflict":
-            pairLabel.isEmpty ? "⚠️ تضاد جفت" : "⚠️ \(pairLabel): خلاف جهت"
+            pairLabel.isEmpty ? "⚠️ تضاد جفت" : "⚠️ تضاد \(pairLabel)"
         case "waiting_ote":
-            pairLabel.isEmpty ? "⏳ جفت در انتظار" : "⏳ \(pairLabel): در انتظار"
+            pairLabel.isEmpty ? "⏳ جفت" : "⏳ \(pairLabel)"
         default:
-            pairLabel.isEmpty ? nil : "\(pairLabel): بدون OTE"
+            pairLabel.isEmpty ? nil : "\(pairLabel) · بدون OTE"
         }
         let pairColor: Color = switch confluence.status {
         case "strong_ote": .green
@@ -2572,34 +2590,23 @@ struct SignalDetailSheet: View {
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(pairColor)
                             .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
+                            .padding(.vertical, 4)
                             .background(pairColor.opacity(0.12), in: Capsule())
                     }
                     if total > 0 {
                         let marketText = aligned > 0
-                            ? (alignedNames.isEmpty ? "✅ بازار \(aligned)/\(total)" : "✅ \(alignedNames) (\(aligned)/\(total))")
-                            : "بازار \(aligned)/\(total) OTE"
+                            ? (alignedNames.isEmpty ? "✅ بازار \(aligned)/\(total)" : "✅ \(alignedNames) \(aligned)/\(total)")
+                            : "بازار \(aligned)/\(total)"
                         let marketColor: Color = aligned > 0 ? .green : .secondary
                         Text(marketText)
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(marketColor)
                             .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
+                            .padding(.vertical, 4)
                             .background(marketColor.opacity(0.12), in: Capsule())
                     }
                 }
             }
-        }
-    }
-
-    private func infoRow(_ title: String, _ value: String) -> some View {
-        HStack {
-            Text(title)
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-            Spacer()
-            Text(value)
-                .font(.footnote.weight(.semibold))
         }
     }
 }
