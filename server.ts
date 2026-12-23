@@ -1,6 +1,6 @@
 import 'dotenv/config';
 import express from 'express';
-import { createSignalAlertTracker } from './src/engine/signal-alerts.mjs';
+import compression from 'compression';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -8,6 +8,7 @@ import { GoogleGenAI, Type } from '@google/genai';
 import {
   getRelatedPairInfo,
   getWitnessSymbols,
+  normalizeSymbolId,
   SYMBOL_CATALOG,
   SYMBOL_MAP,
   type SymbolDefinition,
@@ -58,6 +59,7 @@ import {
 import type {
   MarketConfluenceSnapshot,
   OteMarketScope,
+  OteMarketWitness,
   OtePairConfluence,
   OteScanHit,
   OteZone,
@@ -76,6 +78,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
+app.use(compression());
 const PORT = Number(process.env.PORT) || 3000;
 
 app.use(express.json({ limit: '15mb' }));
@@ -155,6 +158,8 @@ const INTERVAL_MS: Record<string, number> = {
 const klineCache = new Map<string, { fetchedAt: number; source: string; candles: CandleRecord[] }>();
 const CACHE_TTL_MS = 60_000;
 const INDEX_CACHE_TTL_MS = 90_000;
+const IRAN_STOCK_CACHE_TTL_MS = 15 * 60_000; // 15-minute memory cache for daily TSE candles (Mofid BourseView primary)
+const BRSAPI_CACHE_TTL_MS = 30 * 60_000; // 30-minute memory cache for optional BrsApi.ir fallback
 
 async function fetchJsonWithFallback(urls: string[], timeoutMs = 10000): Promise<unknown> {
   let lastError = 'Network request failed';
@@ -1092,12 +1097,779 @@ async function fetchIranGold18Candles(
   return { candles, source: 'tgju-paxg-usdtirr-live' };
 }
 
-// Proxy real historical + live OHLCV candles for all 74 allowlisted symbols across all timeframes
+// ─── Iranian Stock Market (TSE / بورس ایران) Adjusted Daily OHLCV Engine via BrsApi.ir ───
+
+const brsApiInFlight = new Map<string, Promise<{ candles: CandleRecord[]; source: string }>>();
+
+function normalizeDigitsToLatin(raw: string): string {
+  return raw
+    .replace(/[\u06F0-\u06F9]/g, (ch) => String(ch.charCodeAt(0) - 0x06f0))
+    .replace(/[\u0660-\u0669]/g, (ch) => String(ch.charCodeAt(0) - 0x0660));
+}
+
+// Pure JS Jalali (Solar Hijri) -> Gregorian converter (exact across all TSE trading dates)
+function jalaliToGregorian(
+  jyInput: number,
+  jm: number,
+  jd: number
+): { gy: number; gm: number; gd: number } {
+  const jy = jyInput - 979;
+  const jm0 = jm - 1;
+  const jd0 = jd - 1;
+
+  let jDayNo =
+    365 * jy +
+    Math.floor(jy / 33) * 8 +
+    Math.floor(((jy % 33) + 3) / 4);
+  for (let i = 0; i < jm0; i++) {
+    jDayNo += i < 6 ? 31 : 30;
+  }
+  jDayNo += jd0;
+
+  let gDayNo = jDayNo + 79;
+
+  let gy = 1600 + 400 * Math.floor(gDayNo / 146097);
+  gDayNo %= 146097;
+
+  let leap = true;
+  if (gDayNo >= 36525) {
+    gDayNo--;
+    gy += 100 * Math.floor(gDayNo / 36524);
+    gDayNo %= 36524;
+    if (gDayNo >= 365) {
+      gDayNo++;
+    } else {
+      leap = false;
+    }
+  }
+
+  gy += 4 * Math.floor(gDayNo / 1461);
+  gDayNo %= 1461;
+
+  if (gDayNo >= 366) {
+    leap = false;
+    gDayNo--;
+    gy += Math.floor(gDayNo / 365);
+    gDayNo %= 365;
+  }
+
+  const gDaysInMonth = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  let gm = 0;
+  while (gm < 12 && gDayNo >= gDaysInMonth[gm]) {
+    gDayNo -= gDaysInMonth[gm];
+    gm++;
+  }
+
+  return { gy, gm: gm + 1, gd: gDayNo + 1 };
+}
+
+// Converts Jalali date ("1405-09-30" or "1405/09/30") to Gregorian UTC Unix seconds at 09:00 UTC (12:30 Tehran close)
+function parseJalaliDateToUtcSec(rawDate: unknown): number | null {
+  if (typeof rawDate !== 'string') return null;
+  const cleaned = normalizeDigitsToLatin(rawDate.trim());
+  const m = cleaned.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
+  if (!m) return null;
+
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  if (!Number.isInteger(y) || !Number.isInteger(mo) || !Number.isInteger(d)) return null;
+  if (mo < 1 || mo > 12 || d < 1 || d > 31) return null;
+
+  // Fallback if upstream ever supplies an already-Gregorian date
+  if (y >= 1970 && y <= 2100) {
+    return Math.floor(Date.UTC(y, mo - 1, d, 9, 0, 0) / 1000);
+  }
+
+  if (y < 1300 || y > 1600) return null;
+  const { gy, gm, gd } = jalaliToGregorian(y, mo, d);
+  return Math.floor(Date.UTC(gy, gm - 1, gd, 9, 0, 0) / 1000);
+}
+
+const BRSAPI_MIN_SPACING_MS = 1100;
+const BRSAPI_SCANNER_BACKOFF_MS = 15 * 60_000;
+let brsApiQueueTail: Promise<void> = Promise.resolve();
+let lastBrsApiRequestAt = 0;
+let brsApiScannerBackoffUntil = 0;
+let brsApiLastBackoffReason = '';
+
+function setBrsApiScannerBackoff(reason: string): void {
+  brsApiScannerBackoffUntil = Date.now() + BRSAPI_SCANNER_BACKOFF_MS;
+  brsApiLastBackoffReason = reason;
+}
+
+function clearBrsApiScannerBackoff(): void {
+  brsApiScannerBackoffUntil = 0;
+  brsApiLastBackoffReason = '';
+}
+
+function enqueueBrsApiRequest<T>(
+  fn: () => Promise<T>,
+  shouldSkip?: () => string | null
+): Promise<T> {
+  const run = async (): Promise<T> => {
+    const preSkip = shouldSkip?.();
+    if (preSkip) {
+      throw new Error(preSkip);
+    }
+    const waitMs = Math.max(0, lastBrsApiRequestAt + BRSAPI_MIN_SPACING_MS - Date.now());
+    if (waitMs > 0) {
+      await new Promise((r) => setTimeout(r, waitMs));
+    }
+    const postSkip = shouldSkip?.();
+    if (postSkip) {
+      throw new Error(postSkip);
+    }
+    lastBrsApiRequestAt = Date.now();
+    return fn();
+  };
+  const next = brsApiQueueTail.then(run, run);
+  brsApiQueueTail = next.then(
+    () => undefined,
+    () => undefined
+  );
+  return next;
+}
+
+function redactSecret(text: string, secret: string): string {
+  if (!secret) return text;
+  const encoded = encodeURIComponent(secret);
+  let out = text.split(secret).join('[REDACTED]');
+  if (encoded !== secret) {
+    out = out.split(encoded).join('[REDACTED]');
+  }
+  return out;
+}
+
+async function fetchBrsApiDailyCandles(
+  symbol: string,
+  options?: { isBackgroundScan?: boolean }
+): Promise<{ candles: CandleRecord[]; source: string }> {
+  const isBackgroundScan = Boolean(options?.isBackgroundScan);
+  const l18 = normalizeSymbolId(symbol).replace(/^(?:TSE|IR):/i, '').trim();
+  const cacheKey = `${l18}-1d`;
+  const cached = klineCache.get(cacheKey);
+  if (cached && Date.now() - cached.fetchedAt < BRSAPI_CACHE_TTL_MS && cached.candles.length > 0) {
+    return { candles: cached.candles, source: cached.source };
+  }
+
+  const checkScannerBackoff = (): string | null => {
+    if (isBackgroundScan && Date.now() < brsApiScannerBackoffUntil) {
+      return `BrsApi background scan paused (${brsApiLastBackoffReason || 'upstream limit'})`;
+    }
+    return null;
+  };
+  const immediateSkip = checkScannerBackoff();
+  if (immediateSkip) {
+    throw new Error(immediateSkip);
+  }
+
+  const existing = brsApiInFlight.get(cacheKey);
+  if (existing) {
+    return existing;
+  }
+
+  const key = (process.env.BRSAPI_KEY ?? '')
+    .trim()
+    .replace(/^["']+|["']+$/g, '')
+    .trim();
+  if (!key) {
+    throw new Error('BRSAPI_KEY is not configured on the server.');
+  }
+
+  const job = (async (): Promise<{ candles: CandleRecord[]; source: string }> => {
+    const raw = await enqueueBrsApiRequest(async () => {
+      const url = `https://Api.BrsApi.ir/Tsetmc/Candlestick.php?key=${encodeURIComponent(key)}&type=3&l18=${encodeURIComponent(l18)}`;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 12_000);
+      try {
+        const res = await fetch(url, {
+          signal: controller.signal,
+          redirect: 'manual',
+          headers: {
+            Accept: 'application/json, text/plain, */*',
+            'Accept-Language': 'fa-IR,fa;q=0.9,en-US;q=0.8,en;q=0.7',
+            'User-Agent':
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+          },
+        });
+        const bodyText = await res.text();
+        if (res.status >= 300 && res.status < 400) {
+          const rawLoc = res.headers.get('location') ?? '';
+          let isWarningRedirect = false;
+          const safeLoc = (() => {
+            try {
+              const u = new URL(rawLoc, 'https://Api.BrsApi.ir');
+              u.searchParams.delete('key');
+              isWarningRedirect = u.pathname.toLowerCase().includes('warning');
+              return redactSecret(u.toString(), key);
+            } catch {
+              isWarningRedirect = rawLoc.toLowerCase().includes('warning');
+              return redactSecret(rawLoc, key);
+            }
+          })();
+          setBrsApiScannerBackoff(
+            isWarningRedirect
+              ? `HTTP ${res.status} Warning.php redirect`
+              : `HTTP ${res.status} redirect`
+          );
+          if (isWarningRedirect) {
+            throw new Error(
+              `BrsApi HTTP ${res.status} redirect -> ${safeLoc} (account/key warning, quota limit, or IP restriction on BrsApi.ir)`
+            );
+          }
+          const safeBody = redactSecret(bodyText.trim(), key).slice(0, 180);
+          throw new Error(
+            `BrsApi HTTP ${res.status} redirect -> ${safeLoc || '(no location)'}${safeBody ? ` | ${safeBody}` : ''}`
+          );
+        }
+        let parsed: unknown = null;
+        try {
+          parsed = JSON.parse(bodyText);
+        } catch {
+          parsed = null;
+        }
+        if (!res.ok) {
+          const errObj =
+            parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
+          const detailRaw =
+            typeof errObj?.message_error === 'string' && errObj.message_error.trim()
+              ? errObj.message_error.trim()
+              : typeof errObj?.message === 'string' && errObj.message.trim()
+                ? errObj.message.trim()
+                : typeof errObj?.status === 'string' && errObj.status.trim()
+                  ? errObj.status.trim()
+                  : '';
+          const srv = res.headers.get('server') ?? '';
+          const finalTarget = (() => {
+            try {
+              const u = new URL(res.url);
+              return `${u.host}${u.pathname}`;
+            } catch {
+              return '';
+            }
+          })();
+          const htmlTitle =
+            !detailRaw && bodyText
+              ? (bodyText.match(/<title[^>]*>([^<]+)<\/title>/i)?.[1] ?? '').trim()
+              : '';
+          const plainSnippet =
+            !detailRaw && bodyText
+              ? bodyText
+                  .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+                  .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+                  .replace(/<[^>]+>/g, ' ')
+                  .replace(/\s+/g, ' ')
+                  .trim()
+                  .slice(0, 180)
+              : '';
+          const rawReason = detailRaw || [htmlTitle, plainSnippet].filter(Boolean).join(' — ');
+          const safeDetail = rawReason
+            ? `: ${redactSecret(rawReason, key).slice(0, 220)}`
+            : '';
+          if (res.status === 401 || res.status === 402 || res.status === 403 || res.status === 429) {
+            setBrsApiScannerBackoff(`HTTP ${res.status}`);
+          }
+          const metaTag = [srv, finalTarget].filter(Boolean).join(' @ ');
+          throw new Error(
+            `BrsApi HTTP ${res.status}${metaTag ? ` (${metaTag})` : ''}${safeDetail}`
+          );
+        }
+        if (parsed === null) {
+          throw new Error('BrsApi returned non-JSON response.');
+        }
+        return parsed;
+      } catch (err) {
+        // Never include request URL or API key in error messages
+        const safeMsg =
+          err instanceof Error && err.name === 'AbortError'
+            ? 'BrsApi request timed out'
+            : err instanceof Error
+              ? redactSecret(err.message, key)
+              : 'BrsApi network error';
+        throw new Error(safeMsg);
+      } finally {
+        clearTimeout(timer);
+      }
+    }, checkScannerBackoff);
+
+    const obj = (raw && typeof raw === 'object' ? raw : {}) as {
+      successful?: boolean;
+      message_error?: unknown;
+      code_http?: unknown;
+      candle_daily_adjusted?: unknown;
+      data?: unknown;
+      candles?: unknown;
+    };
+    if (obj.successful === false) {
+      const codeNum = Number(obj.code_http);
+      if (codeNum === 401 || codeNum === 402 || codeNum === 403 || codeNum === 429) {
+        setBrsApiScannerBackoff(`HTTP ${codeNum}`);
+      }
+      const errDetail =
+        typeof obj.message_error === 'string' && obj.message_error.trim()
+          ? redactSecret(obj.message_error.trim(), key).slice(0, 180)
+          : `HTTP ${String(obj.code_http ?? 'error')}`;
+      throw new Error(`BrsApi error: ${errDetail}`);
+    }
+    const rows = Array.isArray(obj.candle_daily_adjusted)
+      ? obj.candle_daily_adjusted
+      : Array.isArray(obj.data)
+        ? obj.data
+        : Array.isArray(obj.candles)
+          ? obj.candles
+          : [];
+
+    // BrsApi returns candle_daily_adjusted newest-first; deduplicate keeping the newest entry per date, then sort ascending
+    const byTime = new Map<number, CandleRecord>();
+    for (const item of rows) {
+      if (!item || typeof item !== 'object') continue;
+      const c = item as Record<string, unknown>;
+      const time = parseJalaliDateToUtcSec(c.date);
+      const open = Number(c.open);
+      const high = Number(c.high);
+      const low = Number(c.low);
+      const close = Number(c.close);
+      const rawVol = Number(c.volume ?? 0);
+
+      if (
+        time === null ||
+        !Number.isFinite(open) ||
+        !Number.isFinite(high) ||
+        !Number.isFinite(low) ||
+        !Number.isFinite(close) ||
+        open <= 0 ||
+        high <= 0 ||
+        low <= 0 ||
+        close <= 0
+      ) {
+        continue;
+      }
+
+      if (byTime.has(time)) continue;
+
+      byTime.set(time, {
+        time,
+        open,
+        high: Math.max(open, high, close),
+        low: Math.min(open, low, close),
+        close,
+        volume: Number.isFinite(rawVol) && rawVol >= 0 ? rawVol : 0,
+      });
+    }
+
+    const candles = [...byTime.values()].sort((a, b) => a.time - b.time);
+    if (candles.length === 0) {
+      throw new Error('BrsApi returned empty daily candle series.');
+    }
+
+    clearBrsApiScannerBackoff();
+    const source = 'brsapi-tse-adjusted';
+    klineCache.set(cacheKey, { fetchedAt: Date.now(), source, candles });
+    return { candles, source };
+  })().finally(() => {
+    if (brsApiInFlight.get(cacheKey) === job) {
+      brsApiInFlight.delete(cacheKey);
+    }
+  });
+
+  brsApiInFlight.set(cacheKey, job);
+  return job;
+}
+
+function getCleanBrsApiKey(): string {
+  return (process.env.BRSAPI_KEY ?? '')
+    .trim()
+    .replace(/^["']+|["']+$/g, '')
+    .trim();
+}
+
+const MOFID_REFERER = 'https://bv.emofid.com/market';
+const MOFID_EPOCH_URL = 'https://bv.emofid.com/gateway/epoch';
+const MOFID_TICKERS_URL = 'https://bv.emofid.com/gateway/stockTickers';
+const MOFID_HISTORY_BASE_URL = 'https://bv.emofid.com/gateway/quotes/history';
+const MOFID_MIN_SPACING_MS = 120;
+const MOFID_TICKER_CACHE_TTL_MS = 6 * 60 * 60_000;
+const MOFID_HISTORY_LOOKBACK_SEC = 15 * 365 * 86400;
+const VALID_IR_ISIN_RE = /^IR[A-Z0-9]{8,14}$/i;
+
+const MOFID_STATIC_ISIN_MAP: Record<string, string> = {
+  فولاد: 'IRO1FOLD0001',
+  فملی: 'IRO1MSMI0001',
+  شستا: 'IRO1TAMN0001',
+  فارس: 'IRO1PKLJ0001',
+  شبندر: 'IRO1PNBA0001',
+  شپنا: 'IRO1PNES0001',
+  وبملت: 'IRO1BMLT0001',
+  وتجارت: 'IRO1BTEJ0001',
+  خودرو: 'IRO1IKCO0001',
+  خساپا: 'IRO1SIPA0001',
+};
+
+let mofidClockOffsetMs = 0;
+let mofidEpochSyncInFlight: Promise<void> | null = null;
+let mofidQueueTail: Promise<void> = Promise.resolve();
+let lastMofidRequestAt = 0;
+
+let mofidTickerCache: { fetchedAt: number; byTicker: Map<string, string> } | null = null;
+let mofidTickerFetchInFlight: Promise<Map<string, string>> | null = null;
+const iranStockInFlight = new Map<string, Promise<{ candles: CandleRecord[]; source: string }>>();
+
+function normalizePersianTickerKey(raw: string): string {
+  return normalizeSymbolId(raw)
+    .replace(/^(?:TSE|IR):/i, '')
+    .replace(/\u200c/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function buildMofidAcceptInfo(): string {
+  const adjustedMs = Math.trunc(Date.now() + mofidClockOffsetMs);
+  return `${String(BigInt(adjustedMs) * 4564567n)}.3094776426`;
+}
+
+function buildMofidHeaders(): Record<string, string> {
+  return {
+    Referer: MOFID_REFERER,
+    Accept: 'application/json, text/plain, */*',
+    'accept-info': buildMofidAcceptInfo(),
+  };
+}
+
+function enqueueMofidRequest<T>(fn: () => Promise<T>): Promise<T> {
+  const run = async (): Promise<T> => {
+    const waitMs = Math.max(0, lastMofidRequestAt + MOFID_MIN_SPACING_MS - Date.now());
+    if (waitMs > 0) {
+      await new Promise((r) => setTimeout(r, waitMs));
+    }
+    lastMofidRequestAt = Date.now();
+    return fn();
+  };
+  const next = mofidQueueTail.then(run, run);
+  mofidQueueTail = next.then(
+    () => undefined,
+    () => undefined
+  );
+  return next;
+}
+
+async function syncMofidClockOffset(): Promise<void> {
+  if (mofidEpochSyncInFlight) return mofidEpochSyncInFlight;
+  mofidEpochSyncInFlight = (async () => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8_000);
+    try {
+      const res = await fetch(MOFID_EPOCH_URL, {
+        signal: controller.signal,
+        headers: {
+          Referer: MOFID_REFERER,
+          Accept: 'application/json, text/plain, */*',
+        },
+      });
+      if (!res.ok) {
+        throw new Error(`Mofid epoch HTTP ${res.status}`);
+      }
+      const epochText = (await res.text()).trim();
+      const serverEpochMs = Number(epochText);
+      if (Number.isFinite(serverEpochMs) && serverEpochMs > 1_500_000_000_000) {
+        mofidClockOffsetMs = serverEpochMs - Date.now();
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  })().finally(() => {
+    mofidEpochSyncInFlight = null;
+  });
+  return mofidEpochSyncInFlight;
+}
+
+async function fetchMofidJson(url: string, timeoutMs = 12_000): Promise<unknown> {
+  const attempt = async (): Promise<Response> => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await fetch(url, {
+        signal: controller.signal,
+        headers: buildMofidHeaders(),
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  return enqueueMofidRequest(async () => {
+    let res = await attempt();
+    if (res.status === 401) {
+      await syncMofidClockOffset();
+      res = await attempt();
+    }
+    if (!res.ok) {
+      throw new Error(`Mofid BourseView HTTP ${res.status}`);
+    }
+    try {
+      return await res.json();
+    } catch {
+      throw new Error('Mofid BourseView returned non-JSON response.');
+    }
+  });
+}
+
+async function loadMofidTickerIsinMap(): Promise<Map<string, string>> {
+  if (mofidTickerCache && Date.now() - mofidTickerCache.fetchedAt < MOFID_TICKER_CACHE_TTL_MS) {
+    return mofidTickerCache.byTicker;
+  }
+  if (mofidTickerFetchInFlight) {
+    return mofidTickerFetchInFlight;
+  }
+
+  mofidTickerFetchInFlight = (async () => {
+    const raw = await fetchMofidJson(MOFID_TICKERS_URL, 15_000);
+    const byTicker = new Map<string, string>();
+    const priorityByTicker = new Map<string, number>();
+
+    if (Array.isArray(raw)) {
+      for (const entry of raw) {
+        if (!entry || typeof entry !== 'object') continue;
+        const rec = entry as Record<string, unknown>;
+        const rawIsin = typeof rec.i === 'string' ? rec.i.trim().toUpperCase() : '';
+        const rawSymbol = typeof rec.s === 'string' ? rec.s : '';
+        if (!VALID_IR_ISIN_RE.test(rawIsin) || !rawSymbol) continue;
+
+        const key = normalizePersianTickerKey(rawSymbol);
+        if (!key) continue;
+
+        const typeStr = typeof rec.t === 'string' ? rec.t : '';
+        const priority =
+          typeStr === 'CommonStock'
+            ? rawIsin.startsWith('IRO1')
+              ? 3
+              : 2
+            : rawIsin.startsWith('IRO1') || rawIsin.startsWith('IRO3')
+              ? 1
+              : 0;
+
+        const existingPriority = priorityByTicker.get(key) ?? -1;
+        if (priority > existingPriority) {
+          byTicker.set(key, rawIsin);
+          priorityByTicker.set(key, priority);
+        }
+
+        const compactKey = key.replace(/\s+/g, '');
+        if (compactKey && compactKey !== key && !byTicker.has(compactKey)) {
+          byTicker.set(compactKey, rawIsin);
+        }
+      }
+    }
+
+    if (byTicker.size > 0) {
+      mofidTickerCache = { fetchedAt: Date.now(), byTicker };
+    }
+    return byTicker;
+  })().finally(() => {
+    mofidTickerFetchInFlight = null;
+  });
+
+  return mofidTickerFetchInFlight;
+}
+
+async function resolveMofidIsin(rawSymbol: string): Promise<string | null> {
+  const normalized = normalizePersianTickerKey(rawSymbol);
+  if (!normalized) return null;
+
+  if (VALID_IR_ISIN_RE.test(normalized)) {
+    return normalized.toUpperCase();
+  }
+
+  const staticHit =
+    MOFID_STATIC_ISIN_MAP[normalized] ?? MOFID_STATIC_ISIN_MAP[normalized.replace(/\s+/g, '')];
+  if (staticHit) {
+    return staticHit;
+  }
+
+  try {
+    const tickerMap = await loadMofidTickerIsinMap();
+    return tickerMap.get(normalized) ?? tickerMap.get(normalized.replace(/\s+/g, '')) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchMofidBourseViewDailyCandles(
+  symbol: string
+): Promise<{ candles: CandleRecord[]; source: string }> {
+  const l18 = normalizePersianTickerKey(symbol);
+  const isin = await resolveMofidIsin(l18);
+  if (!isin || !VALID_IR_ISIN_RE.test(isin)) {
+    throw new Error(`Unable to resolve Mofid ISIN for ${l18}`);
+  }
+
+  const toTime = Math.floor((Date.now() + mofidClockOffsetMs) / 1000);
+  const fromTime = Math.max(0, toTime - MOFID_HISTORY_LOOKBACK_SEC);
+  const url = `${MOFID_HISTORY_BASE_URL}?symbol=${encodeURIComponent(isin)}&resolution=1D&from_time=${fromTime}&to_time=${toTime}&adjusted=true`;
+
+  const raw = await fetchMofidJson(url, 12_000);
+  const obj = (raw && typeof raw === 'object' ? raw : {}) as {
+    s?: unknown;
+    t?: unknown;
+    o?: unknown;
+    h?: unknown;
+    l?: unknown;
+    c?: unknown;
+    v?: unknown;
+    errmsg?: unknown;
+  };
+
+  if (obj.s !== 'ok') {
+    const statusLabel = typeof obj.s === 'string' && obj.s.trim() ? obj.s.trim() : 'error';
+    const msg = typeof obj.errmsg === 'string' && obj.errmsg.trim() ? `: ${obj.errmsg.trim().slice(0, 120)}` : '';
+    throw new Error(`Mofid BourseView status=${statusLabel}${msg}`);
+  }
+
+  const tArr = Array.isArray(obj.t) ? obj.t : [];
+  const oArr = Array.isArray(obj.o) ? obj.o : [];
+  const hArr = Array.isArray(obj.h) ? obj.h : [];
+  const lArr = Array.isArray(obj.l) ? obj.l : [];
+  const cArr = Array.isArray(obj.c) ? obj.c : [];
+  const vArr = Array.isArray(obj.v) ? obj.v : [];
+
+  const count = Math.min(tArr.length, oArr.length, hArr.length, lArr.length, cArr.length);
+  const byTime = new Map<number, CandleRecord>();
+
+  for (let i = 0; i < count; i++) {
+    const rawTime = Number(tArr[i]);
+    const time = Number.isFinite(rawTime)
+      ? Math.floor(rawTime > 1e12 ? rawTime / 1000 : rawTime)
+      : NaN;
+    const open = Number(oArr[i]);
+    const high = Number(hArr[i]);
+    const low = Number(lArr[i]);
+    const close = Number(cArr[i]);
+    const rawVol = i < vArr.length ? Number(vArr[i]) : 0;
+
+    if (
+      !Number.isFinite(time) ||
+      time <= 0 ||
+      !Number.isFinite(open) ||
+      !Number.isFinite(high) ||
+      !Number.isFinite(low) ||
+      !Number.isFinite(close) ||
+      open <= 0 ||
+      high <= 0 ||
+      low <= 0 ||
+      close <= 0
+    ) {
+      continue;
+    }
+
+    byTime.set(time, {
+      time,
+      open,
+      high: Math.max(open, high, close),
+      low: Math.min(open, low, close),
+      close,
+      volume: Number.isFinite(rawVol) && rawVol >= 0 ? rawVol : 0,
+    });
+  }
+
+  const candles = [...byTime.values()].sort((a, b) => a.time - b.time);
+  if (candles.length === 0) {
+    throw new Error('Mofid BourseView returned empty daily candle series.');
+  }
+
+  const source = 'mofid-bourseview-adjusted';
+  return { candles, source };
+}
+
+async function fetchIranStockDailyCandles(
+  symbol: string,
+  options?: { isBackgroundScan?: boolean; forceRefresh?: boolean }
+): Promise<{ candles: CandleRecord[]; source: string }> {
+  const l18 = normalizePersianTickerKey(symbol);
+  const cacheKey = `${l18}-1d`;
+  const cached = klineCache.get(cacheKey);
+  if (
+    !options?.forceRefresh &&
+    cached &&
+    Date.now() - cached.fetchedAt < IRAN_STOCK_CACHE_TTL_MS &&
+    cached.candles.length > 0
+  ) {
+    return { candles: cached.candles, source: cached.source };
+  }
+
+  const existing = iranStockInFlight.get(cacheKey);
+  if (existing) {
+    return existing;
+  }
+
+  const job = (async (): Promise<{ candles: CandleRecord[]; source: string }> => {
+    try {
+      const mofidRes = await fetchMofidBourseViewDailyCandles(l18);
+      klineCache.set(cacheKey, {
+        fetchedAt: Date.now(),
+        source: mofidRes.source,
+        candles: mofidRes.candles,
+      });
+      return mofidRes;
+    } catch (primaryErr) {
+      // Optional fallback to BrsApi.ir only when BRSAPI_KEY is configured
+      const brsKey = getCleanBrsApiKey();
+      if (brsKey) {
+        try {
+          return await fetchBrsApiDailyCandles(l18, {
+            isBackgroundScan: Boolean(options?.isBackgroundScan),
+          });
+        } catch {
+          // Fall through and surface primary Mofid error cleanly without exposing any secret
+        }
+      }
+      const msg =
+        primaryErr instanceof Error ? primaryErr.message : 'Mofid BourseView network error';
+      throw new Error(brsKey ? redactSecret(msg, brsKey) : msg);
+    }
+  })().finally(() => {
+    if (iranStockInFlight.get(cacheKey) === job) {
+      iranStockInFlight.delete(cacheKey);
+    }
+  });
+
+  iranStockInFlight.set(cacheKey, job);
+  return job;
+}
+
+// Proxy real historical + live OHLCV candles for all allowlisted symbols across supported timeframes
 app.get('/api/klines', async (req, res) => {
-  const rawSymbol = String(req.query.symbol ?? 'BTCUSDT').trim().toUpperCase();
+  const rawSymbol = normalizeSymbolId(String(req.query.symbol ?? 'BTCUSDT'));
   const rawInterval = String(req.query.interval ?? '1d').trim().toLowerCase();
 
-  const symDef: SymbolDefinition | undefined = SYMBOL_MAP[rawSymbol];
+  let symDef: SymbolDefinition | undefined = SYMBOL_MAP[rawSymbol];
+  if (!symDef && rawInterval === '1d') {
+    const cleanPersian = normalizePersianTickerKey(rawSymbol);
+    if (
+      cleanPersian.length >= 1 &&
+      cleanPersian.length <= 24 &&
+      /[\u0600-\u06FF]/.test(cleanPersian) &&
+      /^[\u0600-\u06FF0-9\s\-_.]+$/.test(cleanPersian)
+    ) {
+      const resolvedIsin = await resolveMofidIsin(cleanPersian);
+      if (resolvedIsin) {
+        symDef = {
+          id: cleanPersian,
+          ticker: cleanPersian,
+          name: cleanPersian,
+          faName: cleanPersian,
+          category: 'iran_stocks',
+          exchange: 'TSE',
+          quote: 'IRR',
+          provider: 'brsapi',
+          supportedTimeframes: ['1d'],
+          unit: 'irr',
+          precision: 0,
+          minMove: 1,
+        };
+      }
+    }
+  }
+
   if (!symDef) {
     res.status(400).json({
       error: `Unsupported symbol: ${rawSymbol}.`,
@@ -1112,16 +1884,36 @@ app.get('/api/klines', async (req, res) => {
     return;
   }
 
+  if (
+    symDef.supportedTimeframes &&
+    !symDef.supportedTimeframes.includes(rawInterval as TimeframeId)
+  ) {
+    res.status(400).json({
+      error: `Timeframe ${rawInterval} is not supported for ${symDef.ticker}. Supported timeframes: ${symDef.supportedTimeframes.join(', ')}.`,
+    });
+    return;
+  }
+
+  const rawLimit = Number(req.query.limit);
+  const limit =
+    Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(1500, Math.floor(rawLimit)) : null;
+
   const forceRefresh = req.query.refresh === '1';
-  const cacheKey = `${rawSymbol}-${rawInterval}`;
-  const ttl = symDef.provider === 'index' ? INDEX_CACHE_TTL_MS : CACHE_TTL_MS;
+  const cacheKey = `${symDef.id}-${rawInterval}`;
+  const ttl =
+    symDef.provider === 'brsapi' || symDef.category === 'iran_stocks'
+      ? IRAN_STOCK_CACHE_TTL_MS
+      : symDef.provider === 'index'
+        ? INDEX_CACHE_TTL_MS
+        : CACHE_TTL_MS;
   const cached = klineCache.get(cacheKey);
-  if (!forceRefresh && cached && Date.now() - cached.fetchedAt < ttl) {
+  const canUseCache = !forceRefresh;
+  if (canUseCache && cached && Date.now() - cached.fetchedAt < ttl) {
     res.json({
-      symbol: rawSymbol,
+      symbol: symDef.id,
       interval: rawInterval,
       source: cached.source,
-      candles: cached.candles,
+      candles: limit ? cached.candles.slice(-limit) : cached.candles,
     });
     return;
   }
@@ -1132,12 +1924,12 @@ app.get('/api/klines', async (req, res) => {
 
     if (symDef.provider === 'yahoo') {
       if (!symDef.upstreamSymbol) {
-        throw new Error(`Missing upstream mapping for ${rawSymbol}`);
+        throw new Error(`Missing upstream mapping for ${symDef.id}`);
       }
       candles = await fetchYahooSymbolCandles(symDef.upstreamSymbol, rawInterval, symDef.precision);
       source = 'yahoo-live';
     } else if (symDef.provider === 'binance') {
-      const binRes = await fetchBinanceSymbolCandles(rawSymbol, rawInterval);
+      const binRes = await fetchBinanceSymbolCandles(symDef.id, rawInterval);
       candles = binRes.candles;
       source = binRes.source;
     } else if (symDef.provider === 'btc_cross' && symDef.upstreamSymbol) {
@@ -1148,7 +1940,7 @@ app.get('/api/klines', async (req, res) => {
       await buildAndCacheAllCryptoIndices(rawInterval);
       const built = klineCache.get(cacheKey);
       if (!built || built.candles.length === 0) {
-        throw new Error(`Unable to compute ${rawSymbol} index series.`);
+        throw new Error(`Unable to compute ${symDef.id} index series.`);
       }
       candles = built.candles;
       source = built.source;
@@ -1156,6 +1948,10 @@ app.get('/api/klines', async (req, res) => {
       const goldRes = await fetchIranGold18Candles(rawInterval);
       candles = goldRes.candles;
       source = goldRes.source;
+    } else if (symDef.provider === 'brsapi' || symDef.category === 'iran_stocks') {
+      const iranRes = await fetchIranStockDailyCandles(symDef.id, { forceRefresh });
+      candles = iranRes.candles;
+      source = iranRes.source;
     }
 
     if (candles.length === 0) {
@@ -1165,10 +1961,10 @@ app.get('/api/klines', async (req, res) => {
     klineCache.set(cacheKey, { fetchedAt: Date.now(), source, candles });
 
     res.json({
-      symbol: rawSymbol,
+      symbol: symDef.id,
       interval: rawInterval,
       source,
-      candles,
+      candles: limit ? candles.slice(-limit) : candles,
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Network error fetching market klines';
@@ -1854,17 +2650,7 @@ function isImpulseFasterAtBar(
   return imp > pb;
 }
 
-// Automatic signal notifications use their own durable at-most-once ledger.
-let signalAlertTracker: ReturnType<typeof createSignalAlertTracker> | null = null;
-if (process.env.SIGNAL_ALERT_DB_PATH) {
-  try {
-    signalAlertTracker = createSignalAlertTracker(process.env.SIGNAL_ALERT_DB_PATH);
-  } catch (error) {
-    console.error('Automatic signal alerts disabled: durable ledger unavailable', error);
-  }
-}
 let autoScanTimer: ReturnType<typeof setInterval> | null = null;
-let lastScanCoverage: { scanAtMs: number; successfulPairs: string[] } | null = null;
 let activeScanPromise: Promise<{
   hits: OteScanHit[];
   scannedPairs: number;
@@ -2254,6 +3040,7 @@ const CATEGORY_FA_LABEL: Record<OteScanHit['category'], string> = {
   stocks: 'سهام / شاخص آمریکا',
   forex: 'طلا و فارکس',
   indices: 'شاخص بازار',
+  iran_stocks: 'بورس ایران',
 };
 
 function formatSingleHitTelegramHtml(hit: OteScanHit): string {
@@ -2396,17 +3183,25 @@ async function fetchBtcCrossCandles(
 }
 
 async function fetchScannerCandles(symDef: SymbolDefinition, interval: TimeframeId): Promise<CandleRecord[]> {
+  if (symDef.supportedTimeframes && !symDef.supportedTimeframes.includes(interval)) {
+    return [];
+  }
+
   const cacheKey = `${symDef.id}-${interval}`;
   const now = Date.now();
+  const cacheTtl =
+    symDef.provider === 'brsapi' || symDef.category === 'iran_stocks'
+      ? IRAN_STOCK_CACHE_TTL_MS
+      : SCANNER_CACHE_TTL_MS;
 
   // Prefer fresh chart cache if available
   const chartCached = klineCache.get(cacheKey);
-  if (chartCached && now - chartCached.fetchedAt < SCANNER_CACHE_TTL_MS && chartCached.candles.length >= 40) {
+  if (chartCached && now - chartCached.fetchedAt < cacheTtl && chartCached.candles.length >= 40) {
     return chartCached.candles;
   }
 
   const scanCached = scannerCandleCache.get(cacheKey);
-  if (scanCached && now - scanCached.fetchedAt < SCANNER_CACHE_TTL_MS && scanCached.candles.length >= 40) {
+  if (scanCached && now - scanCached.fetchedAt < cacheTtl && scanCached.candles.length >= 40) {
     return scanCached.candles;
   }
 
@@ -2447,6 +3242,12 @@ async function fetchScannerCandles(symDef: SymbolDefinition, interval: Timeframe
     } else if (symDef.provider === 'iran_gold') {
       const goldRes = await fetchIranGold18Candles(interval);
       candles = goldRes.candles;
+    } else if (
+      (symDef.provider === 'brsapi' || symDef.category === 'iran_stocks') &&
+      interval === '1d'
+    ) {
+      const iranRes = await fetchIranStockDailyCandles(symDef.id, { isBackgroundScan: true });
+      candles = iranRes.candles;
     }
 
     if (candles.length >= 40) {
@@ -2497,6 +3298,8 @@ async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
       const jobs: Array<{ symDef: SymbolDefinition; tf: TimeframeId }> = [];
       for (const tf of targetTimeframes) {
         for (const symDef of targetSymbols) {
+          if (symDef.category === 'iran_stocks' && tf !== '1d') continue;
+          if (symDef.supportedTimeframes && !symDef.supportedTimeframes.includes(tf)) continue;
           jobs.push({ symDef, tf });
         }
       }
@@ -2515,7 +3318,7 @@ async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
       const trendBySymTf = new Map<string, TrendDirection>();
       const witnessOtesBySymTf = new Map<string, WitnessOteSnapshot[]>();
       const witnessPendingBySymTf = new Map<string, WitnessPendingOte[]>();
-      const successfulScanPairs = new Set<string>();
+      const successfulPairsSet = new Set<string>();
       let scannedPairs = 0;
       let cursor = 0;
 
@@ -2542,7 +3345,7 @@ async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
               witnessPendingBySymTf.set(symTfKey, pendingOtes);
             }
             if (!analysis.oteZones.length) {
-              successfulScanPairs.add(symTfKey);
+              successfulPairsSet.add(symTfKey);
               continue;
             }
 
@@ -2675,7 +3478,7 @@ async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
                 priorDeepestLevel,
               });
             }
-            successfulScanPairs.add(symTfKey);
+            successfulPairsSet.add(symTfKey);
           } catch {
             // Skip transient upstream fetch failures for individual symbols
           }
@@ -2684,6 +3487,7 @@ async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
 
       const workers = Array.from({ length: Math.min(SCAN_CONCURRENCY, Math.max(1, jobs.length)) }, () => worker());
       await Promise.all(workers);
+      const successfulPairs = Array.from(successfulPairsSet).sort();
 
       // Enrich every hit with Relaxed Witness Confluence + Market Leaders (BTC, USDT.D, TOTAL2, TOTAL3):
       // Primary signals keep strict Impulse > Pullback, while complementary witnesses (e.g. NEAR/BTC)
@@ -2706,10 +3510,11 @@ async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
         if (!rel) continue;
 
         const pairKey = `${rel.relatedId}:${hit.timeframe}`;
-        const pairHits = hitsBySymTf.get(pairKey) ?? [];
-        const pairWitnessOtes = witnessOtesBySymTf.get(pairKey) ?? [];
-        const pairPendingOtes = witnessPendingBySymTf.get(pairKey) ?? [];
-        const pairTrend = trendBySymTf.get(pairKey);
+        const hasPairData = successfulPairsSet.has(pairKey);
+        const pairHits = hasPairData ? (hitsBySymTf.get(pairKey) ?? []) : [];
+        const pairWitnessOtes = hasPairData ? (witnessOtesBySymTf.get(pairKey) ?? []) : [];
+        const pairPendingOtes = hasPairData ? (witnessPendingBySymTf.get(pairKey) ?? []) : [];
+        const pairTrend = hasPairData ? trendBySymTf.get(pairKey) : undefined;
         const expectedDir: 'bullish' | 'bearish' =
           rel.relation === 'inverse'
             ? hit.direction === 'bullish'
@@ -2723,19 +3528,24 @@ async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
         const conflictingStrict = pairHits.find((ph) => ph.direction !== expectedDir);
         const conflictingWitness = pairWitnessOtes.find((wo) => wo.direction !== expectedDir);
 
-        // Evaluate macro market leaders (BTC, USDT.D, TOTAL2, TOTAL3) on the same timeframe:
-        // STRICT v47 RULE: A leader is ONLY counted as a confirmed witness when it is ALSO inside its OTE zone!
+        // Evaluate macro market leaders (BTCUSDT, USDT.D, TOTAL2, TOTAL3, etc.) on the same timeframe:
+        // STRICT v47 RULE: A leader is ONLY counted as a confirmed witness when it is ALSO inside its OTE zone,
+        // and ONLY pairs present in `successfulPairsSet` are treated as valid (otherwise `unavailable`).
         const leaderSpecs = getWitnessSymbols(hit.symbol).filter((w) => w.role !== 'pair');
         let alignedLeaders = 0;
         let totalLeaders = 0;
         const leaderParts: string[] = [];
-        const marketWitnesses: NonNullable<OtePairConfluence['marketWitnesses']> = [];
+        const marketWitnesses: OteMarketWitness[] = [];
         for (const lSpec of leaderSpecs) {
           const lKey = `${lSpec.symbol}:${hit.timeframe}`;
+          if (!successfulPairsSet.has(lKey)) {
+            marketWitnesses.push({ symbol: lSpec.symbol, status: 'unavailable' });
+            continue;
+          }
           const lTrend = trendBySymTf.get(lKey);
           const lOtes = witnessOtesBySymTf.get(lKey) ?? [];
           const lPending = witnessPendingBySymTf.get(lKey) ?? [];
-          if (!successfulScanPairs.has(lKey) || (!lTrend && lOtes.length === 0 && lPending.length === 0)) {
+          if (!lTrend && lOtes.length === 0 && lPending.length === 0) {
             marketWitnesses.push({ symbol: lSpec.symbol, status: 'unavailable' });
             continue;
           }
@@ -2748,11 +3558,25 @@ async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
               : hit.direction;
           const lMatchOte = lOtes.find((o) => o.direction === lExpected);
           const lWaitOte = lPending.find((o) => o.direction === lExpected);
-          marketWitnesses.push({ symbol: lSpec.symbol,
-            status: lMatchOte ? 'aligned_ote' : lWaitOte ? 'waiting_ote' : 'not_aligned',
-            ...(lMatchOte ? { direction: lMatchOte.direction } : {}) });
           const lInOte = Boolean(lMatchOte);
           if (lInOte) alignedLeaders++;
+          if (lMatchOte) {
+            marketWitnesses.push({
+              symbol: lSpec.symbol,
+              status: 'aligned_ote',
+              direction: lMatchOte.direction,
+            });
+          } else if (lWaitOte) {
+            marketWitnesses.push({
+              symbol: lSpec.symbol,
+              status: 'waiting_ote',
+            });
+          } else {
+            marketWitnesses.push({
+              symbol: lSpec.symbol,
+              status: 'not_aligned',
+            });
+          }
           const shortName = lSpec.symbol === 'BTCUSDT' ? 'BTC' : lSpec.ticker;
           const badge = lMatchOte
             ? `✅ ${shortName} ${lMatchOte.direction === 'bullish' ? '↗OTE' : '↘OTE'}`
@@ -2796,6 +3620,7 @@ async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
             marketSummaryFa,
             alignedLeaders,
             totalLeaders,
+            marketWitnesses,
             noteFa:
               rel.relation === 'inverse'
                 ? `🔥 گواه معکوس قوی: ${rel.relatedTicker} در ناحیه ${matchLabel} ${dirFa(matchDir)} (${matchRet}%) — جای مناسب ${moveFa(hit.direction)}`
@@ -2816,6 +3641,7 @@ async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
             marketSummaryFa,
             alignedLeaders,
             totalLeaders,
+            marketWitnesses,
             noteFa:
               rel.relation === 'inverse'
                 ? `⚠️ توجه (معکوس): ${rel.relatedTicker} در ${confLabel} ${dirFa(confDir)} است — مخالف جهت سیگنال.`
@@ -2833,6 +3659,7 @@ async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
             marketSummaryFa,
             alignedLeaders,
             totalLeaders,
+            marketWitnesses,
             noteFa:
               rel.relation === 'inverse'
                 ? `⏳ گواه نیست: ${rel.relatedTicker} هنوز به ناحیه ${waitingWitness.label} ${dirFa(waitingWitness.direction)} نرسیده است.`
@@ -2849,6 +3676,7 @@ async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
             marketSummaryFa,
             alignedLeaders,
             totalLeaders,
+            marketWitnesses,
             noteFa:
               rel.relation === 'inverse'
                 ? `ℹ️ گواه نیست: ${rel.relatedTicker} (معکوس) هنوز در ناحیه OTE ${dirFa(expectedDir)} نیست.`
@@ -2856,7 +3684,7 @@ async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
           };
         }
 
-        hit.confluence = { ...confluence, marketWitnesses };
+        hit.confluence = confluence;
       }
 
       // Attach additive existing-signal classification (`strategy`) and strictly fact-verified `signalReason`
@@ -2906,36 +3734,79 @@ async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
       const foundHits = foundContexts.map((c) => c.hit);
 
       let notifiedNow = 0;
-      if (shouldSendAlerts && isTelegramConfigured() && signalAlertTracker) {
-        const maxGapMs = Math.max(300_000, telegramState.intervalSec * 3_000);
-        const candidates = new Set(signalAlertTracker.candidates(foundHits, Date.now(), successfulScanPairs, maxGapMs).map((hit: OteScanHit) => hit.dedupeKey));
-        for (const { hit, candles, analysis, zone, symDef, liveLevel } of foundContexts) {
-          if (!candidates.has(hit.dedupeKey)) continue;
-          // Claim before sending: an ambiguous network failure must not cause duplicates.
-          if (!signalAlertTracker.claim(hit.dedupeKey, Date.now())) continue;
-          const caption = formatSingleHitTelegramHtml(hit);
-          const keyboard = buildConfirmRejectKeyboard(buildHitActionKey(hit, liveLevel));
-          let png: Buffer | null = null;
-          try {
-            png = renderOteChartPng({ candles, analysis, zone, symDef, timeframe: hit.timeframe,
-              touchLevel: liveLevel, retracementPct: hit.retracementPct });
-          } catch {
-            // A render failure occurs before network delivery, so text is safe here.
+      if (shouldSendAlerts && isTelegramConfigured()) {
+        // Strictly ONCE per first touch of Level 1 (0.618), Level 2 (0.705), or Level 3 (0.786) — WITH chart PNG screenshot!
+        for (const ctx of foundContexts) {
+          const { hit, candles, analysis, zone, symDef, liveLevel, priorDeepestLevel } = ctx;
+          const prevNotified = notifiedOteLevelMap.get(hit.dedupeKey) ?? 0;
+
+          if (prevNotified >= liveLevel) {
+            hit.notifiedTelegram = true;
+            continue;
           }
-          const result = png
-            ? await sendTelegramPhoto(telegramState.botToken, telegramState.chatId, png, caption,
-                `${hit.symbol}_${hit.timeframe}.png`, keyboard)
-            : await sendTelegramMessage(telegramState.botToken, telegramState.chatId, caption, keyboard);
-          if (result.ok) {
-            notifiedNow++;
+
+          // If this zone ALREADY touched this level (or deeper) in earlier candles before now,
+          // mark it silently so we NEVER send repeated/stale alerts while price lingers inside OTE!
+          if (prevNotified === 0 && priorDeepestLevel >= liveLevel) {
+            notifiedOteLevelMap.set(hit.dedupeKey, Math.max(priorDeepestLevel, liveLevel));
+            hit.notifiedTelegram = true;
+            continue;
+          }
+
+          const captionHtml = formatSingleHitTelegramHtml(hit);
+          const inlineKeyboard = buildConfirmRejectKeyboard(buildHitActionKey(hit, liveLevel));
+          let res: { ok: true } | { ok: false; error: string; fatal?: boolean };
+          try {
+            const pngBuffer = renderOteChartPng({
+              candles,
+              analysis,
+              zone,
+              symDef,
+              timeframe: hit.timeframe,
+              touchLevel: liveLevel,
+              retracementPct: hit.retracementPct,
+            });
+            const safeName = `${hit.symbol.replace(/[^A-Za-z0-9_-]/g, '')}_${hit.timeframe}_L${liveLevel}.png`;
+            res = await sendTelegramPhoto(
+              telegramState.botToken,
+              telegramState.chatId,
+              pngBuffer,
+              captionHtml,
+              safeName,
+              inlineKeyboard
+            );
+          } catch {
+            res = await sendTelegramMessage(
+              telegramState.botToken,
+              telegramState.chatId,
+              captionHtml,
+              inlineKeyboard
+            );
+          }
+
+          if (res.ok) {
+            notifiedOteLevelMap.set(hit.dedupeKey, liveLevel);
+            hit.notifiedTelegram = true;
             telegramState.sentCount++;
             telegramState.lastTelegramError = null;
+            notifiedNow++;
+            recordTelegramSignal(hit, liveLevel);
           } else {
-            telegramState.lastTelegramError = result.error;
-            if (result.fatal) break;
+            telegramState.lastTelegramError = res.error;
+            if (res.fatal) break;
           }
           await new Promise((r) => setTimeout(r, 400));
         }
+
+        // Keep deduplication cache bounded during 24/7 continuous live monitoring
+        if (notifiedOteLevelMap.size > 4000) {
+          const keys = Array.from(notifiedOteLevelMap.keys());
+          const toDrop = keys.length - 3000;
+          for (let i = 0; i < toDrop; i++) {
+            notifiedOteLevelMap.delete(keys[i]);
+          }
+        }
+        saveNotifiedOteCache();
       }
 
       // Atomically commit the canonical feed snapshot FIRST so Web, OTE Scanner, and iOS
@@ -2946,6 +3817,7 @@ async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
         hits: foundHits,
         scanSequence: myScanSequence,
         scannedPairs,
+        successfulPairs,
         lastScanAtMs: scanFinishedAt,
         lastScanDurationMs: durationMs,
         scannerFilters: getCurrentScannerFilters(),
@@ -2989,7 +3861,6 @@ async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
       }
 
       telegramState.lastScanAt = scanFinishedAt;
-      lastScanCoverage = { scanAtMs: scanFinishedAt, successfulPairs: [...successfulScanPairs] };
       telegramState.lastScanDurationMs = durationMs;
       telegramState.scannedPairs = scannedPairs;
       telegramState.lastHits = foundHits;
@@ -3020,7 +3891,9 @@ function rescheduleAutoScan() {
   const delayMs = Math.max(60, Math.min(3600, telegramState.intervalSec)) * 1000;
   autoScanTimer = setInterval(() => {
     if (!telegramState.isScanning) {
-      void runMarketOteScan({ sendAlerts: telegramState.autoScanEnabled });
+      // Auto-scan keeps live signals continuously updated WITHOUT auto-sending Telegram alerts;
+      // Telegram delivery is triggered only on explicit user Confirm/Send from iOS or Web.
+      void runMarketOteScan({ sendAlerts: false });
     }
   }, delayMs);
 }
@@ -3158,14 +4031,15 @@ app.get('/api/confluence', async (req, res) => {
 });
 
 // GET sanitized Telegram & scanner configuration + last scan hits (never exposes raw token)
-app.get('/api/telegram/config', async (_req, res) => {
+app.get('/api/telegram/config', async (req, res) => {
   try {
+    const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
     const staleMs = Math.max(60, telegramState.intervalSec) * 1000;
     const isStale = !telegramState.lastScanAt || Date.now() - telegramState.lastScanAt > staleMs;
 
-    if (telegramState.lastHits.length === 0) {
+    if (forceRefresh) {
       await runMarketOteScan({ sendAlerts: false });
-    } else if (isStale && !telegramState.isScanning) {
+    } else if ((telegramState.lastScanAt === null || isStale) && !telegramState.isScanning) {
       void runMarketOteScan({ sendAlerts: false });
     }
   } catch {
@@ -3175,6 +4049,7 @@ app.get('/api/telegram/config', async (_req, res) => {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
   res.json({
     snapshotVersion: signalFeedStore.getSnapshotVersion(),
+    isScanning: telegramState.isScanning,
     config: getPublicTelegramConfig(),
     hits: telegramState.lastHits,
     signals: recentSignals,
@@ -3333,7 +4208,7 @@ app.post('/api/telegram/test', async (req, res) => {
 
   res.json({
     ok: true,
-    message: 'پیام تست ارسال شد. اعلان خودکار به ذخیره‌سازی پایدار سرور و فعال بودن اسکن نیاز دارد.',
+    message: 'پیام تست ارسال شد. اسکن خودکار لیست سیگنال‌ها فعال است و ارسال به تلگرام فقط با تأیید/ارسال شما انجام می‌شود.',
     config: getPublicTelegramConfig(),
   });
 });
@@ -4023,9 +4898,9 @@ app.get(
       const staleMs = Math.max(60, telegramState.intervalSec) * 1000;
       const isStale = !telegramState.lastScanAt || Date.now() - telegramState.lastScanAt > staleMs;
 
-      if (forceRefresh || telegramState.lastScanAt === null) {
+      if (forceRefresh) {
         await runMarketOteScan({ sendAlerts: false });
-      } else if (isStale && !telegramState.isScanning) {
+      } else if ((telegramState.lastScanAt === null || isStale) && !telegramState.isScanning) {
         // Refresh asynchronously in background while returning current atomic snapshot immediately
         void runMarketOteScan({ sendAlerts: false });
       }
@@ -4057,7 +4932,7 @@ app.get(
         return;
       }
 
-      res.json({ ...payload, scanCoverage: lastScanCoverage });
+      res.json(payload);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to load signal feed';
       res.status(500).json({ ok: false, error: msg });
@@ -4073,9 +4948,9 @@ app.get(['/api/signals', '/signals'], async (req, res) => {
     const staleMs = Math.max(90, telegramState.intervalSec) * 1000;
     const isStale = !telegramState.lastScanAt || Date.now() - telegramState.lastScanAt > staleMs;
 
-    if (forceRefresh || telegramState.lastScanAt === null) {
+    if (forceRefresh) {
       await runMarketOteScan({ sendAlerts: false });
-    } else if (isStale && !telegramState.isScanning) {
+    } else if ((telegramState.lastScanAt === null || isStale) && !telegramState.isScanning) {
       void runMarketOteScan({ sendAlerts: false });
     }
 
@@ -4096,6 +4971,7 @@ app.get(['/api/signals', '/signals'], async (req, res) => {
       snapshotVersion: feed.snapshotVersion,
       contentHash: feed.contentHash,
       updatedAt: feed.updatedAtMs,
+      isScanning: feed.isScanning,
       isEmpty: signals.length === 0,
       count: signals.length,
       totalActiveCount: feed.totalActiveCount,
@@ -4813,6 +5689,11 @@ async function fetchDeeperChartCandles(
     return goldRes.candles;
   }
 
+  if ((symDef.provider === 'brsapi' || symDef.category === 'iran_stocks') && interval === '1d') {
+    const iranRes = await fetchIranStockDailyCandles(symDef.id);
+    return iranRes.candles;
+  }
+
   return [];
 }
 
@@ -5203,11 +6084,9 @@ async function startServer() {
       rescheduleCallbackPoller();
     }
     rescheduleAutoScan();
-    setTimeout(() => {
-      if (!telegramState.isScanning) {
-        void runMarketOteScan({ sendAlerts: false });
-      }
-    }, 1500);
+    if (!telegramState.isScanning) {
+      void runMarketOteScan({ sendAlerts: false });
+    }
   });
 }
 

@@ -28,6 +28,7 @@ import {
   TimeframeId,
 } from '../types/market';
 import { formatPrice, TIMEFRAME_LABELS } from '../engine/marketStructure';
+import { SYMBOL_CATALOG, SYMBOL_CATEGORIES, type SymbolCategory } from '../engine/symbolCatalog';
 
 const ALL_TIMEFRAMES: TimeframeId[] = ['1d', '4h', '30m', '15m', '5m'];
 
@@ -95,6 +96,7 @@ export const OteScannerView: React.FC<OteScannerViewProps> = ({
   const [sendingHitId, setSendingHitId] = useState<string | null>(null);
   const [clearingHistory, setClearingHistory] = useState(false);
   const [feedback, setFeedback] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
+  const [filterCategory, setFilterCategory] = useState<'all' | SymbolCategory>('all');
   const lastViewedRowRef = React.useRef<HTMLTableRowElement | null>(null);
 
   // Smoothly scroll back to the last inspected row when returning from Live Chart
@@ -361,6 +363,7 @@ export const OteScannerView: React.FC<OteScannerViewProps> = ({
         if (filterMode === 'bos' && hit.kind !== 'BOS') return false;
         if (filterMode === 'choch' && hit.kind !== 'CHoCH') return false;
         if (filterTf !== 'all' && hit.timeframe !== filterTf) return false;
+        if (filterCategory !== 'all' && hit.category !== filterCategory) return false;
         if (q) {
           return (
             hit.symbol.toLowerCase().includes(q) ||
@@ -382,7 +385,7 @@ export const OteScannerView: React.FC<OteScannerViewProps> = ({
         if (Math.abs(distDiff) > 1e-6) return distDiff;
         return a.dedupeKey.localeCompare(b.dedupeKey);
       });
-  }, [hits, filterMode, filterTf, searchQuery, onlyUnseen, visitedHitIds]);
+  }, [hits, filterMode, filterTf, filterCategory, searchQuery, onlyUnseen, visitedHitIds]);
 
   const topGradeCount = useMemo(
     () => hits.filter((h) => h.comparison?.grade === 'A+' || h.comparison?.grade === 'A').length,
@@ -643,7 +646,7 @@ export const OteScannerView: React.FC<OteScannerViewProps> = ({
                 onChange={(e) => setMarketScope(e.target.value as OteMarketScope)}
                 className="w-full px-2.5 py-1.5 text-xs rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 cursor-pointer"
               >
-                <option value="all">کل بازار (۱۳۲ نماد: کریپتو USDT/BTC، سهام، طلا، فارکس)</option>
+                <option value="all">کل بازار ({SYMBOL_CATALOG.length} نماد: کریپتو USDT/BTC، بورس ایران، سهام، طلا، فارکس)</option>
                 <option value="crypto">فقط کریپتو (۹۷ جفت: ۴۹ USDT + ۴۸ BTC)</option>
               </select>
             </div>
@@ -817,6 +820,18 @@ export const OteScannerView: React.FC<OteScannerViewProps> = ({
               {ALL_TIMEFRAMES.map((tf) => (
                 <option key={tf} value={tf}>
                   {TIMEFRAME_LABELS[tf]}
+                </option>
+              ))}
+            </select>
+
+            <select
+              value={filterCategory}
+              onChange={(e) => setFilterCategory(e.target.value as 'all' | SymbolCategory)}
+              className="px-2 py-1 text-xs rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 cursor-pointer"
+            >
+              {SYMBOL_CATEGORIES.map((cat) => (
+                <option key={cat.id} value={cat.id}>
+                  {cat.id === 'all' ? 'همه بازارها' : cat.label}
                 </option>
               ))}
             </select>

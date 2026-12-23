@@ -307,6 +307,18 @@ export interface MarketConfluenceSnapshot {
   updatedAt: number;
 }
 
+export type OteMarketWitnessStatus =
+  | 'aligned_ote'
+  | 'waiting_ote'
+  | 'not_aligned'
+  | 'unavailable';
+
+export interface OteMarketWitness {
+  symbol: SymbolId;
+  status: OteMarketWitnessStatus;
+  direction?: 'bullish' | 'bearish';
+}
+
 export interface OtePairConfluence {
   pairSymbol: SymbolId;
   pairTicker: string;
@@ -319,11 +331,7 @@ export interface OtePairConfluence {
   marketSummaryFa?: string;
   alignedLeaders?: number;
   totalLeaders?: number;
-  marketWitnesses?: Array<{
-    symbol: string;
-    status: 'aligned_ote' | 'waiting_ote' | 'not_aligned' | 'unavailable';
-    direction?: 'bullish' | 'bearish';
-  }>;
+  marketWitnesses?: OteMarketWitness[];
   noteFa: string;
 }
 
@@ -333,7 +341,7 @@ export interface OteScanHit {
   symbol: SymbolId;
   ticker: string;
   faName: string;
-  category: 'crypto' | 'crypto_btc' | 'stocks' | 'forex' | 'indices';
+  category: 'crypto' | 'crypto_btc' | 'stocks' | 'forex' | 'indices' | 'iran_stocks';
   timeframe: TimeframeId;
   tfLabel: string;
   kind: 'BOS' | 'CHoCH';

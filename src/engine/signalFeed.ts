@@ -146,6 +146,7 @@ export interface FeedQueryFilters {
   kind: 'all' | 'BOS' | 'CHoCH';
   confluence: 'all' | 'strong_ote';
   journal: 'all' | 'registered' | 'unregistered';
+  category: 'all' | OteScanHit['category'];
 }
 
 export interface FeedStatusCounts {
@@ -157,6 +158,11 @@ export interface FeedStatusCounts {
   telegramSent: number;
 }
 
+export interface FeedScanCoverage {
+  scanAtMs: number | null;
+  successfulPairs: string[];
+}
+
 export interface AtomicSignalFeedSnapshot {
   snapshotVersion: number;
   contentHash: string;
@@ -165,6 +171,7 @@ export interface AtomicSignalFeedSnapshot {
   lastScanAtMs: number | null;
   lastScanDurationMs: number | null;
   scannedPairs: number;
+  successfulPairs: readonly string[];
   scanSequence: number;
   scannerFilters: FeedScannerFilters;
   items: readonly FeedSignalItem[];
@@ -184,6 +191,7 @@ export interface SignalFeedResponse {
   lastScanAtMs: number | null;
   lastScanDurationMs: number | null;
   scannedPairs: number;
+  scanCoverage: FeedScanCoverage;
   isScanning: boolean;
   telegramConfigured: boolean;
   isEmpty: boolean;
@@ -224,6 +232,7 @@ export const DEFAULT_FEED_QUERY_FILTERS: FeedQueryFilters = {
   kind: 'all',
   confluence: 'all',
   journal: 'all',
+  category: 'all',
 };
 
 const TOUCH_LEVEL_FALLBACK_FA: Record<1 | 2 | 3, string> = {
@@ -277,7 +286,18 @@ export function normalizeFeedQueryFilters(raw: Record<string, unknown>): FeedQue
   const journal: FeedQueryFilters['journal'] =
     journalRaw === 'registered' || journalRaw === 'unregistered' ? journalRaw : 'all';
 
-  return { decision, timeframe, direction, kind, confluence, journal };
+  const catRaw = String(raw.category ?? 'all').trim().toLowerCase();
+  const category: FeedQueryFilters['category'] =
+    catRaw === 'crypto' ||
+    catRaw === 'crypto_btc' ||
+    catRaw === 'stocks' ||
+    catRaw === 'forex' ||
+    catRaw === 'indices' ||
+    catRaw === 'iran_stocks'
+      ? catRaw
+      : 'all';
+
+  return { decision, timeframe, direction, kind, confluence, journal, category };
 }
 
 export function sortHitsCanonically(hits: OteScanHit[]): OteScanHit[] {
@@ -370,7 +390,11 @@ function computeSnapshotContentHash(
       hasConfirmedSnapshot: i.hasConfirmedSnapshot,
       confluenceStatus: i.confluence?.status ?? null,
       confluencePairDirection: i.confluence?.pairDirection ?? null,
-      marketWitnesses: i.confluence?.marketWitnesses ?? null,
+      confluenceMarketWitnesses: (i.confluence?.marketWitnesses ?? []).map((w) => ({
+        symbol: w.symbol,
+        status: w.status,
+        direction: w.direction ?? null,
+      })),
     })),
   };
   return crypto
@@ -423,6 +447,7 @@ export class SignalFeedStore {
       lastScanAtMs: null,
       lastScanDurationMs: null,
       scannedPairs: 0,
+      successfulPairs: Object.freeze([]),
       scanSequence: 0,
       scannerFilters: { ...initialScannerFilters, timeframes: [...initialScannerFilters.timeframes] },
       items: Object.freeze([]),
@@ -778,6 +803,7 @@ export class SignalFeedStore {
     lastScanAtMs?: number | null;
     lastScanDurationMs?: number | null;
     scannedPairs?: number;
+    successfulPairs?: readonly string[];
     scanSequence?: number;
     scannerFilters?: FeedScannerFilters;
     forceBumpVersion?: boolean;
@@ -794,6 +820,10 @@ export class SignalFeedStore {
       contentChanged || opts.forceBumpVersion ? prev.snapshotVersion + 1 : prev.snapshotVersion;
 
     const frozenItems = Object.freeze(nextItems.map((item) => Object.freeze(item)));
+    const frozenSuccessfulPairs =
+      opts.successfulPairs !== undefined
+        ? Object.freeze([...opts.successfulPairs])
+        : prev.successfulPairs;
     const nextSnapshot: AtomicSignalFeedSnapshot = Object.freeze({
       snapshotVersion: nextVersion,
       contentHash: nextHash,
@@ -803,6 +833,7 @@ export class SignalFeedStore {
       lastScanDurationMs:
         opts.lastScanDurationMs !== undefined ? opts.lastScanDurationMs : prev.lastScanDurationMs,
       scannedPairs: opts.scannedPairs !== undefined ? opts.scannedPairs : prev.scannedPairs,
+      successfulPairs: frozenSuccessfulPairs,
       scanSequence: opts.scanSequence !== undefined ? opts.scanSequence : prev.scanSequence,
       scannerFilters,
       items: frozenItems,
@@ -822,6 +853,7 @@ export class SignalFeedStore {
     hits: OteScanHit[];
     scanSequence: number;
     scannedPairs: number;
+    successfulPairs?: string[];
     lastScanAtMs: number;
     lastScanDurationMs: number;
     scannerFilters: FeedScannerFilters;
@@ -836,6 +868,7 @@ export class SignalFeedStore {
       lastScanAtMs: params.lastScanAtMs,
       lastScanDurationMs: params.lastScanDurationMs,
       scannedPairs: params.scannedPairs,
+      successfulPairs: params.successfulPairs ?? [],
       scanSequence: params.scanSequence,
       scannerFilters: params.scannerFilters,
       forceBumpVersion: false,
@@ -1131,6 +1164,7 @@ export class SignalFeedStore {
         }
         if (query.journal === 'registered' && !item.journal.registered) return false;
         if (query.journal === 'unregistered' && item.journal.registered) return false;
+        if (query.category !== 'all' && item.category !== query.category) return false;
         return true;
       })
       .map((item, filteredIdx) =>
@@ -1155,6 +1189,10 @@ export class SignalFeedStore {
       lastScanAtMs: snap.lastScanAtMs,
       lastScanDurationMs: snap.lastScanDurationMs,
       scannedPairs: snap.scannedPairs,
+      scanCoverage: {
+        scanAtMs: snap.lastScanAtMs,
+        successfulPairs: [...snap.successfulPairs],
+      },
       isScanning: params.isScanning,
       telegramConfigured: params.telegramConfigured,
       isEmpty: filtered.length === 0,

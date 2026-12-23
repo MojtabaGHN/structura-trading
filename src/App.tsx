@@ -656,9 +656,18 @@ export default function App() {
 
   // Automatically refresh active timeframe on every symbol or timeframe switch, then prefetch remaining timeframes
   useEffect(() => {
+    const symInfo = getSymbolInfo(symbol);
+    const supportedTfs = symInfo.supportedTimeframes;
+    if (supportedTfs && supportedTfs.length > 0 && !supportedTfs.includes(timeframe)) {
+      setTimeframe(supportedTfs[0]);
+      return;
+    }
+
     let cancelled = false;
+    const isSupportedTf = (tf: TimeframeId) => !supportedTfs || supportedTfs.includes(tf);
 
     const fetchTf = async (tf: TimeframeId, isPrimary: boolean, force = false) => {
+      if (!isSupportedTf(tf)) return;
       const key = `${symbol}-${tf}`;
       if ((!force && loadedKeysRef.current.has(key)) || inFlightKeysRef.current.has(key)) return;
       inFlightKeysRef.current.add(key);
@@ -700,18 +709,19 @@ export default function App() {
     };
 
     const run = async () => {
-      const lowerTfs = getLowerTimeframes(timeframe);
+      const lowerTfs = getLowerTimeframes(timeframe).filter(isSupportedTf);
+      const forcePrimary = symInfo.provider !== 'brsapi';
       // Fetch active timeframe and up to 2 lower timeframes together so cascading CHoCH/BOS overlay loads instantaneously
       const primaryFetches: Array<Promise<void>> = [
-        fetchTf(timeframe, true, true),
-        ...lowerTfs.map((ltf) => fetchTf(ltf, false, true)),
+        fetchTf(timeframe, true, forcePrimary),
+        ...lowerTfs.map((ltf) => fetchTf(ltf, false, forcePrimary)),
       ];
       await Promise.allSettled(primaryFetches);
 
       if (cancelled) return;
       const primarySet = new Set<TimeframeId>([timeframe, ...lowerTfs]);
       const otherTfs = TIMEFRAME_ORDER.filter(
-        (tf) => !primarySet.has(tf) && !loadedKeysRef.current.has(`${symbol}-${tf}`)
+        (tf) => isSupportedTf(tf) && !primarySet.has(tf) && !loadedKeysRef.current.has(`${symbol}-${tf}`)
       );
       if (otherTfs.length > 0) {
         await Promise.allSettled(otherTfs.map((tf) => fetchTf(tf, false, false)));
@@ -729,8 +739,11 @@ export default function App() {
   // Live refresh invoked when user clicks Reset / Refresh button (refreshes active TF + 2 lower TFs)
   const refreshLiveActive = useCallback(async () => {
     setFocusedBreakId(null);
-    const lowerTfs = getLowerTimeframes(timeframe);
-    const tfsToRefresh: TimeframeId[] = [timeframe, ...lowerTfs];
+    const symInfo = getSymbolInfo(symbol);
+    const supportedTfs = symInfo.supportedTimeframes;
+    const isSupportedTf = (tf: TimeframeId) => !supportedTfs || supportedTfs.includes(tf);
+    const lowerTfs = getLowerTimeframes(timeframe).filter(isSupportedTf);
+    const tfsToRefresh: TimeframeId[] = [timeframe, ...lowerTfs].filter(isSupportedTf);
     const activeKey = `${symbol}-${timeframe}`;
     if (inFlightKeysRef.current.has(activeKey)) return;
 
@@ -1134,7 +1147,7 @@ export default function App() {
                       type="text"
                       value={symbolQuery}
                       onChange={(e) => setSymbolQuery(e.target.value)}
-                      placeholder="جستجوی نماد (BTC, EURUSD, TOTAL, BTC.D, طلا...)"
+                      placeholder="جستجوی نماد (BTC، فولاد، خودرو، طلا، TOTAL...)"
                       dir="auto"
                       className="w-full pl-8 pr-7 py-1.5 text-xs rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-slate-400 dark:focus:border-slate-500"
                     />
@@ -1192,6 +1205,13 @@ export default function App() {
                           aria-selected={isActive}
                           onClick={() => {
                             setSymbol(opt.id);
+                            if (
+                              opt.supportedTimeframes &&
+                              opt.supportedTimeframes.length > 0 &&
+                              !opt.supportedTimeframes.includes(timeframe)
+                            ) {
+                              setTimeframe(opt.supportedTimeframes[0]);
+                            }
                             setOpenMenu(null);
                             setSymbolQuery('');
                           }}
@@ -1273,20 +1293,28 @@ export default function App() {
                 </div>
                 {TIMEFRAMES_TOOLBAR.map((tf) => {
                   const isActive = tf === timeframe;
+                  const isSupported =
+                    !activeSymbolMeta.supportedTimeframes ||
+                    activeSymbolMeta.supportedTimeframes.includes(tf);
                   return (
                     <button
                       key={tf}
                       type="button"
                       role="option"
                       aria-selected={isActive}
+                      disabled={!isSupported}
+                      title={!isSupported ? 'برای این نماد فقط تایم‌فریم 1D پشتیبانی می‌شود' : undefined}
                       onClick={() => {
+                        if (!isSupported) return;
                         setTimeframe(tf);
                         setOpenMenu(null);
                       }}
-                      className={`w-full flex items-center justify-between gap-2 px-3 py-2 text-xs transition-colors cursor-pointer ${
-                        isActive
-                          ? 'bg-slate-100 dark:bg-slate-800 text-slate-950 dark:text-white font-semibold'
-                          : 'text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/60'
+                      className={`w-full flex items-center justify-between gap-2 px-3 py-2 text-xs transition-colors ${
+                        !isSupported
+                          ? 'text-slate-300 dark:text-slate-600 cursor-not-allowed'
+                          : isActive
+                            ? 'bg-slate-100 dark:bg-slate-800 text-slate-950 dark:text-white font-semibold cursor-pointer'
+                            : 'text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/60 cursor-pointer'
                       }`}
                     >
                       <div className="flex items-center gap-2">

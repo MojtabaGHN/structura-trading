@@ -1,4 +1,6 @@
-export type SymbolCategory = 'crypto' | 'crypto_btc' | 'stocks' | 'forex' | 'indices';
+import type { TimeframeId } from '../types/market.ts';
+
+export type SymbolCategory = 'crypto' | 'crypto_btc' | 'stocks' | 'forex' | 'indices' | 'iran_stocks';
 
 export interface SymbolDefinition {
   id: string;
@@ -8,8 +10,9 @@ export interface SymbolDefinition {
   category: SymbolCategory;
   exchange: string;
   quote: string;
-  provider: 'binance' | 'btc_cross' | 'yahoo' | 'index' | 'iran_gold';
+  provider: 'binance' | 'btc_cross' | 'yahoo' | 'index' | 'iran_gold' | 'brsapi';
   upstreamSymbol?: string;
+  supportedTimeframes?: TimeframeId[];
   unit?: 'usd' | 'percent' | 'billions' | 'irr';
   precision: number;
   minMove: number;
@@ -22,6 +25,7 @@ export const SYMBOL_CATEGORIES: Array<{ id: 'all' | SymbolCategory; label: strin
   { id: 'all', label: 'همه' },
   { id: 'crypto', label: '۴۹ کریپتو (USDT)' },
   { id: 'crypto_btc', label: '۴۸ کریپتو (BTC)' },
+  { id: 'iran_stocks', label: 'بورس ایران' },
   { id: 'stocks', label: 'سهام آمریکا' },
   { id: 'forex', label: 'فارکس و طلا' },
   { id: 'indices', label: 'دامیننس و توتال' },
@@ -372,6 +376,18 @@ export const SYMBOL_CATALOG: SymbolDefinition[] = [
   { id: 'SPX', ticker: 'S&P 500', name: 'S&P 500 Index', faName: 'شاخص S&P 500', category: 'stocks', exchange: 'US', quote: 'PTS', provider: 'yahoo', upstreamSymbol: '^GSPC', precision: 2, minMove: 0.01 },
   { id: 'NDX', ticker: 'NASDAQ 100', name: 'Nasdaq 100 Index', faName: 'شاخص نزدک ۱۰۰', category: 'stocks', exchange: 'US', quote: 'PTS', provider: 'yahoo', upstreamSymbol: '^NDX', precision: 2, minMove: 0.01 },
 
+  // ─── 2.6 Iranian Stock Market — Top 10 TSE Symbols (1D Adjusted via BrsApi.ir) ─
+  { id: 'فولاد', ticker: 'فولاد', name: 'Mobarakeh Steel', faName: 'فولاد مبارکه اصفهان', category: 'iran_stocks', exchange: 'TSE', quote: 'IRR', provider: 'brsapi', supportedTimeframes: ['1d'], unit: 'irr', precision: 0, minMove: 1 },
+  { id: 'فملی', ticker: 'فملی', name: 'National Iranian Copper Industries', faName: 'ملی صنایع مس ایران', category: 'iran_stocks', exchange: 'TSE', quote: 'IRR', provider: 'brsapi', supportedTimeframes: ['1d'], unit: 'irr', precision: 0, minMove: 1 },
+  { id: 'شستا', ticker: 'شستا', name: 'Social Security Investment', faName: 'سرمایه‌گذاری تأمین اجتماعی', category: 'iran_stocks', exchange: 'TSE', quote: 'IRR', provider: 'brsapi', supportedTimeframes: ['1d'], unit: 'irr', precision: 0, minMove: 1 },
+  { id: 'فارس', ticker: 'فارس', name: 'Persian Gulf Petrochemical', faName: 'صنایع پتروشیمی خلیج فارس', category: 'iran_stocks', exchange: 'TSE', quote: 'IRR', provider: 'brsapi', supportedTimeframes: ['1d'], unit: 'irr', precision: 0, minMove: 1 },
+  { id: 'شبندر', ticker: 'شبندر', name: 'Bandar Abbas Oil Refining', faName: 'پالایش نفت بندرعباس', category: 'iran_stocks', exchange: 'TSE', quote: 'IRR', provider: 'brsapi', supportedTimeframes: ['1d'], unit: 'irr', precision: 0, minMove: 1 },
+  { id: 'شپنا', ticker: 'شپنا', name: 'Isfahan Oil Refining', faName: 'پالایش نفت اصفهان', category: 'iran_stocks', exchange: 'TSE', quote: 'IRR', provider: 'brsapi', supportedTimeframes: ['1d'], unit: 'irr', precision: 0, minMove: 1 },
+  { id: 'وبملت', ticker: 'وبملت', name: 'Bank Mellat', faName: 'بانک ملت', category: 'iran_stocks', exchange: 'TSE', quote: 'IRR', provider: 'brsapi', supportedTimeframes: ['1d'], unit: 'irr', precision: 0, minMove: 1 },
+  { id: 'وتجارت', ticker: 'وتجارت', name: 'Tejarat Bank', faName: 'بانک تجارت', category: 'iran_stocks', exchange: 'TSE', quote: 'IRR', provider: 'brsapi', supportedTimeframes: ['1d'], unit: 'irr', precision: 0, minMove: 1 },
+  { id: 'خودرو', ticker: 'خودرو', name: 'Iran Khodro', faName: 'ایران خودرو', category: 'iran_stocks', exchange: 'TSE', quote: 'IRR', provider: 'brsapi', supportedTimeframes: ['1d'], unit: 'irr', precision: 0, minMove: 1 },
+  { id: 'خساپا', ticker: 'خساپا', name: 'SAIPA', faName: 'سایپا', category: 'iran_stocks', exchange: 'TSE', quote: 'IRR', provider: 'brsapi', supportedTimeframes: ['1d'], unit: 'irr', precision: 0, minMove: 1 },
+
   // ─── 3. Top 49 Cryptocurrencies (Binance Spot USDT Pairs) ──────────────────
   { id: 'BTCUSDT', ticker: 'BTC/USDT', name: 'Bitcoin', faName: 'بیت‌کوین', category: 'crypto', exchange: 'Binance', quote: 'USDT', provider: 'binance', precision: 2, minMove: 0.01, hasReferenceStudy: true, referenceImage: '/assets/aistudio/BTCUSDT_2026-12-05_13-15-56_31086634.png', referenceId: 'btcusdt' },
   { id: 'ETHUSDT', ticker: 'ETH/USDT', name: 'Ethereum', faName: 'اتریوم', category: 'crypto', exchange: 'Binance', quote: 'USDT', provider: 'binance', precision: 2, minMove: 0.01, hasReferenceStudy: true, referenceImage: '/assets/aistudio/ETHUSDT_2026-12-05_13-18-38_eee86868.png', referenceId: 'ethusdt' },
@@ -617,9 +633,31 @@ export function getWitnessSymbols(symbolId: string): WitnessSpec[] {
   return list;
 }
 
+export function normalizeSymbolId(raw: string): string {
+  let s = raw.trim();
+  try {
+    if (/%[0-9A-Fa-f]{2}/.test(s)) {
+      s = decodeURIComponent(s).trim();
+    }
+  } catch {
+    // Keep original string if percent-encoding is malformed
+  }
+  const stripped = s.replace(/^(?:TSE|IR):/i, '').trim();
+  if (SYMBOL_MAP[stripped]) return stripped;
+  const upperStripped = stripped.toUpperCase();
+  if (SYMBOL_MAP[upperStripped]) return upperStripped;
+  const upperRaw = s.toUpperCase();
+  if (SYMBOL_MAP[upperRaw]) return upperRaw;
+  const faNormalized = stripped.replace(/\u064A/g, '\u06CC').replace(/\u0643/g, '\u06A9');
+  if (SYMBOL_MAP[faNormalized]) return faNormalized;
+  return upperRaw;
+}
+
 export function getSymbolInfo(symbol: string): SymbolDefinition {
+  const normalized = normalizeSymbolId(symbol);
   return (
-    SYMBOL_MAP[symbol] ?? {
+    SYMBOL_MAP[symbol] ??
+    SYMBOL_MAP[normalized] ?? {
       id: symbol,
       ticker: symbol,
       name: symbol,

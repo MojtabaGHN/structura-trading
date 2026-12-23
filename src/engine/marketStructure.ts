@@ -2153,7 +2153,15 @@ export function analyzeMarketStructure(
         closesPast50AfterTouch = 0;
       }
 
-      // Rule 2: Strong reaction back past 0.382 Fib after testing OTE
+      // Rule 2a: Full target completion past impulse extremum (0.0 Fib) after testing OTE
+      // e.g. wave A->B enters >= 61.8% OTE at C and then breaks past B to B2 — that OTE cycle is 100% finished.
+      const completedTargetPastEnd =
+        direction === 'bullish' ? bar.high > endPrice : bar.low < endPrice;
+      if (completedTargetPastEnd && k > touchExtremeIdx) {
+        return true;
+      }
+
+      // Rule 2b: Strong reaction back past 0.382 Fib after testing OTE
       const rejectedPast382 =
         direction === 'bullish' ? bar.close > fib382 : bar.close < fib382;
       if (rejectedPast382 && k - touchExtremeIdx >= 6) {
@@ -2415,6 +2423,50 @@ export function analyzeMarketStructure(
       ? majorStructuralEvents[majorStructuralEvents.length - 1]
       : null;
 
+  /**
+   * True Impulse Wave-End Rule (v50):
+   * Walks forward from `breakIndex` to find the true end of the breakout impulse leg (A -> B).
+   * Once the leg has achieved genuine displacement (`>= minDisp`) and price retraces `>= 61.8%`
+   * into the leg's own OTE zone, the impulse wave ENDED at `(bestIdx, bestPrice)` — any later push
+   * beyond `bestPrice` is the post-OTE reaction / next wave (e.g. STX/USDT 5m BOS 1st: 0.1874 -> 0.1821
+   * tapped 64.2% OTE at 0.1855 and delivered 0.1812; NEVER stretch the old BOS wave to 0.1812!).
+   */
+  const findImpulseWaveEnd = (
+    breakIndex: number,
+    startPrice: number,
+    direction: 'bullish' | 'bearish',
+    minDisp: number
+  ): { idx: number; price: number } => {
+    const start = Math.max(0, Math.min(candles.length - 1, breakIndex));
+    let bestIdx = start;
+    let bestPrice = direction === 'bullish' ? candles[start].high : candles[start].low;
+
+    for (let k = start + 1; k < candles.length; k++) {
+      const bar = candles[k];
+      const span = Math.abs(bestPrice - startPrice);
+      if (span >= minDisp) {
+        const curFib618 = bestPrice + (startPrice - bestPrice) * 0.618;
+        const enteredOte =
+          direction === 'bullish' ? bar.low <= curFib618 : bar.high >= curFib618;
+        if (enteredOte) {
+          break;
+        }
+      }
+      if (direction === 'bullish') {
+        if (bar.high >= bestPrice) {
+          bestPrice = bar.high;
+          bestIdx = k;
+        }
+      } else {
+        if (bar.low <= bestPrice) {
+          bestPrice = bar.low;
+          bestIdx = k;
+        }
+      }
+    }
+    return { idx: bestIdx, price: bestPrice };
+  };
+
   let majorOte: OteZone | null = null;
   let majorStartIdx = 0;
   if (latestMajorEvent) {
@@ -2430,10 +2482,12 @@ export function analyzeMarketStructure(
     majorStartIdx = majorStartExt.idx;
 
     if (majorStartExt.idx <= latestMajorEvent.breakIndex) {
-      const endExt = scanExtremum(
+      const minMajorDisp = Math.max(atrCurrent * 1.8, Math.abs(majorStartExt.price) * minPct);
+      const endExt = findImpulseWaveEnd(
         latestMajorEvent.breakIndex,
-        candles.length - 1,
-        latestMajorEvent.direction === 'bullish' ? 'high' : 'low'
+        majorStartExt.price,
+        latestMajorEvent.direction,
+        minMajorDisp
       );
       majorOte = buildOteZone(
         latestMajorEvent.type === 'BOS' ? 'BOS' : 'CHoCH',
@@ -2468,10 +2522,25 @@ export function analyzeMarketStructure(
             isVisibleActiveSubBreak(b)
         )
       : [];
-  const visibleSubBreaks =
-    postMajorSubBreaks.length > 0 ? postMajorSubBreaks : inLegSameDirSubBreaks;
-  const latestSubBreak =
+  const isPostMajorSub = postMajorSubBreaks.length > 0;
+  const visibleSubBreaks = isPostMajorSub ? postMajorSubBreaks : inLegSameDirSubBreaks;
+  let latestSubBreak =
     visibleSubBreaks.length > 0 ? visibleSubBreaks[visibleSubBreaks.length - 1] : null;
+
+  // Never fall back to an older post-major sub-break after a newer confirmed internal BOS
+  // in the same direction already superseded it (even if the newer internal BOS was narrower).
+  if (latestSubBreak && isPostMajorSub) {
+    const supersededByNewerSubBos = confirmedBreaks.some(
+      (b) =>
+        b.breakIndex > latestSubBreak!.breakIndex &&
+        b.isInternal &&
+        b.type === 'BOS' &&
+        b.direction === latestSubBreak!.direction
+    );
+    if (supersededByNewerSubBos) {
+      latestSubBreak = null;
+    }
+  }
 
   if (latestSubBreak) {
     // Universal OTE Wave-Origin Rule (both internal BOS and CHoCH m):
@@ -2485,12 +2554,13 @@ export function analyzeMarketStructure(
       latestSubBreak.direction === 'bullish' ? 'low' : 'high'
     );
 
-    const endExt = scanExtremum(
-      latestSubBreak.breakIndex,
-      candles.length - 1,
-      latestSubBreak.direction === 'bullish' ? 'high' : 'low'
-    );
     const minSubDisp = Math.max(atrCurrent * 1.4, Math.abs(startExt.price) * intMinPct);
+    const endExt = findImpulseWaveEnd(
+      latestSubBreak.breakIndex,
+      startExt.price,
+      latestSubBreak.direction,
+      minSubDisp
+    );
     if (
       endExt.idx > startExt.idx &&
       Math.abs(endExt.price - startExt.price) >= minSubDisp
@@ -3789,7 +3859,7 @@ export function formatPrice(price: number, symbol: string): string {
     return `$${price.toFixed(2)}B`;
   }
 
-  if (info.unit === 'irr') {
+  if (info.unit === 'irr' || info.category === 'iran_stocks') {
     return Math.round(price).toLocaleString('en-US');
   }
 
@@ -3908,17 +3978,35 @@ export function evaluateWitnessOte(
       brk.direction === 'bullish' ? 'low' : 'high'
     );
 
-    const endExt = scanExt(
-      brk.breakIndex,
-      n - 1,
-      brk.direction === 'bullish' ? 'high' : 'low'
-    );
+    const minWitnessDisp = Math.max(1e-12, analysis.atrCurrent * 1.2);
+    let bestEndIdx = Math.max(0, Math.min(n - 1, brk.breakIndex));
+    let bestEndPrice =
+      brk.direction === 'bullish' ? candles[bestEndIdx].high : candles[bestEndIdx].low;
+    for (let k = bestEndIdx + 1; k < n; k++) {
+      const b = candles[k];
+      const curSpan = Math.abs(bestEndPrice - startExt.price);
+      if (curSpan >= minWitnessDisp) {
+        const curFib618 = bestEndPrice + (startExt.price - bestEndPrice) * 0.618;
+        if (brk.direction === 'bullish' ? b.low <= curFib618 : b.high >= curFib618) {
+          break;
+        }
+      }
+      if (brk.direction === 'bullish' && b.high >= bestEndPrice) {
+        bestEndPrice = b.high;
+        bestEndIdx = k;
+      } else if (brk.direction === 'bearish' && b.low <= bestEndPrice) {
+        bestEndPrice = b.low;
+        bestEndIdx = k;
+      }
+    }
+    const endExt = { idx: bestEndIdx, price: bestEndPrice };
 
     if (endExt.idx <= startExt.idx) continue;
     const span = Math.abs(endExt.price - startExt.price);
-    if (span <= Math.max(1e-12, analysis.atrCurrent * 1.2)) continue;
+    if (span <= minWitnessDisp) continue;
 
-    // Only reject if origin was cleanly broken or price blew past 0.86 Fib (close) / 0.90 (wick)
+    // Only reject if origin was cleanly broken, price blew past 0.86 Fib (close) / 0.90 (wick),
+    // or the OTE was already touched and completed its full target beyond endExt.price.
     const fib618 = endExt.price + (startExt.price - endExt.price) * 0.618;
     const fib786 = endExt.price + (startExt.price - endExt.price) * 0.786;
     const fib860 = endExt.price + (startExt.price - endExt.price) * 0.86;
@@ -3936,12 +4024,23 @@ export function evaluateWitnessOte(
       }
     }
     if (!invalidated) {
+      let touchedOteIdx = -1;
       for (let k = endExt.idx + 1; k < n; k++) {
         const b = candles[k];
         if (
           brk.direction === 'bullish'
             ? b.close < fib860 || b.low < fib900
             : b.close > fib860 || b.high > fib900
+        ) {
+          invalidated = true;
+          break;
+        }
+        const touchesOte = brk.direction === 'bullish' ? b.low <= fib618 : b.high >= fib618;
+        if (touchedOteIdx === -1) {
+          if (touchesOte) touchedOteIdx = k;
+        } else if (
+          k > touchedOteIdx &&
+          (brk.direction === 'bullish' ? b.high > endExt.price : b.low < endExt.price)
         ) {
           invalidated = true;
           break;

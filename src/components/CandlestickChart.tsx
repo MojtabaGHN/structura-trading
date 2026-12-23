@@ -820,10 +820,10 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
                 formatter: (p: number) =>
                   Math.abs(p) >= 1000 ? `${(p / 1000).toFixed(2)}T` : `${p.toFixed(2)}B`,
               }
-            : symInfo.unit === 'irr'
+            : symInfo.unit === 'irr' || symInfo.category === 'iran_stocks'
               ? {
                   type: 'custom',
-                  minMove: 1000,
+                  minMove: symInfo.minMove,
                   formatter: (p: number) => Math.round(p).toLocaleString('en-US'),
                 }
               : symInfo.precision > 8
