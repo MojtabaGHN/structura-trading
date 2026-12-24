@@ -39,6 +39,8 @@ struct MarketWatchlistScreen: View {
             sectionList
         }
         .background(MarketTheme.canvas)
+        .sensoryFeedback(.selection, trigger: vm.activeTag)
+        .sensoryFeedback(.impact(weight: .light), trigger: vm.pinnedSymbolID)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if let pinned = vm.pinnedSymbol {
                 MarketFloatingTickerView(
@@ -94,10 +96,13 @@ struct MarketWatchlistScreen: View {
 
     private var topBar: some View {
         ZStack {
-            Text(vm.activeTagTitle)
-                .font(.marketText(15, weight: .semibold))
-                .foregroundStyle(MarketTheme.text)
-                .lineLimit(1)
+            HStack(spacing: 5) {
+                Text(vm.activeTagTitle)
+                    .font(.marketText(15, weight: .semibold))
+                    .foregroundStyle(MarketTheme.text)
+                    .lineLimit(1)
+                LiveConnectionBadge(connection: vm.service.connection)
+            }
 
             HStack {
                 Button {
@@ -221,7 +226,7 @@ struct MarketWatchlistScreen: View {
                             onTogglePin: { vm.pin(symbol.id) },
                             onRemove: { withAnimation { vm.removeSymbol(id: symbol.id) } },
                             isPinned: vm.pinnedSymbolID == symbol.id,
-                            hasLiveSignal: signalSymbols.contains(symbol.id.uppercased()),
+                            hasLiveSignal: signalSymbols.contains(MarketDataService.normalize(symbol.id)),
                             cell: vm.service.cell(for: symbol.id)
                         )
                         .listRowInsets(EdgeInsets())
@@ -287,7 +292,7 @@ struct MarketWatchlistScreen: View {
                 return out
             }
             for quote in fetched {
-                vm.service.seedQuote(quote)
+                vm.service.seedHydratedQuote(quote)
                 didUpdate = true
             }
         }
@@ -329,7 +334,7 @@ struct MarketWatchlistScreen: View {
             } label: {
                 Text("افزودن نماد")
                     .font(.marketText(14, weight: .semibold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(MarketTheme.ctaText)
                     .padding(.horizontal, 18)
                     .padding(.vertical, 9)
                     .background(MarketTheme.cta, in: Capsule())
@@ -339,6 +344,19 @@ struct MarketWatchlistScreen: View {
         }
         .frame(maxWidth: .infinity)
         .padding(.top, 80)
+    }
+}
+
+// MARK: - Live connection badge (isolated observer so ticks never re-render the list)
+
+private struct LiveConnectionBadge: View {
+    @ObservedObject var connection: MarketDataService.ConnectionStore
+
+    var body: some View {
+        Circle()
+            .fill(connection.isWebSocketLive ? MarketTheme.bullish : Color.orange.opacity(0.85))
+            .frame(width: 6, height: 6)
+            .accessibilityLabel(connection.isWebSocketLive ? "WebSocket زنده متصل" : "در حال دریافت REST")
     }
 }
 
@@ -429,7 +447,6 @@ struct MarketAddSymbolSheet: View {
             }
         }
         .environment(\.layoutDirection, .rightToLeft)
-        .preferredColorScheme(.light)
     }
 
     private func entryRow(_ entry: ChartSymbolEntry, exists: Bool) -> some View {

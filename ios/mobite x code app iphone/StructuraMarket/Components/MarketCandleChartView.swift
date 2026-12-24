@@ -369,7 +369,7 @@ struct MarketCandleChartView: View {
                 let priceText = Text(MarketFormat.axisPrice(candle.close, symbol: symbol))
                     .font(.system(size: 9.5, weight: .semibold))
                     .monospacedDigit()
-                    .foregroundColor(.white)
+                    .foregroundColor(MarketTheme.canvas)
                 context.draw(priceText, at: CGPoint(x: tagRect.midX, y: tagRect.midY), anchor: .center)
 
                 // OHLC badge (moves to opposite top corner when inspecting left side).

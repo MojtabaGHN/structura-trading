@@ -18,7 +18,7 @@ struct MarketShimmerModifier: ViewModifier {
                     GeometryReader { proxy in
                         let w = max(proxy.size.width, 1)
                         LinearGradient(
-                            colors: [.clear, Color.white.opacity(0.65), .clear],
+                            colors: [.clear, MarketTheme.shimmerHighlight, .clear],
                             startPoint: .leading,
                             endPoint: .trailing
                         )

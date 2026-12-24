@@ -300,11 +300,13 @@ nonisolated final class BinanceWebSocketProvider: NSObject, @unchecked Sendable 
     private let lock = NSLock()
     private let session: URLSession
     private let queue = DispatchQueue(label: "market.binance.ws")
+    private let decoder = JSONDecoder()
     private var task: URLSessionWebSocketTask?
     private var streams: String = ""
     private var continuation: AsyncStream<MarketTick>.Continuation?
     private var reconnectAttempt = 0
     private var isCancelled = false
+    private var lastReportedLive: Bool?
 
     private struct TickerEnvelope: Decodable {
         struct Payload: Decodable {
@@ -393,13 +395,27 @@ nonisolated final class BinanceWebSocketProvider: NSObject, @unchecked Sendable 
                     if let text = String(data: data, encoding: .utf8) { self.handle(text) }
                 @unknown default: break
                 }
-                self.lock.withLock { self.reconnectAttempt = 0 }
-                let callback = self.onStateChange
-                DispatchQueue.main.async { callback?(true) }
+                let shouldNotifyLive: Bool = self.lock.withLock {
+                    self.reconnectAttempt = 0
+                    if self.lastReportedLive == true { return false }
+                    self.lastReportedLive = true
+                    return true
+                }
+                if shouldNotifyLive {
+                    let callback = self.onStateChange
+                    DispatchQueue.main.async { callback?(true) }
+                }
                 self.receiveLoop(for: socket)
             case .failure:
-                let callback = self.onStateChange
-                DispatchQueue.main.async { callback?(false) }
+                let shouldNotifyDown: Bool = self.lock.withLock {
+                    if self.lastReportedLive == false { return false }
+                    self.lastReportedLive = false
+                    return true
+                }
+                if shouldNotifyDown {
+                    let callback = self.onStateChange
+                    DispatchQueue.main.async { callback?(false) }
+                }
                 self.scheduleReconnect()
             }
         }
@@ -407,7 +423,7 @@ nonisolated final class BinanceWebSocketProvider: NSObject, @unchecked Sendable 
 
     private func handle(_ text: String) {
         guard let data = text.data(using: .utf8),
-              let env = try? JSONDecoder().decode(TickerEnvelope.self, from: data),
+              let env = try? decoder.decode(TickerEnvelope.self, from: data),
               let price = Double(env.data.c) else { return }
         let cont = lock.withLock { continuation }
         cont?.yield(MarketTick(symbol: env.data.s, price: price, volume: Double(env.data.v) ?? 0))
@@ -427,6 +443,7 @@ nonisolated final class BinanceWebSocketProvider: NSObject, @unchecked Sendable 
     private func disconnect() {
         let (oldTask, oldCont): (URLSessionWebSocketTask?, AsyncStream<MarketTick>.Continuation?) = lock.withLock {
             isCancelled = true
+            lastReportedLive = false
             let t = task
             let c = continuation
             task = nil
@@ -591,11 +608,17 @@ final class MarketDataService: ObservableObject {
         let cachedAt: Date
     }
 
+    /// Lightweight observable for live WebSocket health so price rows never re-render.
+    final class ConnectionStore: ObservableObject {
+        @Published fileprivate(set) var isWebSocketLive = false
+    }
+
     static let shared = MarketDataService()
 
     private(set) var provider: MarketDataProvider
     private let wsProvider = BinanceWebSocketProvider()
     let chart = ChartStore()
+    let connection = ConnectionStore()
 
     private var cells: [String: SymbolQuoteCell] = [:]
     private var pendingTicks: [String: MarketTick] = [:]
@@ -629,6 +652,11 @@ final class MarketDataService: ObservableObject {
 
     init(provider: MarketDataProvider = RESTMarketDataProvider(baseURL: MarketDefaults.baseURL)) {
         self.provider = provider
+        self.wsProvider.onStateChange = { [weak self] connected in
+            guard let self, self.connection.isWebSocketLive != connected else { return }
+            self.connection.isWebSocketLive = connected
+            self.updateRESTTickStream()
+        }
     }
 
     deinit {
@@ -669,6 +697,9 @@ final class MarketDataService: ObservableObject {
             wsTask = nil
             flushTask?.cancel()
             flushTask = nil
+            if connection.isWebSocketLive {
+                connection.isWebSocketLive = false
+            }
         }
     }
 
@@ -692,12 +723,34 @@ final class MarketDataService: ObservableObject {
         cell.apply(normalized)
     }
 
+    /// Seed a cell with a hydrated REST quote while preserving any fresher live tick price.
+    func seedHydratedQuote(_ quote: MarketQuote) {
+        let key = Self.normalize(quote.symbol)
+        let targetCell = cell(for: quote.symbol)
+        var normalized = quote
+        normalized.symbol = key
+        if let existing = targetCell.quote, existing.updatedAt > normalized.updatedAt {
+            normalized = normalized.applyingPrice(existing.price, at: existing.updatedAt)
+        }
+        targetCell.apply(normalized)
+    }
+
+    /// Clear cached candles and persisted quotes (used by Settings cache reset).
+    func clearCache() {
+        candleCache.removeAll()
+        cacheOrder.removeAll()
+        let url = Self.quoteCacheURL
+        Task.detached(priority: .utility) {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
     /// Fetch a quote once (no tick) for a symbol that has no value yet.
     func hydrateQuoteIfNeeded(symbol: String) async {
         let key = Self.normalize(symbol)
         if cells[key]?.quote != nil { return }
         if let quote = try? await provider.fetchQuote(symbol: symbol) {
-            seedQuote(quote)
+            seedHydratedQuote(quote)
             persistQuotes()
         }
     }
@@ -738,7 +791,7 @@ final class MarketDataService: ObservableObject {
                     for await (_, quote) in group {
                         if Task.isCancelled { return }
                         if let quote {
-                            self.seedQuote(quote)
+                            self.seedHydratedQuote(quote)
                             didSeed = true
                         }
                     }
@@ -815,6 +868,34 @@ final class MarketDataService: ObservableObject {
         }
     }
 
+    nonisolated static func isBinanceStreamable(_ symbol: String) -> Bool {
+        let upper = symbol.uppercased()
+        guard !upper.contains("."), !upper.contains("TOTAL") else { return false }
+        return (upper.hasSuffix("USDT") && upper.count > 4) || (upper.hasSuffix("BTC") && upper.count > 3 && upper != "BTC")
+    }
+
+    private func updateRESTTickStream() {
+        tickTask?.cancel()
+        tickTask = nil
+        let symbols = Array(subscribedSymbols)
+        guard !symbols.isEmpty, isPollingActive else { return }
+        let restSymbols: [String]
+        if provider is RESTMarketDataProvider, connection.isWebSocketLive {
+            // Skip Binance-streamed crypto pairs while WebSocket is live; auto-resume on disconnect.
+            restSymbols = symbols.filter { !Self.isBinanceStreamable($0) }
+        } else {
+            restSymbols = symbols
+        }
+        guard !restSymbols.isEmpty else { return }
+        let stream = provider.tickStream(symbols: restSymbols)
+        tickTask = Task { [weak self] in
+            for await tick in stream {
+                if Task.isCancelled { return }
+                self?.enqueue(tick)
+            }
+        }
+    }
+
     private func restartTickStream() {
         tickTask?.cancel()
         tickTask = nil
@@ -822,18 +903,9 @@ final class MarketDataService: ObservableObject {
         wsTask = nil
         let symbols = Array(subscribedSymbols)
         guard !symbols.isEmpty, isPollingActive else { return }
-        let stream = provider.tickStream(symbols: symbols)
-        tickTask = Task { [weak self] in
-            for await tick in stream {
-                if Task.isCancelled { return }
-                self?.enqueue(tick)
-            }
-        }
+        updateRESTTickStream()
         if provider is RESTMarketDataProvider {
-            let cryptoSymbols = symbols.filter { upper in
-                !upper.contains(".") && !upper.contains("TOTAL") &&
-                    ((upper.hasSuffix("USDT") && upper.count > 4) || (upper.hasSuffix("BTC") && upper.count > 3 && upper != "BTC"))
-            }
+            let cryptoSymbols = symbols.filter(Self.isBinanceStreamable)
             if !cryptoSymbols.isEmpty {
                 let wsStream = wsProvider.tickStream(symbols: cryptoSymbols)
                 wsTask = Task { [weak self] in
@@ -842,7 +914,11 @@ final class MarketDataService: ObservableObject {
                         self?.enqueue(tick)
                     }
                 }
+            } else if connection.isWebSocketLive {
+                connection.isWebSocketLive = false
             }
+        } else if connection.isWebSocketLive {
+            connection.isWebSocketLive = false
         }
     }
 
@@ -915,7 +991,37 @@ final class MarketDataService: ObservableObject {
         return fetched
     }
 
-    func loadChart(symbol: String, range: MarketTimeRange) {
+    /// Expose fresh in-memory candles to `CandleFeed` so Live Chart / Signal sheets paint immediately.
+    func cachedCandles(symbol: String, interval: String) -> (candles: [Candle], savedAt: Date)? {
+        let targetSym = Self.normalize(symbol)
+        let targetTF = interval.lowercased()
+        var best: CachedSeries?
+        for (key, entry) in candleCache {
+            let parts = key.split(separator: "|", omittingEmptySubsequences: false)
+            guard parts.count >= 2,
+                  Self.normalize(String(parts[0])) == targetSym,
+                  !entry.candles.isEmpty else { continue }
+            let keyTF: String
+            if parts.count >= 3 && parts[2] == "full" {
+                keyTF = String(parts[1]).lowercased()
+            } else if let range = MarketTimeRange(rawValue: String(parts[1])) {
+                keyTF = Self.interval(for: symbol, range: range).lowercased()
+            } else {
+                continue
+            }
+            guard keyTF == targetTF else { continue }
+            if best == nil || entry.cachedAt > best!.cachedAt {
+                best = entry
+            }
+        }
+        guard let best else { return nil }
+        let mapped = best.candles.map {
+            Candle(time: $0.time, open: $0.open, high: $0.high, low: $0.low, close: $0.close, volume: $0.volume)
+        }
+        return (mapped, best.cachedAt)
+    }
+
+    func loadChart(symbol: String, range: MarketTimeRange, clearExisting: Bool = true) {
         let chartKey = Self.chartKey(symbol: symbol, range: range)
         if chart.loadedKey == chartKey, !chart.candles.isEmpty { return }
 
@@ -942,10 +1048,28 @@ final class MarketDataService: ObservableObject {
             return
         }
 
+        // Reuse fresh candles already downloaded by the Live Chart / Signals tab.
+        if !range.wantsFullHistory,
+           let shared = CandleFeed.cachedCandlesForMarket(symbol: symbol, interval: interval),
+           shared.candles.count >= 20 {
+            store(shared.candles, for: cacheKey)
+            chart.candles = shared.candles
+            chart.loadedKey = chartKey
+            chart.errorMessage = nil
+            chart.isTransitioning = false
+            chart.isLoading = false
+            if Date().timeIntervalSince(shared.savedAt) > Self.staleness(for: range) {
+                refreshInBackground(symbol: symbol, range: range, interval: interval, cacheKey: cacheKey, chartKey: chartKey, requestID: requestID)
+            }
+            return
+        }
+
         chart.isTransitioning = true
-        chart.isLoading = true
+        chart.isLoading = clearExisting || chart.candles.isEmpty
         chart.errorMessage = nil
-        chart.candles = []
+        if clearExisting {
+            chart.candles = []
+        }
 
         let requestLimit = range.requestLimit
         chartTask = Task { [weak self] in
@@ -974,7 +1098,7 @@ final class MarketDataService: ObservableObject {
     func reloadChart(symbol: String, range: MarketTimeRange) {
         candleCache.removeValue(forKey: Self.cacheKey(symbol: symbol, range: range))
         chart.loadedKey = ""
-        loadChart(symbol: symbol, range: range)
+        loadChart(symbol: symbol, range: range, clearExisting: false)
     }
 
     private func refreshInBackground(symbol: String, range: MarketTimeRange, interval: String, cacheKey: String, chartKey: String, requestID: UUID) {

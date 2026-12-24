@@ -5,20 +5,30 @@ import SwiftUI
 /// Content tabs under the chart.
 nonisolated enum MarketDetailTab: String, CaseIterable, Identifiable {
     case overview = "Overview"
-    case news = "News"
-    case minds = "Minds"
-    case ideas = "Ideas"
+    case signals = "Signals"
+    case journal = "Journal"
+    case stats = "Stats"
     var id: String { rawValue }
 
     /// Persian tab title shown in the detail screen.
     var title: String {
         switch self {
         case .overview: return "نمای کلی"
-        case .news: return "اخبار"
-        case .minds: return "دیدگاه‌ها"
-        case .ideas: return "ایده‌ها"
+        case .signals: return "سیگنال‌ها"
+        case .journal: return "ژورنال"
+        case .stats: return "آمار"
         }
     }
+}
+
+nonisolated struct SymbolCandleStats: Sendable {
+    let high: Double
+    let low: Double
+    let averageRangePercent: Double
+    let averageVolume: Double
+    let changePercent: Double
+    let positionInRange: Double
+    let count: Int
 }
 
 @MainActor
@@ -86,11 +96,14 @@ final class SymbolDetailViewModel: ObservableObject {
     }
 
     /// Compute "all time" % change from the shared full-history daily cache.
+    /// Delayed briefly so the main chart request always finishes first.
     private func loadAllTimeChange() {
         allTimeTask?.cancel()
         let symbolID = self.symbol.id
         allTimeTask = Task { [weak self] in
-            guard let self,
+            try? await Task.sleep(for: .milliseconds(450))
+            guard !Task.isCancelled,
+                  let self,
                   let candles = await self.service.loadFullDailyHistory(symbol: symbolID),
                   !Task.isCancelled,
                   let first = candles.first, let last = candles.last, first.open > 0 else { return }
@@ -99,6 +112,41 @@ final class SymbolDetailViewModel: ObservableObject {
             guard delta.isFinite, pct.isFinite else { return }
             self.allTimeChange = (delta: delta, percent: pct)
         }
+    }
+
+    nonisolated static func candleStats(from candles: [MarketCandle]) -> SymbolCandleStats? {
+        guard candles.count >= 2, let first = candles.first, let last = candles.last else { return nil }
+        var high = -Double.infinity
+        var low = Double.infinity
+        var rangePctSum = 0.0
+        var volumeSum = 0.0
+        var validRanges = 0
+        for c in candles {
+            if c.high > high { high = c.high }
+            if c.low < low { low = c.low }
+            if c.low > 0 {
+                rangePctSum += (c.high - c.low) / c.low * 100
+                validRanges += 1
+            }
+            if let v = c.volume, v.isFinite && v > 0 {
+                volumeSum += v
+            }
+        }
+        guard high.isFinite, low.isFinite, high >= low else { return nil }
+        let span = high - low
+        let pos = span > 0 ? min(max((last.close - low) / span, 0), 1) : 0.5
+        let changePct = first.open > 0 ? (last.close - first.open) / first.open * 100 : 0
+        let avgRange = validRanges > 0 ? rangePctSum / Double(validRanges) : 0
+        let avgVol = volumeSum / Double(candles.count)
+        return SymbolCandleStats(
+            high: high,
+            low: low,
+            averageRangePercent: avgRange,
+            averageVolume: avgVol,
+            changePercent: changePct,
+            positionInRange: pos,
+            count: candles.count
+        )
     }
 
     // MARK: Static editorial content (preview copy until a news endpoint is wired)

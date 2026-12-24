@@ -372,6 +372,15 @@ nonisolated enum MarketFormat {
         if value >= 0.0001 { return String(format: "%.5f", value) }
         return String(format: "%.7f", value)
     }
+
+    /// Compact volume label (e.g. 1.2B, 45.3M, 12.4K).
+    static func compactVolume(_ value: Double) -> String {
+        guard value.isFinite, value > 0 else { return "—" }
+        if value >= 1_000_000_000 { return String(format: "%.2fB", value / 1_000_000_000) }
+        if value >= 1_000_000 { return String(format: "%.2fM", value / 1_000_000) }
+        if value >= 1_000 { return String(format: "%.1fK", value / 1_000) }
+        return String(format: "%.0f", value)
+    }
 }
 
 // MARK: - Section & Watchlist Tag Models

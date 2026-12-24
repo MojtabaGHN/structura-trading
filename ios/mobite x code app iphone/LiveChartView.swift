@@ -193,6 +193,28 @@ final class CandleFeed: ObservableObject {
         filterCached(recentCandles[cacheKey], interval: interval, requiresFreshCrypto: requiresFreshCrypto)
     }
 
+    /// Share fresh in-memory candles with the Watchlist/Market detail chart to avoid duplicate fetches.
+    static func cachedCandlesForMarket(symbol: String, interval: String) -> (candles: [MarketCandle], savedAt: Date)? {
+        let targetSym = MarketDataService.normalize(symbol)
+        let targetTF = interval.lowercased()
+        var best: CachedCandles?
+        for (key, entry) in recentCandles {
+            let parts = key.split(separator: "|", omittingEmptySubsequences: false)
+            guard parts.count >= 4,
+                  MarketDataService.normalize(String(parts[1])) == targetSym,
+                  String(parts[2]).lowercased() == targetTF,
+                  !entry.candles.isEmpty else { continue }
+            if best == nil || entry.savedAt > best!.savedAt {
+                best = entry
+            }
+        }
+        guard let best else { return nil }
+        let mapped = best.candles.map {
+            MarketCandle(time: $0.time, open: $0.open, high: $0.high, low: $0.low, close: $0.close, volume: $0.volume)
+        }
+        return (mapped, best.savedAt)
+    }
+
     private static func readCachedAsync(for cacheKey: String, interval: String, requiresFreshCrypto: Bool) async -> CachedCandles? {
         if let mem = recentCandles[cacheKey] {
             return filterCached(mem, interval: interval, requiresFreshCrypto: requiresFreshCrypto)
@@ -789,12 +811,42 @@ final class CandleFeed: ObservableObject {
         isDisplayingCached = false
     }
 
+    /// Clear in-memory and disk candle caches (used by Settings cache reset).
+    static func clearCache() {
+        recentCandles.removeAll()
+        let dir = URL.cachesDirectory.appending(path: "CandleCache", directoryHint: .isDirectory)
+        Task.detached(priority: .utility) {
+            try? FileManager.default.removeItem(at: dir)
+        }
+    }
+
+    /// Patch the forming candle's close/high/low with a live WebSocket tick price.
+    func applyLivePrice(_ price: Double) {
+        guard price.isFinite, price > 0, !candles.isEmpty else { return }
+        let idx = candles.count - 1
+        let last = candles[idx]
+        guard last.close != price || price > last.high || price < last.low else { return }
+        candles[idx] = Candle(
+            time: last.time,
+            open: last.open,
+            high: max(last.high, price),
+            low: min(last.low, price),
+            close: price,
+            volume: last.volume
+        )
+    }
+
     func hydrateFromCache(baseURL: String, symbol: String, interval: String, includeHistory: Bool = false, requiresFreshCrypto: Bool = false) {
         let cacheKey = "\(baseURL)|\(symbol)|\(interval)|\(includeHistory)"
         errorMessage = nil
         if let cached = Self.readCachedMemory(for: cacheKey, interval: interval, requiresFreshCrypto: requiresFreshCrypto) {
             candles = cached.candles
             isDisplayingCached = Date().timeIntervalSince(cached.savedAt) >= 6
+        } else if !includeHistory,
+                  let shared = MarketDataService.shared.cachedCandles(symbol: symbol, interval: interval),
+                  let filtered = Self.filterCached(CachedCandles(candles: shared.candles, savedAt: shared.savedAt), interval: interval, requiresFreshCrypto: requiresFreshCrypto) {
+            candles = filtered.candles
+            isDisplayingCached = Date().timeIntervalSince(filtered.savedAt) >= 6
         } else {
             candles = []
             isDisplayingCached = false
@@ -2595,11 +2647,24 @@ struct LiveChartPanel: View {
                     sleepSeconds = 20
                 } else if isIran {
                     sleepSeconds = 60
+                } else if MarketDataService.isBinanceStreamable(symbol) && MarketDataService.shared.connection.isWebSocketLive {
+                    sleepSeconds = 15
                 } else {
                     sleepSeconds = 5
                 }
                 do { try await Task.sleep(for: .seconds(sleepSeconds)) }
                 catch { return }
+            }
+        }
+        .task(id: "\(symbol)|\(isActive)|\(scenePhase == .active)") {
+            guard isActive && scenePhase == .active,
+                  MarketDataService.isBinanceStreamable(symbol) else { return }
+            let cell = MarketDataService.shared.cell(for: symbol)
+            for await quote in cell.$quote.values {
+                if Task.isCancelled { return }
+                guard let quote,
+                      Date().timeIntervalSince(quote.updatedAt) < 15 else { continue }
+                feed.applyLivePrice(quote.price)
             }
         }
     }

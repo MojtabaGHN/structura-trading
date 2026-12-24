@@ -87,33 +87,46 @@ struct MarketWatchlistRow: View {
     }
 }
 
-/// Isolated price + delta cell so ticks repaint only these two lines.
+/// Isolated price + sparkline + delta cell so ticks repaint only this cell.
 private struct PriceCell: View {
     @ObservedObject var cell: MarketDataService.SymbolQuoteCell
     let symbol: MarketSymbol
 
     var body: some View {
-        VStack(alignment: .trailing, spacing: 2) {
-            if let quote = cell.quote {
-                Text(MarketFormat.price(quote.price, symbol: symbol))
-                    .font(.marketPrice(15, weight: .semibold))
-                    .foregroundStyle(MarketTheme.text)
-                    .lineLimit(1)
-                    .marketPriceFlash(token: cell.flashToken, direction: cell.lastTickDirection)
-
-                Text(MarketFormat.percent(quote.changePercent))
-                    .font(.marketPrice(12, weight: .medium))
-                    .foregroundStyle(quote.isPositive ? MarketTheme.bullish : MarketTheme.bearish)
-                    .lineLimit(1)
-            } else {
-                Text("—")
-                    .font(.marketPrice(15, weight: .semibold))
-                    .foregroundStyle(MarketTheme.tertiaryText)
-                Text(" ")
-                    .font(.marketPrice(12))
+        HStack(spacing: 10) {
+            if let quote = cell.quote, quote.sparkline.count >= 2 {
+                MarketSparkline(
+                    values: quote.sparkline,
+                    color: quote.isPositive ? MarketTheme.bullish : MarketTheme.bearish,
+                    lineWidth: 1.35,
+                    filled: true
+                )
+                .frame(width: 44, height: 22)
+                .accessibilityHidden(true)
             }
+
+            VStack(alignment: .trailing, spacing: 2) {
+                if let quote = cell.quote {
+                    Text(MarketFormat.price(quote.price, symbol: symbol))
+                        .font(.marketPrice(15, weight: .semibold))
+                        .foregroundStyle(MarketTheme.text)
+                        .lineLimit(1)
+                        .marketPriceFlash(token: cell.flashToken, direction: cell.lastTickDirection)
+
+                    Text(MarketFormat.percent(quote.changePercent))
+                        .font(.marketPrice(12, weight: .medium))
+                        .foregroundStyle(quote.isPositive ? MarketTheme.bullish : MarketTheme.bearish)
+                        .lineLimit(1)
+                } else {
+                    Text("—")
+                        .font(.marketPrice(15, weight: .semibold))
+                        .foregroundStyle(MarketTheme.tertiaryText)
+                    Text(" ")
+                        .font(.marketPrice(12))
+                }
+            }
+            .frame(minWidth: 80, alignment: .trailing)
         }
-        .frame(minWidth: 84, alignment: .trailing)
     }
 }
 

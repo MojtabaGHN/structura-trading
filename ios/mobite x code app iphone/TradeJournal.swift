@@ -771,7 +771,54 @@ struct TradesJournalView: View {
         }
         let resolvedCount = targetTrades.count + stopCount
         let winRate = resolvedCount == 0 ? "—" : (Double(targetTrades.count) / Double(resolvedCount)).formatted(.percent.precision(.fractionLength(1)))
-        let totalR = targetTrades.reduce(0.0) { $0 + $1.rrRatio } - Double(stopCount)
+        let grossWinR = targetTrades.reduce(0.0) { $0 + $1.rrRatio }
+        let grossLossR = Double(stopCount)
+        let totalR = grossWinR - grossLossR
+        let profitFactorText: String = {
+            guard resolvedCount > 0 else { return "—" }
+            if grossLossR == 0 { return grossWinR > 0 ? "∞" : "—" }
+            return (grossWinR / grossLossR).formatted(.number.precision(.fractionLength(2)))
+        }()
+        let resolvedChronological = store.trades
+            .filter { $0.serverStatus != "unresolved" && ($0.status == .target || $0.status == .stop) }
+            .sorted { ($0.serverCandleAt ?? $0.confirmedAt) < ($1.serverCandleAt ?? $1.confirmedAt) }
+        var equity = 0.0
+        var peak = 0.0
+        var maxDrawdown = 0.0
+        var equityPoints: [Double] = [0.0]
+        var rBySymbol: [String: Double] = [:]
+        for trade in resolvedChronological {
+            let delta = trade.status == .target ? trade.rrRatio : -1.0
+            equity += delta
+            peak = max(peak, equity)
+            maxDrawdown = max(maxDrawdown, peak - equity)
+            equityPoints.append(equity)
+            rBySymbol[trade.ticker, default: 0] += delta
+        }
+        let expectancyText: String = {
+            guard resolvedCount > 0 else { return "—" }
+            let exp = totalR / Double(resolvedCount)
+            return "\(exp >= 0 ? "+" : "")\(exp.formatted(.number.precision(.fractionLength(2))))R"
+        }()
+        let bestSymbol = rBySymbol.max(by: { $0.value < $1.value })
+        let worstSymbol = rBySymbol.min(by: { $0.value < $1.value })
+        func strategyMetrics(matching token: String) -> (count: Int, wins: Int, netR: Double) {
+            var count = 0
+            var wins = 0
+            var netR = 0.0
+            for trade in resolvedChronological where trade.label.localizedCaseInsensitiveContains(token) {
+                count += 1
+                if trade.status == .target {
+                    wins += 1
+                    netR += trade.rrRatio
+                } else {
+                    netR -= 1.0
+                }
+            }
+            return (count, wins, netR)
+        }
+        let bosStats = strategyMetrics(matching: "BOS")
+        let chochStats = strategyMetrics(matching: "CHoCH")
         let rColor: Color = totalR > 0 ? ChartPalette.up : (totalR < 0 ? ChartPalette.down : .primary)
 
         return VStack(spacing: 10) {
@@ -828,6 +875,31 @@ struct TradesJournalView: View {
                 filterChip("ضرر", value: stopCount.formatted(), tint: ChartPalette.down, filter: .stop)
             }
 
+            if resolvedCount > 0 {
+                if equityPoints.count >= 3 {
+                    equityCurveCard(points: equityPoints, totalR: totalR)
+                }
+                let columns = [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)]
+                LazyVGrid(columns: columns, spacing: 8) {
+                    metricPill("ضریب سود (PF)", value: profitFactorText, tint: .primary)
+                    metricPill("حداکثر افت (DD)", value: maxDrawdown > 0 ? "−\(maxDrawdown.formatted(.number.precision(.fractionLength(2))))R" : "0.00R", tint: maxDrawdown > 0 ? ChartPalette.down : .secondary)
+                    metricPill("امید ریاضی", value: expectancyText, tint: totalR >= 0 ? ChartPalette.up : ChartPalette.down)
+                    if let bestSymbol, bestSymbol.value > 0 {
+                        metricPill("بهترین نماد", value: "\(bestSymbol.key) +\(bestSymbol.value.formatted(.number.precision(.fractionLength(1))))R", tint: ChartPalette.up)
+                    } else if let worstSymbol, worstSymbol.value < 0 {
+                        metricPill("ضعیف‌ترین نماد", value: "\(worstSymbol.key) \(worstSymbol.value.formatted(.number.precision(.fractionLength(1))))R", tint: ChartPalette.down)
+                    }
+                    if bosStats.count > 0 {
+                        let wr = Int((Double(bosStats.wins) / Double(bosStats.count) * 100).rounded())
+                        metricPill("BOS · \(bosStats.count) معامله", value: "\(wr)٪ | \(bosStats.netR >= 0 ? "+" : "")\(bosStats.netR.formatted(.number.precision(.fractionLength(1))))R", tint: bosStats.netR >= 0 ? ChartPalette.up : ChartPalette.down)
+                    }
+                    if chochStats.count > 0 {
+                        let wr = Int((Double(chochStats.wins) / Double(chochStats.count) * 100).rounded())
+                        metricPill("CHoCH · \(chochStats.count) معامله", value: "\(wr)٪ | \(chochStats.netR >= 0 ? "+" : "")\(chochStats.netR.formatted(.number.precision(.fractionLength(1))))R", tint: chochStats.netR >= 0 ? ChartPalette.up : ChartPalette.down)
+                    }
+                }
+            }
+
             if reviewCount > 0 {
                 Button {
                     navPath = [.filter(.review)]
@@ -853,6 +925,57 @@ struct TradesJournalView: View {
         }
     }
 
+    private func equityCurveCard(points: [Double], totalR: Double) -> some View {
+        let lineColor = totalR >= 0 ? ChartPalette.up : ChartPalette.down
+        let minV = min(points.min() ?? 0, 0)
+        let maxV = max(points.max() ?? 0, 0)
+        let span = max(maxV - minV, 0.001)
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("منحنی رشد سرمایه (R تجمعی)")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text("\(points.count - 1) معامله بسته")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            GeometryReader { geo in
+                let w = geo.size.width
+                let h = geo.size.height
+                let zeroY = h - CGFloat((0 - minV) / span) * h
+                let stepX = points.count > 1 ? w / CGFloat(points.count - 1) : w
+                let curvePath = Path { path in
+                    for (i, val) in points.enumerated() {
+                        let x = CGFloat(i) * stepX
+                        let y = h - CGFloat((val - minV) / span) * h
+                        if i == 0 { path.move(to: CGPoint(x: x, y: y)) }
+                        else { path.addLine(to: CGPoint(x: x, y: y)) }
+                    }
+                }
+                let fillPath = Path { path in
+                    path.addPath(curvePath)
+                    path.addLine(to: CGPoint(x: w, y: zeroY))
+                    path.addLine(to: CGPoint(x: 0, y: zeroY))
+                    path.closeSubpath()
+                }
+                ZStack {
+                    Path { p in
+                        p.move(to: CGPoint(x: 0, y: zeroY))
+                        p.addLine(to: CGPoint(x: w, y: zeroY))
+                    }
+                    .stroke(Color.secondary.opacity(0.35), style: StrokeStyle(lineWidth: 0.8, dash: [3, 3]))
+                    fillPath.fill(LinearGradient(colors: [lineColor.opacity(0.22), lineColor.opacity(0.02)], startPoint: .top, endPoint: .bottom))
+                    curvePath.stroke(lineColor, style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
+                }
+            }
+            .frame(height: 62)
+            .environment(\.layoutDirection, .leftToRight)
+        }
+        .padding(12)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
+    }
+
     private func filterChip(_ title: LocalizedStringKey, value: String, tint: Color, filter: JournalFilter) -> some View {
         Button {
             navPath = [.filter(filter)]
@@ -871,6 +994,25 @@ struct TradesJournalView: View {
             .contentShape(RoundedRectangle(cornerRadius: 12))
         }
         .buttonStyle(.plain)
+    }
+
+    private func metricPill(_ title: String, value: String, tint: Color) -> some View {
+        HStack(spacing: 6) {
+            Text(title)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            Text(value)
+                .font(.caption.bold().monospacedDigit())
+                .foregroundStyle(tint)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+                .environment(\.layoutDirection, .leftToRight)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10))
     }
 
     private func tradeRow(_ trade: ConfirmedTrade) -> some View {

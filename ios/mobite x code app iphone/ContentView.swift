@@ -530,13 +530,15 @@ final class SignalsViewModel: ObservableObject {
         loadCachedStateAsync()
     }
 
-    private func applySignals(_ updated: [OteSignal]) {
+    private func applySignals(_ updated: [OteSignal], verifyWitnesses: Bool = true) {
         guard signals != updated else { return }
         signals = updated
         marketCounts = MarketSignalCounts(signals: updated)
         rebuildSignalIndex()
         recomputeDerivedFilters()
-        verifyStrongPairWitnesses()
+        if verifyWitnesses {
+            verifyStrongPairWitnesses()
+        }
     }
 
     private func applyTelegramAlerts(_ updated: [TelegramSignalAlert]) {
@@ -713,7 +715,7 @@ final class SignalsViewModel: ObservableObject {
         let signalsURL = Self.signalsCacheURL
         let alertsURL = Self.alertsCacheURL
         Task(priority: .userInitiated) {
-            let loadedSignals: CachedSignalsPayload? = await Task.detached(priority: .userInitiated) {
+            async let signalsTask: CachedSignalsPayload? = Task.detached(priority: .userInitiated) {
                 guard let data = try? Data(contentsOf: signalsURL),
                       let cached = try? JSONDecoder().decode(CachedSignalsPayload.self, from: data),
                       cached.baseURL == expectedBaseURL, !cached.signals.isEmpty,
@@ -722,21 +724,23 @@ final class SignalsViewModel: ObservableObject {
                 return cached
             }.value
 
-            if !self.hasSyncedLiveFeed, self.signals.isEmpty, let loadedSignals {
-                self.applySignals(loadedSignals.signals)
-                self.lastSnapshotVersion = loadedSignals.snapshotVersion
-                if let ms = loadedSignals.lastUpdatedMs {
-                    self.lastUpdated = Date(timeIntervalSince1970: ms / 1000.0)
-                }
-            }
-
-            let loadedAlerts: CachedAlertsPayload? = await Task.detached(priority: .userInitiated) {
+            async let alertsTask: CachedAlertsPayload? = Task.detached(priority: .userInitiated) {
                 guard let data = try? Data(contentsOf: alertsURL),
                       let cached = try? JSONDecoder().decode(CachedAlertsPayload.self, from: data),
                       !cached.alerts.isEmpty else { return nil }
                 return cached
             }.value
 
+            let loadedSignals = await signalsTask
+            if !self.hasSyncedLiveFeed, self.signals.isEmpty, let loadedSignals {
+                self.applySignals(loadedSignals.signals, verifyWitnesses: false)
+                self.lastSnapshotVersion = loadedSignals.snapshotVersion
+                if let ms = loadedSignals.lastUpdatedMs {
+                    self.lastUpdated = Date(timeIntervalSince1970: ms / 1000.0)
+                }
+            }
+
+            let loadedAlerts = await alertsTask
             if !self.hasLoadedAlerts, self.telegramAlerts.isEmpty, let loadedAlerts {
                 self.applyTelegramAlerts(loadedAlerts.alerts)
                 if let ms = loadedAlerts.lastUpdatedMs {
@@ -793,6 +797,14 @@ final class SignalsViewModel: ObservableObject {
             return "confirm"
         }
         return signal.decision
+    }
+
+    func preferredChartTimeframe(for rawSymbol: String) -> String {
+        if ChartSymbolCatalog.isIranStock(rawSymbol) { return "1d" }
+        if let active = liveSignal(forSymbol: rawSymbol) {
+            return active.timeframe
+        }
+        return "15m"
     }
 
     func openChart(symbol: String, timeframe: String, signalID: String? = nil) {
@@ -1204,6 +1216,7 @@ final class SignalsViewModel: ObservableObject {
             let incoming = decoded.signals ?? []
             guard requestedRevision == signalDecisionRevision else { return }
             applySignals(incoming)
+            hasSyncedLiveFeed = true
             lastSnapshotVersion = decoded.snapshotVersion
             if errorMessage != nil { errorMessage = nil }
             if listSyncWarning != nil { listSyncWarning = nil }
@@ -1983,10 +1996,13 @@ struct ContentView: View {
                 selectedTab = 2
             }
         }
+        .onChange(of: journalCredentialRevision) { _, _ in
+            Task { await vm.fetchTelegramAlerts(force: true) }
+        }
         .task(id: "\(scenePhase == .active)|\(journalCredentialRevision)") {
             guard scenePhase == .active else { return }
             async let journalTask: () = vm.tradeStore.monitor()
-            async let alertsTask: () = vm.fetchTelegramAlerts(force: true)
+            async let alertsTask: () = vm.fetchTelegramAlerts(force: false)
             _ = await (journalTask, alertsTask)
         }
         .task(id: "\(scenePhase == .active)|\(selectedTab)") {
@@ -2002,8 +2018,9 @@ struct ContentView: View {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(interval))
                 guard !Task.isCancelled else { break }
-                await vm.fetchSignals(forceScan: false)
-                await vm.fetchTelegramAlerts(force: false)
+                async let signalsTask: () = vm.fetchSignals(forceScan: false)
+                async let alertsTask: () = vm.fetchTelegramAlerts(force: false)
+                _ = await (signalsTask, alertsTask)
             }
         }
     }
@@ -2697,10 +2714,37 @@ final class SignalChartCache {
         }
     }
 
-    private static var diskDirectory: URL {
+    nonisolated private static var diskDirectory: URL {
         URL.cachesDirectory
             .appending(path: "StructuraCache", directoryHint: .isDirectory)
             .appending(path: "ServerChartPNG", directoryHint: .isDirectory)
+    }
+
+    func clearCache() {
+        entries.removeAllObjects()
+        let dir = Self.diskDirectory
+        Task.detached(priority: .utility) {
+            try? FileManager.default.removeItem(at: dir)
+        }
+    }
+
+    nonisolated static func totalAppCacheBytes() -> Int64 {
+        let fm = FileManager.default
+        let dirs = [
+            diskDirectory,
+            URL.cachesDirectory.appending(path: "CandleCache", directoryHint: .isDirectory),
+            URL.cachesDirectory.appending(path: "StructuraMarket", directoryHint: .isDirectory)
+        ]
+        var total: Int64 = 0
+        for dir in dirs {
+            guard let enumerator = fm.enumerator(at: dir, includingPropertiesForKeys: [.fileSizeKey], options: .skipsHiddenFiles) else { continue }
+            for case let fileURL as URL in enumerator {
+                if let size = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize {
+                    total += Int64(size)
+                }
+            }
+        }
+        return total
     }
 
     private static func normalizedKeyURL(for url: URL) -> URL {
@@ -4246,10 +4290,13 @@ struct StrategySettingsView: View {
 
 struct SettingsSheet: View {
     @ObservedObject var vm: SignalsViewModel
+    @ObservedObject private var wsConnection = MarketDataService.shared.connection
     @AppStorage("forward_cloud_credential_revision") private var journalCredentialRevision = 0
     @State private var forwardToken = ""
     @State private var forwardSettingsError: String?
     @State private var draftBaseURL = ""
+    @State private var cacheSizeBytes: Int64?
+    @State private var cacheClearedNotice = false
     @AppStorage("app_appearance") private var appearance = "system"
     @AppStorage("trade_rr_ratio") private var rrRatio = 1.0
     @AppStorage("trade_wave_buffer_pct") private var waveBuffer = 2.0
@@ -4304,6 +4351,42 @@ struct SettingsSheet: View {
                     Text("کلید ژورنال را یک‌بار وارد کنید. برنامه ژورنال را هنگام باز شدن از سرور می‌خواند.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
+                Section("وضعیت اتصال و کش") {
+                    connectionRow(
+                        title: "سرور سیگنال",
+                        isOK: vm.errorMessage == nil && vm.lastUpdated != nil,
+                        detail: vm.errorMessage != nil ? "خطای اتصال" : (vm.lastUpdated.map { $0.formatted(date: .omitted, time: .shortened) } ?? "در حال دریافت…")
+                    )
+                    connectionRow(
+                        title: "WebSocket بایننس",
+                        isOK: wsConnection.isWebSocketLive,
+                        detail: wsConnection.isWebSocketLive ? "متصل (زنده)" : "حالت REST"
+                    )
+                    connectionRow(
+                        title: "ژورنال فوروارد تست",
+                        isOK: vm.tradeStore.serverSyncError == nil && vm.tradeStore.lastServerSync != nil,
+                        detail: vm.tradeStore.serverSyncError != nil ? "خطای همگام‌سازی" : (vm.tradeStore.lastServerSync.map { $0.formatted(date: .omitted, time: .shortened) } ?? "بررسی نشده")
+                    )
+                    LabeledContent("حجم کش دیسک") {
+                        Text(cacheSizeBytes.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "…")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    Button("پاک‌سازی کش تصاویر و کندل‌ها", role: .destructive) {
+                        SignalChartCache.shared.clearCache()
+                        CandleFeed.clearCache()
+                        MarketDataService.shared.clearCache()
+                        URLCache.shared.removeAllCachedResponses()
+                        cacheSizeBytes = 0
+                        cacheClearedNotice = true
+                        UINotificationFeedbackGenerator().notificationOccurred(.success)
+                    }
+                    if cacheClearedNotice {
+                        Text("کش با موفقیت پاک شد.")
+                            .font(.caption)
+                            .foregroundStyle(.green)
+                    }
+                }
                 Section("درباره برنامه") {
                     LabeledContent("نسخه", value: "\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "–") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "–"))")
                 }
@@ -4331,6 +4414,11 @@ struct SettingsSheet: View {
             .onAppear {
                 if draftBaseURL.isEmpty { draftBaseURL = vm.baseURL }
             }
+            .task {
+                cacheSizeBytes = await Task.detached(priority: .utility) {
+                    SignalChartCache.totalAppCacheBytes()
+                }.value
+            }
             .navigationTitle("تنظیمات اتصال")
             .preferredColorScheme(appearance == "light" ? .light : appearance == "dark" ? .dark : nil)
             .navigationBarTitleDisplayMode(.inline)
@@ -4341,6 +4429,21 @@ struct SettingsSheet: View {
             }
         }
         .environment(\.layoutDirection, .rightToLeft)
+    }
+
+    private func connectionRow(title: String, isOK: Bool, detail: String) -> some View {
+        LabeledContent {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(isOK ? Color.green : Color.orange)
+                    .frame(width: 7, height: 7)
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        } label: {
+            Text(title)
+        }
     }
 }
 

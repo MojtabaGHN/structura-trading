@@ -39,6 +39,10 @@ struct MarketWatchlistTab: View {
             )
             .toolbar(.hidden, for: .navigationBar)
             .navigationDestination(item: $selectedSymbol) { symbol in
+                let normalizedID = MarketDataService.normalize(symbol.id)
+                let matchingTrades = vm.tradeStore.trades.filter {
+                    MarketDataService.normalize($0.symbol) == normalizedID
+                }
                 MarketSymbolDetailScreen(
                     symbol: symbol,
                     service: watchlistVM.service,
@@ -46,14 +50,18 @@ struct MarketWatchlistTab: View {
                     onSwitchSymbol: { next in selectedSymbol = next },
                     onOpenFullscreenChart: nil,
                     onTrade: { target in
-                        vm.openChart(symbol: target.id, timeframe: "1d")
+                        vm.openChart(symbol: target.id, timeframe: vm.preferredChartTimeframe(for: target.id))
+                    },
+                    activeSignals: vm.liveSignals(forSymbol: symbol.id),
+                    symbolTrades: matchingTrades,
+                    onOpenSignalChart: { sig in
+                        vm.openChart(symbol: sig.symbol, timeframe: sig.timeframe, signalID: sig.id)
                     }
                 )
                 .id(symbol.id)
             }
         }
         .environment(\.layoutDirection, .leftToRight)
-        .preferredColorScheme(.light)
         .sheet(isPresented: $showSettings) {
             SettingsSheet(vm: vm)
         }
