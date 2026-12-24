@@ -1039,7 +1039,29 @@ nonisolated struct ChartLayout {
     var analysis: AnalysisGeometry? = nil
     var intervalSeconds: Double = 300
     var serverStyle = false
+    var isLogScale = false
     var priceReference: String?
+
+    func yFraction(for price: Double) -> Double {
+        if isLogScale, lo > 0, hi > 0, price > 0 {
+            let lLo = log(lo)
+            let lHi = log(hi)
+            let span = max(lHi - lLo, 1e-12)
+            return 1.0 - (log(price) - lLo) / span
+        }
+        let span = max(hi - lo, 1e-12)
+        return 1.0 - (price - lo) / span
+    }
+
+    func price(atYFraction fraction: Double) -> Double {
+        let clamped = 1.0 - fraction
+        if isLogScale, lo > 0, hi > 0 {
+            let lLo = log(lo)
+            let lHi = log(hi)
+            return exp(lLo + clamped * (lHi - lLo))
+        }
+        return lo + clamped * (hi - lo)
+    }
 
     private static let fastFormatCache: [Int: String] = (0...15).reduce(into: [:]) { $0[$1] = "%.\($1)f" }
 
@@ -1139,7 +1161,7 @@ private nonisolated func drawCandleChart(_ ctx: inout GraphicsContext, frame: Ca
     let tickCount = serverStyle ? 7 : 7
 
     func yPos(_ price: Double) -> CGFloat {
-        plot.height * CGFloat(1 - (price - layout.lo) / span)
+        plot.height * CGFloat(layout.yFraction(for: price))
     }
 
     var reservedAxisYs: [CGFloat] = []
@@ -1163,7 +1185,7 @@ private nonisolated func drawCandleChart(_ ctx: inout GraphicsContext, frame: Ca
     // Horizontal grid + price axis (batched into a single Path draw call)
     var hGrid = Path()
     for i in 0...tickCount {
-        let price = layout.lo + span * Double(i) / Double(tickCount)
+        let price = layout.price(atYFraction: Double(tickCount - i) / Double(tickCount))
         let y = yPos(price)
         hGrid.move(to: CGPoint(x: 0, y: y))
         hGrid.addLine(to: CGPoint(x: plot.width, y: y))
@@ -1481,6 +1503,8 @@ struct CandleChartCanvas: View {
     var latestCandles: [Candle]? = nil
     var initialVisibleBars: Int? = nil
     var synchronizedVisibleBars: Binding<Double>? = nil
+    var useLogScale = false
+    var hidesControlsBar = false
     /// Notifies the host (e.g. a ScrollView) while a chart pan/pinch is active so
     /// vertical scrolling can be paused and never hijack the gesture.
     var onInteractionChange: ((Bool) -> Void)? = nil
@@ -1546,22 +1570,58 @@ struct CandleChartCanvas: View {
         let index = min(max(rawIndex, 0), layout.slice.count - 1)
         let candle = layout.slice[index]
         let snappedX = (CGFloat(Double(index) + layout.pad) + 0.5) * step
-        let span = max(layout.hi - layout.lo, 1e-12)
-        let price = layout.hi - Double(clampedY / plot.height) * span
+        let price = layout.price(atYFraction: Double(clampedY / plot.height))
         return (candle, min(max(snappedX, 0), plot.width), clampedY, price, timeText(candle.time))
     }
 
     var body: some View {
         if serverStyle {
-            VStack(spacing: 8) {
-                chartCanvas
-                    .aspectRatio(ServerChartStyle.aspectRatio, contentMode: .fit)
-                    .clipShape(.rect(cornerRadius: 12))
-                if drawingContext != nil { historyControls }
-                HStack(spacing: 8) {
-                    zoomControls
-                    Spacer(minLength: 0)
-                    drawingControls
+            if hidesControlsBar {
+                ZStack(alignment: .bottomTrailing) {
+                    chartCanvas
+                        .aspectRatio(ServerChartStyle.aspectRatio, contentMode: .fit)
+                        .clipShape(.rect(cornerRadius: 12))
+                    if (abs(scrollBack) > 2 || snapshotEndTime != nil || !followsLatest), (latestCandles ?? candles).count >= 2 {
+                        Button {
+                            withAnimation(.easeOut(duration: 0.2)) {
+                                showsLatestCandles = true
+                                isBrowsingTime = true
+                                viewportAdjusted = true
+                                followsLatest = true
+                                scrollBack = 0
+                                priceScale = 1
+                                priceOffset = 0
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Circle()
+                                    .fill(followsLatest ? Color.green : Color.accentColor)
+                                    .frame(width: 6, height: 6)
+                                Text(followsLatest ? "زنده" : "آخرین کندل")
+                            }
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(.black.opacity(0.68), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.trailing, 8)
+                        .padding(.bottom, 26)
+                        .environment(\.layoutDirection, .rightToLeft)
+                    }
+                }
+            } else {
+                VStack(spacing: 8) {
+                    chartCanvas
+                        .aspectRatio(ServerChartStyle.aspectRatio, contentMode: .fit)
+                        .clipShape(.rect(cornerRadius: 12))
+                    if drawingContext != nil { historyControls }
+                    HStack(spacing: 8) {
+                        zoomControls
+                        Spacer(minLength: 0)
+                        drawingControls
+                    }
                 }
             }
         } else {
@@ -1676,14 +1736,22 @@ struct CandleChartCanvas: View {
                             let proposed = base + Double(value.translation.width) / step
                             moveViewport(to: proposed)
 
-                            let span = dragSpanBase ?? max((layout?.hi ?? 1) - (layout?.lo ?? 0), 1e-12)
-                            dragSpanBase = span
                             let plotScreenHeight = max(1.0, Double(frame.plotSize.height * frame.scale))
                             let baseY = priceOffsetBase ?? priceOffset
                             priceOffsetBase = baseY
-                            let deltaPrice = Double(value.translation.height) / plotScreenHeight * span
-                            let clampedOffset = min(max(baseY + deltaPrice, -span * 4), span * 4)
-                            if priceOffset != clampedOffset { priceOffset = clampedOffset }
+                            if useLogScale, let lo = layout?.lo, let hi = layout?.hi, lo > 0, hi > 0 {
+                                let lSpan = dragSpanBase ?? max(log(hi) - log(lo), 1e-6)
+                                dragSpanBase = lSpan
+                                let deltaLog = Double(value.translation.height) / plotScreenHeight * lSpan
+                                let clampedOffset = min(max(baseY + deltaLog, -lSpan * 4), lSpan * 4)
+                                if priceOffset != clampedOffset { priceOffset = clampedOffset }
+                            } else {
+                                let span = dragSpanBase ?? max((layout?.hi ?? 1) - (layout?.lo ?? 0), 1e-12)
+                                dragSpanBase = span
+                                let deltaPrice = Double(value.translation.height) / plotScreenHeight * span
+                                let clampedOffset = min(max(baseY + deltaPrice, -span * 4), span * 4)
+                                if priceOffset != clampedOffset { priceOffset = clampedOffset }
+                            }
                         case .drawing, .ignored:
                             break
                         }
@@ -1771,7 +1839,18 @@ struct CandleChartCanvas: View {
                 resetViewport()
             }
             .onChange(of: analysis?.viewport?.visibleBarCount, initial: true) {
-                if framesAnalysisViewport, !viewportAdjusted { resetViewport() }
+                if (framesAnalysisViewport || position != nil), !viewportAdjusted { resetViewport() }
+            }
+            .onChange(of: analysis?.oteZone?.stableZoneId) {
+                if position != nil, !viewportAdjusted { resetViewport() }
+            }
+            .onChange(of: analysis?.wave?.origin.time) {
+                if position != nil, !viewportAdjusted { resetViewport() }
+            }
+            .onChange(of: chartCandles.count) { oldCount, newCount in
+                if position != nil, !viewportAdjusted, newCount >= 2, (oldCount < 2 || newCount > oldCount + 10) {
+                    resetViewport()
+                }
             }
             .onChange(of: initialVisibleBars) {
                 resetViewport()
@@ -1961,6 +2040,46 @@ struct CandleChartCanvas: View {
         followsLatest = drawingContext != nil && snapshotEndTime == nil && focusTime == nil
         isBrowsingTime = false
         viewportAdjusted = false
+        priceScale = 1
+        priceOffset = 0
+        scrollBack = 0
+
+        // Smart framing for Forward Trade charts so BOS/CHoCH/OTE structure + full SL/TP box fit immediately.
+        if serverStyle, let pos = position, chartCandles.count >= 2 {
+            let lastIdx = chartCandles.count - 1
+            let entryIdx = chartCandles.lastIndex(where: { $0.time <= pos.entryTime }) ?? lastIdx
+            let structureTime = [
+                analysis?.wave?.origin.time,
+                analysis?.oteZone?.boxStartTime,
+                analysis?.viewport?.fromTime
+            ].compactMap { $0 }.min()
+            let structureIdx: Int
+            if let structureTime, let found = chartCandles.firstIndex(where: { $0.time >= structureTime }) {
+                structureIdx = max(0, min(found, entryIdx) - 8)
+            } else {
+                structureIdx = max(0, entryIdx - 38)
+            }
+
+            let rightIdx: Int
+            if let snapshotEndTime, let snapIdx = chartCandles.lastIndex(where: { $0.time <= snapshotEndTime }) {
+                rightIdx = min(lastIdx, max(snapIdx, entryIdx + 12))
+            } else if let focusTime, let focIdx = chartCandles.lastIndex(where: { $0.time <= focusTime }) {
+                rightIdx = min(lastIdx, focIdx + 14)
+            } else if let exitTime = pos.exitTime, let exitIdx = chartCandles.lastIndex(where: { $0.time <= exitTime }) {
+                rightIdx = min(lastIdx, max(exitIdx + 10, entryIdx + 18))
+            } else {
+                let desiredLive = lastIdx - structureIdx + 1 <= 220 ? lastIdx : min(lastIdx, entryIdx + 90)
+                rightIdx = max(entryIdx + 12, desiredLive)
+            }
+
+            let clampedRight = min(lastIdx, max(1, rightIdx))
+            let rawSpan = clampedRight - structureIdx + 1
+            let targetVisible = min(240, max(55, rawSpan + 6))
+            visibleCount = Double(targetVisible)
+            scrollBack = min(maximumScrollBack, Double(max(0, lastIdx - clampedRight)))
+            return
+        }
+
         let viewport = framesAnalysisViewport ? analysis?.viewport : nil
         let usualCount = initialVisibleBars ?? viewport?.visibleBarCount ?? 105
         var count = wideServerViewport && viewport?.zoom != "out" ? max(220, usualCount * 2) : usualCount
@@ -1968,9 +2087,6 @@ struct CandleChartCanvas: View {
             count = max(count, 100)
         }
         visibleCount = Double(min(1500, max(15, count)))
-        priceScale = 1
-        priceOffset = 0
-        scrollBack = 0
         if let snapshotEndTime, let index = chartCandles.lastIndex(where: { $0.time <= snapshotEndTime }) {
             scrollBack = min(maximumScrollBack, Double(chartCandles.count - index - 1))
         } else if let focusTime, let index = chartCandles.lastIndex(where: { $0.time <= focusTime }) {
@@ -2038,7 +2154,7 @@ struct CandleChartCanvas: View {
         let step = plotWidth / CGFloat(layout.slots)
         let index = Int((Double(point.x / step) - layout.pad).rounded(.down))
         guard layout.slice.indices.contains(index) else { return }
-        let price = layout.hi - Double(point.y / plotHeight) * (layout.hi - layout.lo)
+        let price = layout.price(atYFraction: Double(point.y / plotHeight))
         let anchor = DrawingAnchor(time: layout.slice[index].time, price: price)
         if selectedTool == .horizontal || selectedTool == .vertical {
             drawings.append(ChartDrawing(tool: selectedTool, first: anchor, second: anchor))
@@ -2077,7 +2193,7 @@ struct CandleChartCanvas: View {
             return min(max(rawX, -width * 4), width * 5)
         }
         func y(_ price: Double) -> CGFloat {
-            height * CGFloat(1 - (price - layout.lo) / (layout.hi - layout.lo))
+            height * CGFloat(layout.yFraction(for: price))
         }
         var clipped = context
         clipped.clip(to: Path(CGRect(x: 0, y: 0, width: width, height: height)))
@@ -2215,6 +2331,7 @@ struct CandleChartCanvas: View {
             range = max(hi - lo, 1e-12)
         }
         let viewport = analysis?.viewport
+        let applyLogScale = useLogScale && lo > 0 && hi > 0
         if serverStyle, !viewportAdjusted, position == nil, futureC == 0,
            !wideServerViewport || viewport?.zoom == "out",
            viewport?.fromTime == slice.first?.time, viewport?.toTime == slice.last?.time,
@@ -2222,9 +2339,17 @@ struct CandleChartCanvas: View {
            low.isFinite, high.isFinite, high > low {
             lo = low
             hi = high
+        } else if applyLogScale {
+            let lLo = log(lo)
+            let lHi = log(hi)
+            let lMid = (lLo + lHi) / 2
+            let padRatio = min(0.35, max(0.10, position != nil ? 0.12 : (viewport?.yPaddingRatio ?? 0.12)))
+            let lHalf = max((lHi - lLo) / 2, 1e-6) * (1.0 + 2.0 * padRatio) * priceScale
+            lo = exp(lMid - lHalf + priceOffset)
+            hi = exp(lMid + lHalf + priceOffset)
         } else {
             let midpoint = (lo + hi) / 2
-            let serverPadding = min(0.5, max(0, viewport?.yPaddingRatio ?? 0.12))
+            let serverPadding = min(0.5, max(0.10, position != nil ? 0.12 : (viewport?.yPaddingRatio ?? 0.12)))
             let halfRange = range * (serverStyle ? 0.5 + serverPadding : 0.56) * priceScale
             lo = midpoint - halfRange + priceOffset
             hi = midpoint + halfRange + priceOffset
@@ -2260,6 +2385,7 @@ struct CandleChartCanvas: View {
             analysis: analysis,
             intervalSeconds: intervalDuration,
             serverStyle: serverStyle,
+            isLogScale: applyLogScale && lo > 0 && hi > 0,
             priceReference: serverHeader?.priceReference
         )
     }
@@ -2363,7 +2489,7 @@ struct LiveChartPanel: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 4) {
             if (signal == nil || !usesServerStyle) && customServerHeader == nil { header }
             ZStack {
                 ChartPalette.background
@@ -2377,6 +2503,7 @@ struct LiveChartPanel: View {
                         },
                         initialVisibleBars: comparisonVisibleBars,
                         synchronizedVisibleBars: synchronizedVisibleBars,
+                        useLogScale: !usesServerStyle,
                         onInteractionChange: onChartInteractionChange
                     )
                     .id("\(symbol)|\(interval)")
@@ -2450,25 +2577,25 @@ struct LiveChartPanel: View {
     }
 
     private var header: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 8) {
+        VStack(alignment: .leading, spacing: 1) {
+            HStack(spacing: 6) {
                 Circle()
                     .fill(feed.errorMessage == nil && !feed.candles.isEmpty ? Color.green : Color.orange)
-                    .frame(width: 7, height: 7)
+                    .frame(width: 6, height: 6)
                 Text("\(ChartSymbolCatalog.displayTicker(for: symbol)) · \(chartIntervalLabel(interval))")
-                    .font(.system(.caption, design: .monospaced).bold())
+                    .font(.system(size: 11, weight: .bold, design: .monospaced))
                 Spacer()
                 if let last = feed.candles.last {
                     let prev = feed.candles.count >= 2 ? feed.candles[feed.candles.count - 2].close : last.open
                     let pct = prev != 0 ? (last.close - prev) / prev * 100 : 0
                     Text("\(chartFormatPrice(last.close))  \(String(format: "%+.2f%%", pct))")
-                        .font(.system(.caption, design: .monospaced).bold())
+                        .font(.system(size: 11, weight: .bold, design: .monospaced))
                         .foregroundStyle(pct >= 0 ? ChartPalette.up : ChartPalette.down)
                 }
             }
             if let last = feed.candles.last {
                 Text("O \(chartFormatPrice(last.open))  H \(chartFormatPrice(last.high))  L \(chartFormatPrice(last.low))  C \(chartFormatPrice(last.close))")
-                    .font(.system(size: 10, design: .monospaced))
+                    .font(.system(size: 9.5, design: .monospaced))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.5)
@@ -3049,7 +3176,7 @@ private struct NativeChartsView: View {
         Group {
             if let signal {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 5) {
                         controlsHeader
                         activeSignalSummaryBanner(signal: signal)
                         if let levels {
@@ -3060,7 +3187,7 @@ private struct NativeChartsView: View {
                             symbol: symbol,
                             interval: effectiveInterval,
                             overlay: signal.chartOverlay,
-                            fixedHeight: 430,
+                            fixedHeight: 375,
                             isActive: isActive,
                             analysis: activeAnalysis,
                             signal: signal,
@@ -3076,12 +3203,12 @@ private struct NativeChartsView: View {
                         }
                         signalDetailsSection(signal: signal, previewPlan: previewPlan, levels: levels, trade: trade)
                     }
-                    .padding(.horizontal)
-                    .padding(.bottom, 14)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 12)
                 }
                 .scrollDisabled(isChartInteracting)
             } else {
-                VStack(spacing: 8) {
+                VStack(spacing: 5) {
                     controlsHeader
                     noSignalStatusBanner
                     LiveChartPanel(
@@ -3098,8 +3225,22 @@ private struct NativeChartsView: View {
                         usesServerStyle: false
                     )
                 }
-                .padding(.horizontal)
+                .padding(.horizontal, 12)
                 .padding(.bottom, 8)
+            }
+        }
+        .task(id: "\(selectedCategory.rawValue)|\(symbol)|\(isActive)") {
+            guard isActive else { return }
+            let targets = ([pairedSymbol].compactMap { $0 } + quickStripEntries.prefix(3).map(\.id))
+            var seen = Set([symbol.uppercased()])
+            for target in targets {
+                let key = target.uppercased()
+                guard seen.insert(key).inserted else { continue }
+                if Task.isCancelled { return }
+                let isIran = ChartSymbolCatalog.isIranStock(target)
+                let tf = isIran ? "1d" : (liveSignals(for: target).first?.timeframe ?? effectiveInterval)
+                let isCrypto = !isIran && (key.hasSuffix("USDT") || key.hasSuffix("BTC"))
+                await CandleFeed.prefetch(baseURL: vm.cleanedBaseURL, symbol: target, interval: tf, requiresFreshCrypto: isCrypto)
             }
         }
         .sheet(isPresented: $showSymbolPicker) {
@@ -3263,14 +3404,14 @@ private struct NativeChartsView: View {
 
     @ViewBuilder
     private var controlsHeader: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 5) {
             // Top Compact Symbol & Actions Bar
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 Button {
                     showSymbolPicker = true
                 } label: {
-                    HStack(spacing: 8) {
-                        VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 6) {
+                        VStack(alignment: .leading, spacing: 0.5) {
                             HStack(spacing: 5) {
                                 Text(ChartSymbolCatalog.displayTicker(for: symbol))
                                     .font(isIranStock ? .subheadline.bold() : .system(.subheadline, design: .monospaced).bold())
@@ -3278,11 +3419,11 @@ private struct NativeChartsView: View {
                                 if !currentSymbolSignals.isEmpty {
                                     Circle()
                                         .fill(Color.green)
-                                        .frame(width: 7, height: 7)
+                                        .frame(width: 6, height: 6)
                                 }
                             }
                             Text(currentEntry?.faName ?? (isIranStock ? "بورس ایران · روزانه" : "نماد انتخابی"))
-                                .font(.caption2)
+                                .font(.system(size: 10))
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
                         }
@@ -3294,9 +3435,9 @@ private struct NativeChartsView: View {
                             .font(.caption2.weight(.bold))
                             .foregroundStyle(.secondary)
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(Color.secondary.opacity(0.11), in: RoundedRectangle(cornerRadius: 12))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color.secondary.opacity(0.11), in: RoundedRectangle(cornerRadius: 10))
                 }
                 .buttonStyle(.plain)
 
@@ -3321,10 +3462,10 @@ private struct NativeChartsView: View {
                                     .frame(width: 6, height: 6)
                             }
                         }
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 10)
-                        .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 7)
+                        .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
                         .foregroundStyle(Color.accentColor)
                     }
                     .buttonStyle(.plain)
@@ -3348,14 +3489,15 @@ private struct NativeChartsView: View {
                             }
                         }
                     } label: {
-                        HStack(spacing: 4) {
+                        HStack(spacing: 3) {
                             Image(systemName: "waveform.path.ecg")
+                                .font(.caption)
                             Text("\(positionSignals.count)")
                                 .font(.caption2.bold().monospacedDigit())
                         }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 10)
-                        .background(Color.green.opacity(0.14), in: RoundedRectangle(cornerRadius: 12))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 7)
+                        .background(Color.green.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
                         .foregroundStyle(.green)
                     }
                 }
@@ -3366,9 +3508,9 @@ private struct NativeChartsView: View {
                     }
                 } label: {
                     Image(systemName: showQuickStrip ? "rectangle.compress.vertical" : "square.grid.2x2")
-                        .font(.subheadline.weight(.semibold))
-                        .padding(10)
-                        .background(Color.secondary.opacity(0.11), in: RoundedRectangle(cornerRadius: 12))
+                        .font(.caption.weight(.semibold))
+                        .padding(7)
+                        .background(Color.secondary.opacity(0.11), in: RoundedRectangle(cornerRadius: 10))
                         .foregroundStyle(.primary)
                 }
                 .buttonStyle(.plain)
@@ -3434,9 +3576,9 @@ private struct NativeChartsView: View {
                             }
                         }
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 7)
+                        .padding(.vertical, 5)
                         .background(
-                            RoundedRectangle(cornerRadius: 7)
+                            RoundedRectangle(cornerRadius: 6)
                                 .fill(isSelected ? Color(.systemBackground) : Color.clear)
                                 .shadow(color: isSelected ? .black.opacity(0.08) : .clear, radius: 1, y: 1)
                         )
@@ -3537,17 +3679,17 @@ private struct NativeChartsView: View {
 
     @ViewBuilder
     private func activeSignalSummaryBanner(signal: OteSignal) -> some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 5) {
             if vm.isGoldenPairSignal(signal) {
-                GoldenStarIcon(size: 16)
+                GoldenStarIcon(size: 14)
             }
             Label(
                 signal.isBuy ? "لانگ (خرید)" : "شورت (فروش)",
                 systemImage: signal.isBuy ? "arrow.up.right" : "arrow.down.right"
             )
-            .font(.caption.bold())
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
+            .font(.system(size: 10.5, weight: .bold))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2.5)
             .background((signal.isBuy ? Color.green : Color.red).opacity(0.15), in: Capsule())
             .foregroundStyle(signal.isBuy ? .green : .red)
 
@@ -3556,17 +3698,17 @@ private struct NativeChartsView: View {
                     classification.family == "CHoCH" ? "OTE CHoCH" :
                     (classification.nameFa ?? classification.name)
                 Text(strategyText)
-                    .font(.caption2.weight(.semibold))
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 4)
+                    .font(.system(size: 10, weight: .semibold))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2.5)
                     .background(Color.accentColor.opacity(0.12), in: Capsule())
                     .foregroundStyle(Color.accentColor)
                     .environment(\.layoutDirection, .leftToRight)
             } else {
                 Text(signal.label)
-                    .font(.caption2.weight(.semibold))
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 4)
+                    .font(.system(size: 10, weight: .semibold))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2.5)
                     .background(Color.accentColor.opacity(0.12), in: Capsule())
                     .foregroundStyle(Color.accentColor)
                     .environment(\.layoutDirection, .leftToRight)
@@ -3574,9 +3716,9 @@ private struct NativeChartsView: View {
 
             if let grade = signal.grade {
                 Text("رتبه \(grade)")
-                    .font(.caption2.bold())
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 4)
+                    .font(.system(size: 10, weight: .bold))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2.5)
                     .background(Color.blue.opacity(0.12), in: Capsule())
                     .foregroundStyle(.blue)
             }

@@ -92,6 +92,10 @@ enum TradeStatus: String, Codable {
     case open, target, stop
 }
 
+enum ManualTradeResolution: String, Codable {
+    case target, stop
+}
+
 struct ConfirmedTrade: Identifiable, Codable, Equatable {
     var id: String { signalId }
     let signalId: String
@@ -135,6 +139,46 @@ final class TradeStore: ObservableObject {
     private var tradeIDSet: Set<String> = []
     private var journalRevision = 0
     private var inFlightRefreshTask: Task<Bool, Never>?
+    private var manualResolutions: [String: ManualTradeResolution] = [:]
+    private static let manualResolutionsKey = "forward_manual_resolutions_v1"
+
+    init() {
+        if let data = UserDefaults.standard.data(forKey: Self.manualResolutionsKey),
+           let decoded = try? JSONDecoder().decode([String: ManualTradeResolution].self, from: data) {
+            manualResolutions = decoded
+        }
+    }
+
+    private func persistManualResolutions() {
+        if let data = try? JSONEncoder().encode(manualResolutions) {
+            UserDefaults.standard.set(data, forKey: Self.manualResolutionsKey)
+        }
+    }
+
+    func resolveManually(_ trade: ConfirmedTrade, as resolution: ManualTradeResolution) {
+        manualResolutions[trade.signalId] = resolution
+        persistManualResolutions()
+        journalRevision += 1
+        if let idx = trades.firstIndex(where: { $0.signalId == trade.signalId }) {
+            var updated = trades[idx]
+            updated.status = resolution == .target ? .target : .stop
+            updated.serverStatus = resolution.rawValue
+            updated.serverReason = "manual_resolution"
+            trades[idx] = updated
+        }
+    }
+
+    private func applyManualResolution(to trade: inout ConfirmedTrade) {
+        guard let override = manualResolutions[trade.signalId] else { return }
+        if trade.serverStatus == "target" || trade.serverStatus == "stop" {
+            manualResolutions.removeValue(forKey: trade.signalId)
+            persistManualResolutions()
+            return
+        }
+        trade.status = override == .target ? .target : .stop
+        trade.serverStatus = override.rawValue
+        trade.serverReason = "manual_resolution"
+    }
 
     func hasTrade(signalID: String) -> Bool {
         tradeIDSet.contains(signalID)
@@ -206,6 +250,8 @@ final class TradeStore: ObservableObject {
         do {
             try await ForwardServerClient.delete(signalID: trade.signalId, token: accessToken())
             journalRevision += 1
+            manualResolutions.removeValue(forKey: trade.signalId)
+            persistManualResolutions()
             trades.removeAll { $0.signalId == trade.signalId }
             serverSyncError = nil
             return nil
@@ -279,6 +325,7 @@ final class TradeStore: ObservableObject {
         trade.serverReason = record.reason
         trade.serverCandleAt = record.outcomeCandle.map { Date(timeIntervalSince1970: Double($0) / 1000) }
         trade.status = TradeStatus(rawValue: record.status) ?? .open
+        applyManualResolution(to: &trade)
         return trade
     }
 }
@@ -312,30 +359,74 @@ struct TradePositionLevelsView: View {
     var compact: Bool = false
 
     var body: some View {
-        VStack(spacing: compact ? 3 : 6) {
-            HStack {
-                if levels.isLong {
-                    Label("لانگ", systemImage: "arrow.up.right").foregroundStyle(ChartPalette.up)
-                } else {
-                    Label("شورت", systemImage: "arrow.down.right").foregroundStyle(ChartPalette.down)
-                }
-                Spacer()
-                Text("R:R 1 : \(levels.ratio, format: .number.precision(.fractionLength(0...2)))")
-                    .environment(\.layoutDirection, .leftToRight)
-            }
-            .font(compact ? .caption2.weight(.semibold) : .caption.weight(.semibold))
+        Group {
+            if compact {
+                VStack(spacing: 2) {
+                    HStack(spacing: 6) {
+                        if levels.isLong {
+                            Label("لانگ", systemImage: "arrow.up.right").foregroundStyle(ChartPalette.up)
+                        } else {
+                            Label("شورت", systemImage: "arrow.down.right").foregroundStyle(ChartPalette.down)
+                        }
+                        Spacer()
+                        Text("R:R 1 : \(levels.ratio, format: .number.precision(.fractionLength(0...2)))")
+                            .environment(\.layoutDirection, .leftToRight)
+                            .foregroundStyle(.secondary)
+                    }
+                    .font(.system(size: 10, weight: .semibold))
 
-            HStack(spacing: 8) {
-                level("ورود", price: levels.entry, color: .primary)
-                level("حد ضرر", price: levels.stop, color: ChartPalette.down)
-                level("تارگت", price: levels.target, color: ChartPalette.up)
+                    HStack(spacing: 6) {
+                        compactLevel("ورود", price: levels.entry, color: .primary)
+                        compactLevel("حد ضرر", price: levels.stop, color: ChartPalette.down)
+                        compactLevel("تارگت", price: levels.target, color: ChartPalette.up)
+                    }
+                }
+                .monospacedDigit()
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(.secondary.opacity(0.08), in: .rect(cornerRadius: 8))
+            } else {
+                VStack(spacing: 6) {
+                    HStack {
+                        if levels.isLong {
+                            Label("لانگ", systemImage: "arrow.up.right").foregroundStyle(ChartPalette.up)
+                        } else {
+                            Label("شورت", systemImage: "arrow.down.right").foregroundStyle(ChartPalette.down)
+                        }
+                        Spacer()
+                        Text("R:R 1 : \(levels.ratio, format: .number.precision(.fractionLength(0...2)))")
+                            .environment(\.layoutDirection, .leftToRight)
+                    }
+                    .font(.caption.weight(.semibold))
+
+                    HStack(spacing: 8) {
+                        level("ورود", price: levels.entry, color: .primary)
+                        level("حد ضرر", price: levels.stop, color: ChartPalette.down)
+                        level("تارگت", price: levels.target, color: ChartPalette.up)
+                    }
+                }
+                .font(.caption)
+                .monospacedDigit()
+                .padding(.horizontal, 10)
+                .padding(.vertical, 10)
+                .background(.secondary.opacity(0.08), in: .rect(cornerRadius: 10))
             }
         }
-        .font(compact ? .caption2 : .caption)
-        .monospacedDigit()
-        .padding(.horizontal, 10)
-        .padding(.vertical, compact ? 6 : 10)
-        .background(.secondary.opacity(0.08), in: .rect(cornerRadius: 10))
+    }
+
+    private func compactLevel(_ title: LocalizedStringKey, price: Double, color: Color) -> some View {
+        VStack(spacing: 0.5) {
+            Text(title)
+                .font(.system(size: 9))
+                .foregroundStyle(.secondary)
+            Text(PriceFormatterHelper.format(price, reference: reference))
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(color)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+                .environment(\.layoutDirection, .leftToRight)
+        }
+        .frame(maxWidth: .infinity)
     }
 
     private func level(_ title: LocalizedStringKey, price: Double, color: Color) -> some View {
@@ -477,10 +568,12 @@ struct TradesJournalView: View {
     @State private var exportError: String?
     @State private var tradeToDelete: ConfirmedTrade?
     @State private var deleteError: String?
+    @State private var navPath: [JournalRoute] = []
+    @State private var showSettings = false
 
     var body: some View {
         let sortedTrades = JournalFilter.all.trades(in: store.trades)
-        NavigationStack {
+        NavigationStack(path: $navPath) {
             List {
                 if let error = store.serverSyncError {
                     Section {
@@ -531,27 +624,36 @@ struct TradesJournalView: View {
             }
             .listStyle(.insetGrouped)
             .navigationTitle("فوروارد تست")
-            .navigationDestination(for: TradeChartRoute.self) { route in
-                ForwardTradeChartView(store: store, tradeID: route.id, baseURL: chartBaseURL)
-            }
-            .navigationDestination(for: JournalFilter.self) { filter in
-                let matches = filter.trades(in: store.trades)
-                List {
-                    if matches.isEmpty {
-                        Text("در این بخش معامله‌ای ثبت نشده است.").foregroundStyle(.secondary)
+            .navigationDestination(for: JournalRoute.self) { route in
+                switch route {
+                case .trade(let id):
+                    ForwardTradeChartView(
+                        store: store,
+                        tradeID: id,
+                        baseURL: chartBaseURL,
+                        onTradeDeleted: onTradeDeleted
+                    )
+                case .filter(let filter):
+                    let matches = filter.trades(in: store.trades)
+                    List {
+                        if matches.isEmpty {
+                            Text("در این بخش معامله‌ای ثبت نشده است.")
+                                .foregroundStyle(.secondary)
+                        }
+                        ForEach(matches) { trade in
+                            tradeRow(trade)
+                        }
                     }
-                    ForEach(matches) { trade in
-                        tradeRow(trade)
-                    }
+                    .navigationTitle(filter.title)
+                    .navigationBarTitleDisplayMode(.inline)
+                    .refreshable { await store.refresh() }
                 }
-                .navigationTitle(filter.title)
-                .refreshable { await store.refresh() }
             }
             .refreshable { await store.refresh() }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    NavigationLink {
-                        StrategySettingsView()
+                    Button {
+                        showSettings = true
                     } label: {
                         Image(systemName: "slider.horizontal.3")
                     }
@@ -572,6 +674,18 @@ struct TradesJournalView: View {
                     }
                     .disabled(store.trades.isEmpty || isExporting)
                 }
+            }
+            .sheet(isPresented: $showSettings) {
+                NavigationStack {
+                    StrategySettingsView()
+                        .toolbar {
+                            ToolbarItem(placement: .topBarLeading) {
+                                Button("بستن") { showSettings = false }
+                            }
+                        }
+                }
+                .environment(\.layoutDirection, .rightToLeft)
+                .presentationDragIndicator(.visible)
             }
             .fileExporter(isPresented: $showExport, document: reportDocument,
                           contentType: .commaSeparatedText, defaultFilename: "Structura-Forward") { result in
@@ -662,7 +776,9 @@ struct TradesJournalView: View {
 
         return VStack(spacing: 10) {
             HStack(spacing: 10) {
-                NavigationLink(value: JournalFilter.closed) {
+                Button {
+                    navPath = [.filter(.closed)]
+                } label: {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("وین‌ریت")
                             .font(.caption)
@@ -678,10 +794,13 @@ struct TradesJournalView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(12)
                     .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
+                    .contentShape(RoundedRectangle(cornerRadius: 14))
                 }
                 .buttonStyle(.plain)
 
-                NavigationLink(value: JournalFilter.closed) {
+                Button {
+                    navPath = [.filter(.closed)]
+                } label: {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("مجموع R")
                             .font(.caption)
@@ -697,6 +816,7 @@ struct TradesJournalView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(12)
                     .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
+                    .contentShape(RoundedRectangle(cornerRadius: 14))
                 }
                 .buttonStyle(.plain)
             }
@@ -709,7 +829,9 @@ struct TradesJournalView: View {
             }
 
             if reviewCount > 0 {
-                NavigationLink(value: JournalFilter.review) {
+                Button {
+                    navPath = [.filter(.review)]
+                } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "exclamationmark.circle.fill")
                             .foregroundStyle(.orange)
@@ -724,6 +846,7 @@ struct TradesJournalView: View {
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
                     .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
+                    .contentShape(RoundedRectangle(cornerRadius: 10))
                 }
                 .buttonStyle(.plain)
             }
@@ -731,7 +854,9 @@ struct TradesJournalView: View {
     }
 
     private func filterChip(_ title: LocalizedStringKey, value: String, tint: Color, filter: JournalFilter) -> some View {
-        NavigationLink(value: filter) {
+        Button {
+            navPath = [.filter(filter)]
+        } label: {
             VStack(spacing: 2) {
                 Text(value)
                     .font(.subheadline.bold().monospacedDigit())
@@ -743,17 +868,64 @@ struct TradesJournalView: View {
             .frame(maxWidth: .infinity)
             .padding(.vertical, 8)
             .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+            .contentShape(RoundedRectangle(cornerRadius: 12))
         }
         .buttonStyle(.plain)
     }
 
     private func tradeRow(_ trade: ConfirmedTrade) -> some View {
-        NavigationLink(value: TradeChartRoute(id: trade.signalId)) {
-            tradeSummary(trade)
+        let isUnresolved = trade.serverStatus == "unresolved"
+        return Button {
+            navPath.append(.trade(trade.signalId))
+        } label: {
+            HStack(spacing: 6) {
+                tradeSummary(trade)
+                Image(systemName: "chevron.left")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
         .accessibilityHint(trade.status == .open ? "چارت معامله را باز می‌کند" : "نتیجه و چارت معامله را باز می‌کند")
-        .swipeActions(edge: .trailing) {
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             Button("حذف", role: .destructive) { tradeToDelete = trade }
+        }
+        .swipeActions(edge: .leading, allowsFullSwipe: false) {
+            if isUnresolved {
+                Button {
+                    withAnimation { store.resolveManually(trade, as: .target) }
+                } label: {
+                    Label("تارگت", systemImage: "checkmark.circle.fill")
+                }
+                .tint(ChartPalette.up)
+                Button {
+                    withAnimation { store.resolveManually(trade, as: .stop) }
+                } label: {
+                    Label("حد ضرر", systemImage: "xmark.circle.fill")
+                }
+                .tint(ChartPalette.down)
+            }
+        }
+        .contextMenu {
+            if isUnresolved {
+                Button {
+                    withAnimation { store.resolveManually(trade, as: .target) }
+                } label: {
+                    Label("ثبت دستی: تارگت خورد", systemImage: "checkmark.circle")
+                }
+                Button {
+                    withAnimation { store.resolveManually(trade, as: .stop) }
+                } label: {
+                    Label("ثبت دستی: حد ضرر خورد", systemImage: "xmark.circle")
+                }
+                Divider()
+            }
+            Button(role: .destructive) {
+                tradeToDelete = trade
+            } label: {
+                Label("حذف معامله", systemImage: "trash")
+            }
         }
     }
 
@@ -857,8 +1029,9 @@ struct TradesJournalView: View {
         .frame(maxWidth: .infinity)
     }
 
-    private struct TradeChartRoute: Hashable {
-        let id: String
+    private enum JournalRoute: Hashable {
+        case filter(JournalFilter)
+        case trade(String)
     }
 
     private enum JournalFilter: Hashable {

@@ -17,10 +17,25 @@ final class WatchlistViewModel: ObservableObject {
         var id: String { kind.rawValue }
     }
 
+    enum FlatRow: Identifiable {
+        case header(MarketSectionKind, count: Int)
+        case symbol(MarketSymbol, section: MarketSectionKind)
+
+        var id: String {
+            switch self {
+            case .header(let kind, _):
+                return "header-\(kind.rawValue)"
+            case .symbol(let symbol, _):
+                return "symbol-\(symbol.id)"
+            }
+        }
+    }
+
     @Published var symbols: [MarketSymbol] = []
     @Published var activeTag: String = "main"
     @Published var searchText: String = ""
     @Published var pinnedSymbolID: String?
+    @Published var sectionOverrides: [String: MarketSectionKind] = [:]
 
     /// User-defined tags/lists on top of the default `main` watchlist.
     @Published var tags: [MarketWatchlist] = []
@@ -34,12 +49,14 @@ final class WatchlistViewModel: ObservableObject {
         let stored = Self.restoreStoredSymbolIDs() ?? initialSymbols
         self.symbols = stored.map(MarketSymbol.resolve)
         self.restoreTags()
+        self.restoreSectionOverrides()
         self.pinnedSymbolID = Self.restorePinnedSymbolID() ?? symbols.first?.id
     }
 
     /// Ordered symbol ids persisted for the `main` list (custom drag order).
     private static let mainSymbolsKey = "structura_market_symbols_v1"
     private static let pinnedSymbolKey = "structura_market_pinned_v1"
+    private static let sectionOverridesKey = "structura_market_section_overrides_v1"
 
     private static func restoreStoredSymbolIDs() -> [String]? {
         guard let data = UserDefaults.standard.data(forKey: mainSymbolsKey),
@@ -101,7 +118,7 @@ final class WatchlistViewModel: ObservableObject {
         }
     }
 
-    /// Dynamic sections: MARKET / BUY / NOBITEX.
+    /// Dynamic sections: MARKET / BUY / NOBITEX, honoring manual cross-section drag overrides.
     func sections(signalSymbols: Set<String>) -> [Section] {
         let items = visibleSymbols
         var buy: [MarketSymbol] = []
@@ -109,14 +126,25 @@ final class WatchlistViewModel: ObservableObject {
         var market: [MarketSymbol] = []
 
         for item in items {
-            let upper = item.id.uppercased()
-            let isCryptoMajor = item.assetClass == .crypto && (upper.hasSuffix("USDT") || upper.hasSuffix("BTC"))
-            if isCryptoMajor && signalSymbols.contains(upper) {
-                buy.append(item)
-            } else if isCryptoMajor && (upper == "BTCUSDT" || upper == "ETHUSDT" || upper == "SOLUSDT" || upper == "XRPUSDT" || upper == "BNBUSDT" || upper == "ADAUSDT" || upper == "DOGEUSDT" || upper == "LDOUSDT") {
-                nobitex.append(item)
+            let norm = MarketDataService.normalize(item.id)
+            let kind: MarketSectionKind
+            if let override = sectionOverrides[norm] {
+                kind = override
             } else {
-                market.append(item)
+                let upper = item.id.uppercased()
+                let isCryptoMajor = item.assetClass == .crypto && (upper.hasSuffix("USDT") || upper.hasSuffix("BTC"))
+                if isCryptoMajor && signalSymbols.contains(upper) {
+                    kind = .buy
+                } else if isCryptoMajor && (upper == "BTCUSDT" || upper == "ETHUSDT" || upper == "SOLUSDT" || upper == "XRPUSDT" || upper == "BNBUSDT" || upper == "ADAUSDT" || upper == "DOGEUSDT" || upper == "LDOUSDT") {
+                    kind = .nobitex
+                } else {
+                    kind = .market
+                }
+            }
+            switch kind {
+            case .market: market.append(item)
+            case .buy: buy.append(item)
+            case .nobitex: nobitex.append(item)
             }
         }
         return [
@@ -124,6 +152,17 @@ final class WatchlistViewModel: ObservableObject {
             Section(kind: .buy, items: buy),
             Section(kind: .nobitex, items: nobitex)
         ].filter { !$0.items.isEmpty }
+    }
+
+    func flatRows(signalSymbols: Set<String>) -> [FlatRow] {
+        var rows: [FlatRow] = []
+        for section in sections(signalSymbols: signalSymbols) {
+            rows.append(.header(section.kind, count: section.items.count))
+            for item in section.items {
+                rows.append(.symbol(item, section: section.kind))
+            }
+        }
+        return rows
     }
 
     /// Title shown in the top bar.
@@ -200,12 +239,74 @@ final class WatchlistViewModel: ObservableObject {
             if tags[idx].symbolIDs.count != before { tagsChanged = true }
         }
         if tagsChanged { persistTags() }
+        if sectionOverrides.removeValue(forKey: key) != nil {
+            persistSectionOverrides()
+        }
         if pinnedSymbolID.map(MarketDataService.normalize) == key {
             pinnedSymbolID = symbols.first?.id
             persistPinned()
         }
         persistSymbols()
         syncSubscription()
+    }
+
+    /// Move symbol rows freely inside the flattened list, including across section headers.
+    /// Persists both the new symbol order and any cross-section override.
+    func moveFlatItem(from source: IndexSet, to destination: Int, rows: [FlatRow]) {
+        guard !rows.isEmpty, !source.isEmpty else { return }
+        var moved = rows
+        let movedSymbolIDs = Set(source.compactMap { idx -> String? in
+            guard moved.indices.contains(idx), case .symbol(let sym, _) = moved[idx] else { return nil }
+            return sym.id
+        })
+        guard !movedSymbolIDs.isEmpty else { return }
+        moved.move(fromOffsets: source, toOffset: destination)
+
+        let firstHeaderSection: MarketSectionKind? = moved.compactMap { row in
+            if case .header(let kind, _) = row { return kind }
+            return nil
+        }.first
+
+        var currentSection: MarketSectionKind? = nil
+        var orderedVisible: [MarketSymbol] = []
+        var overridesChanged = false
+
+        for row in moved {
+            switch row {
+            case .header(let kind, _):
+                currentSection = kind
+            case .symbol(let sym, let oldSection):
+                orderedVisible.append(sym)
+                if movedSymbolIDs.contains(sym.id) {
+                    let targetSection = currentSection ?? firstHeaderSection ?? oldSection
+                    let norm = MarketDataService.normalize(sym.id)
+                    if sectionOverrides[norm] != targetSection {
+                        sectionOverrides[norm] = targetSection
+                        overridesChanged = true
+                    }
+                }
+            }
+        }
+
+        let visibleSet = Set(orderedVisible.map(\.id))
+        var iterator = orderedVisible.makeIterator()
+        var rebuilt: [MarketSymbol] = []
+        rebuilt.reserveCapacity(symbols.count)
+        for symbol in symbols {
+            if visibleSet.contains(symbol.id) {
+                if let next = iterator.next() {
+                    rebuilt.append(next)
+                }
+            } else {
+                rebuilt.append(symbol)
+            }
+        }
+        while let next = iterator.next() {
+            rebuilt.append(next)
+        }
+        symbols = rebuilt
+        if overridesChanged { persistSectionOverrides() }
+        persistSymbols()
     }
 
     /// Move rows within a section (e.g. MARKET / BUY / NOBITEX). Set `persist: false`
@@ -286,6 +387,18 @@ final class WatchlistViewModel: ObservableObject {
         guard let data = UserDefaults.standard.data(forKey: Self.tagsKey),
               let decoded = try? JSONDecoder().decode([MarketWatchlist].self, from: data) else { return }
         tags = decoded
+    }
+
+    private func persistSectionOverrides() {
+        if let data = try? JSONEncoder().encode(sectionOverrides) {
+            UserDefaults.standard.set(data, forKey: Self.sectionOverridesKey)
+        }
+    }
+
+    private func restoreSectionOverrides() {
+        guard let data = UserDefaults.standard.data(forKey: Self.sectionOverridesKey),
+              let decoded = try? JSONDecoder().decode([String: MarketSectionKind].self, from: data) else { return }
+        sectionOverrides = decoded
     }
 }
 

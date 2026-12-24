@@ -3,11 +3,11 @@ import SwiftUI
 private struct TradeServerChartImage: View {
     let url: URL
     let title: String
-    var onUnavailable: (() -> Void)? = nil
 
     @State private var image: UIImage?
     @State private var loadedURL: URL?
     @State private var errorMessage: String?
+    @State private var isUnavailable = false
     @Binding var showWideChart: Bool
     @State private var showFullscreen = false
     @State private var retryCount = 0
@@ -25,7 +25,6 @@ private struct TradeServerChartImage: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("تصویر تحلیل سرور").font(.headline)
             if let image, loadedURL == imageURL {
                 Button {
                     showFullscreen = true
@@ -37,30 +36,41 @@ private struct TradeServerChartImage: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("نمایش تمام‌صفحهٔ تصویر تحلیل")
+
+                Button {
+                    showWideChart.toggle()
+                } label: {
+                    Label(showWideChart ? "نمای معمولی" : "نمای بازتر", systemImage: "minus.magnifyingglass")
+                }
+                .buttonStyle(.bordered)
+                .font(.caption)
+
+                Text("برای بزرگ‌نمایی روی تصویر بزنید.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             } else if let errorMessage {
-                Text(errorMessage).foregroundStyle(.secondary)
-                Button("تلاش دوباره") { retryCount += 1 }
+                VStack(alignment: .leading, spacing: 8) {
+                    Label(errorMessage, systemImage: "photo.badge.exclamationmark")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    if !isUnavailable {
+                        Button("تلاش دوباره") { retryCount += 1 }
+                            .buttonStyle(.bordered)
+                            .font(.caption)
+                    }
+                }
+                .padding(.vertical, 8)
             } else {
                 ProgressView("در حال دریافت تصویر تحلیل…")
                     .frame(maxWidth: .infinity, minHeight: 160)
             }
-
-            Button {
-                showWideChart.toggle()
-            } label: {
-                Label(showWideChart ? "نمای معمولی" : "نمای بازتر", systemImage: "minus.magnifyingglass")
-            }
-            .buttonStyle(.bordered)
-
-            Text("این تصویر از سرور دریافت می‌شود و ممکن است مربوط به وضعیت فعلی سیگنال باشد.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
         }
         .task(id: "\(imageURL.absoluteString)|\(retryCount)") {
             let requestedURL = imageURL
             image = nil
             loadedURL = nil
             errorMessage = nil
+            isUnavailable = false
             do {
                 let result = try await SignalChartCache.shared.image(for: requestedURL, requireWide: showWideChart)
                 guard !Task.isCancelled, requestedURL == imageURL else { return }
@@ -69,11 +79,12 @@ private struct TradeServerChartImage: View {
             } catch {
                 guard !Task.isCancelled, requestedURL == imageURL else { return }
                 if let typed = error as? SignalChartCache.ImageError, typed == .signalExpired {
-                    onUnavailable?()
+                    isUnavailable = true
+                    errorMessage = "تصویر تحلیل برای این معامله در سرور موجود نیست."
                     return
                 }
                 errorMessage = (error as? SignalChartCache.ImageError)?.errorDescription
-                    ?? String(localized: "تصویر این سیگنال از سرور در دسترس نیست.")
+                    ?? String(localized: "تصویر تحلیل برای این معامله در سرور موجود نیست.")
             }
         }
         .fullScreenCover(isPresented: $showFullscreen) {
@@ -88,7 +99,9 @@ struct ForwardTradeChartView: View {
     @ObservedObject var store: TradeStore
     let tradeID: String
     let baseURL: String
+    var onTradeDeleted: ((String) async -> String?)? = nil
 
+    @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var feed = CandleFeed()
     @StateObject private var verificationFeed = CandleFeed()
@@ -97,12 +110,14 @@ struct ForwardTradeChartView: View {
     @State private var fullscreenOutcome: UIImage?
     @State private var showWideChart = false
     @State private var showServerChartDisclosure = false
-    @State private var serverChartUnavailable = false
     @State private var showFiveMinute = false
     @State private var frozenAnalysis: SignalAnalysisResponse?
     @State private var liveAnalysis: SignalAnalysisResponse?
     @State private var analysisLoadFinished = false
     @State private var isChartInteracting = false
+    @State private var showDeleteConfirm = false
+    @State private var deleteError: String?
+    @State private var isDeleting = false
     private enum TimeFocus: Hashable {
         case live, entry, result
     }
@@ -128,6 +143,9 @@ struct ForwardTradeChartView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
                         tradeHeader(trade)
+                        if trade.serverStatus == "unresolved" {
+                            unresolvedActionsCard(trade)
+                        }
                         Text("چارت معامله").font(.headline)
                         Picker("زمان چارت", selection: $focus) {
                             if trade.status == .open { Text("زنده").tag(TimeFocus.live) }
@@ -146,13 +164,12 @@ struct ForwardTradeChartView: View {
                         if focus == .result, trade.status != .open {
                             tradeResult(trade, outcomeCandles: cachedOutcome)
                         }
-                        if trade.status == .open, !serverChartUnavailable, let url = analysisURL(for: trade) {
+                        if let url = analysisURL(for: trade) {
                             DisclosureGroup("تصویر تحلیل سرور", isExpanded: $showServerChartDisclosure) {
                                 if showServerChartDisclosure {
                                     TradeServerChartImage(
                                         url: url,
                                         title: "\(trade.ticker) · \(trade.tfLabel)",
-                                        onUnavailable: { serverChartUnavailable = true },
                                         showWideChart: $showWideChart
                                     )
                                 }
@@ -163,6 +180,44 @@ struct ForwardTradeChartView: View {
                     .padding()
                 }
                 .scrollDisabled(isChartInteracting)
+                .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button(role: .destructive) {
+                            showDeleteConfirm = true
+                        } label: {
+                            Image(systemName: "trash")
+                        }
+                        .disabled(isDeleting)
+                        .accessibilityLabel("حذف معامله")
+                    }
+                }
+                .confirmationDialog("حذف معامله از فوروارد تست؟", isPresented: $showDeleteConfirm, titleVisibility: .visible) {
+                    Button("حذف معامله", role: .destructive) {
+                        Task {
+                            isDeleting = true
+                            defer { isDeleting = false }
+                            if let error = await store.delete(trade) {
+                                deleteError = error
+                            } else {
+                                if let cb = onTradeDeleted {
+                                    _ = await cb(trade.signalId)
+                                }
+                                dismiss()
+                            }
+                        }
+                    }
+                    Button("انصراف", role: .cancel) {}
+                } message: {
+                    Text("معامله از ژورنال حذف و وضعیت سیگنال به انتظار برگردانده می‌شود؛ پیام تلگرام حذف نمی‌شود.")
+                }
+                .alert("خطا در حذف معامله", isPresented: Binding(
+                    get: { deleteError != nil },
+                    set: { if !$0 { deleteError = nil } }
+                )) {
+                    Button("باشه") { deleteError = nil }
+                } message: {
+                    Text(deleteError ?? "")
+                }
                 .onChange(of: interval) { oldInterval, newInterval in
                     if newInterval != "5m" && oldInterval != newInterval {
                         feed.reset()
@@ -188,12 +243,17 @@ struct ForwardTradeChartView: View {
                 }
                 .task(id: "\(tradeID)|\(baseURL)|\(trade.status.rawValue)") { await loadAnalysis(trade: trade) }
                 .task(id: "\(tradeID)|\(baseURL)|\(interval)|\(focus)|\(showWideChart)|\(scenePhase == .active)|\(trade.status.rawValue)") {
-                    guard scenePhase == .active, trade.status == .open, focus == .live else { return }
-                    await loadLiveAnalysis(trade, interval: interval)
+                    guard scenePhase == .active else { return }
+                    if (trade.status == .open && focus == .live) || frozenAnalysis == nil {
+                        await loadLiveAnalysis(trade, interval: interval)
+                    }
                 }
                 .task(id: "\(tradeID)|\(baseURL)|\(interval)|\(focus)|\(scenePhase == .active)|\(trade.status)|\(trade.serverStatus ?? "")") {
                     guard scenePhase == .active else { return }
                     let chartFeed = interval == "5m" ? verificationFeed : feed
+                    if chartFeed.candles.isEmpty {
+                        chartFeed.hydrateFromCache(baseURL: baseURL, symbol: trade.symbol, interval: interval, includeHistory: needsFullHistory(trade, interval: interval))
+                    }
                     if trade.status != .open, chartFeed.candles.count >= 2, !outcomeCandles(for: trade).isEmpty {
                         return
                     }
@@ -288,19 +348,73 @@ struct ForwardTradeChartView: View {
         }
     }
 
+    private func unresolvedActionsCard(_ trade: ConfirmedTrade) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                Text("تعیین تکلیف دستی")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.orange)
+            }
+            Text(trade.unresolvedExplanation)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            HStack(spacing: 8) {
+                Button {
+                    withAnimation { store.resolveManually(trade, as: .target) }
+                } label: {
+                    Label("تارگت", systemImage: "checkmark.circle.fill")
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(ChartPalette.up)
+
+                Button {
+                    withAnimation { store.resolveManually(trade, as: .stop) }
+                } label: {
+                    Label("حد ضرر", systemImage: "xmark.circle.fill")
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(ChartPalette.down)
+
+                Button(role: .destructive) {
+                    showDeleteConfirm = true
+                } label: {
+                    Label("حذف", systemImage: "trash")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                }
+                .buttonStyle(.bordered)
+                .disabled(isDeleting)
+            }
+            Text("ثبت دستی وضعیت روی دستگاه ذخیره می‌شود و آمار فوراً به‌روز خواهد شد.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+        .padding(12)
+        .background(Color.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 12))
+    }
+
     private func loadAnalysis(trade: ConfirmedTrade) async {
         analysisLoadFinished = false
         defer { analysisLoadFinished = true }
-        guard trade.status == .open else {
-            frozenAnalysis = nil
-            return
-        }
         if let cached = await SignalAnalysisService.cachedFrozen(signalID: tradeID) {
             guard !Task.isCancelled else { return }
             frozenAnalysis = cached
             return
         }
         guard !Task.isCancelled else { return }
+        if let lastLive = await SignalAnalysisService.lastKnownLive(baseURL: baseURL, signalID: tradeID, wide: false) {
+            guard !Task.isCancelled else { return }
+            frozenAnalysis = lastLive
+        }
         if let fromJournal = await store.fetchFrozenAnalysis(signalID: tradeID) {
             guard !Task.isCancelled else { return }
             await SignalAnalysisService.storeFrozenInMemory(fromJournal, signalID: tradeID)
@@ -309,9 +423,10 @@ struct ForwardTradeChartView: View {
             return
         }
         guard !Task.isCancelled else { return }
-        let loaded = try? await SignalAnalysisService.loadFrozen(baseURL: baseURL, signalID: tradeID)
-        guard !Task.isCancelled else { return }
-        frozenAnalysis = loaded
+        if let loaded = try? await SignalAnalysisService.loadFrozen(baseURL: baseURL, signalID: tradeID) {
+            guard !Task.isCancelled else { return }
+            frozenAnalysis = loaded
+        }
     }
 
     /// Frozen analysis is used only when it describes this exact trade's market and timeframe.
@@ -353,9 +468,10 @@ struct ForwardTradeChartView: View {
 
         return VStack(alignment: .leading, spacing: 8) {
             if candles.count >= 2 {
-                let liveSignal = focus == .live ? matchedLiveAnalysis(for: trade)?.signal : nil
+                let liveSignal = matchedLiveAnalysis(for: trade)?.signal
+                let frozenSignal = matchedAnalysis(for: trade)?.signal
                 let signal = interval == supportedInterval(trade.timeframe)
-                    ? liveSignal ?? matchedAnalysis(for: trade)?.signal : nil
+                    ? (focus == .live ? (liveSignal ?? frozenSignal) : (frozenSignal ?? liveSignal)) : nil
                 let geometry = signal?.geometry
                 let entryWindow = geometry?.viewport
                 let snapshotEndTime: Double? = switch focus {
@@ -389,6 +505,8 @@ struct ForwardTradeChartView: View {
                         analysis: geometry
                     ),
                     latestCandles: resultCandles.count >= 2 ? chartFeed.candles : nil,
+                    useLogScale: true,
+                    hidesControlsBar: true,
                     onInteractionChange: { isChartInteracting = $0 }
                 )
                 .id("\(interval)|\(focus)")
@@ -452,7 +570,13 @@ struct ForwardTradeChartView: View {
                 Text("جزئیات کامل دلیل تولید سیگنال در این معامله ذخیره نشده است.")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            if trade.status != .open {
+            if trade.serverReason == "manual_resolution" {
+                Text("نتیجهٔ ثبت‌شده (دستی)").font(.headline)
+                Text(trade.status == .target
+                     ? "این معامله به‌صورت دستی به عنوان تارگت ثبت شده است."
+                     : "این معامله به‌صورت دستی به عنوان حد ضرر ثبت شده است.")
+                    .foregroundStyle(.secondary)
+            } else if trade.status != .open {
                 let candleKind = isIranStockTrade(trade) ? "کندل روزانه" : "کندل پنج‌دقیقه‌ای"
                 Text("نتیجه ثبت‌شده توسط سرور").font(.headline)
                 if outcomeVerified {
@@ -627,27 +751,51 @@ struct ForwardTradeChartView: View {
         return liveAnalysis
     }
 
+    private func needsFullHistory(_ trade: ConfirmedTrade, interval: String) -> Bool {
+        let duration: TimeInterval = switch interval {
+        case "15m": 900
+        case "30m": 1800
+        case "4h": 14400
+        case "1d": 86400
+        default: 300
+        }
+        let age = Date().timeIntervalSince(trade.confirmedAt)
+        return age > duration * 380
+    }
+
     private func loadLiveAnalysis(_ trade: ConfirmedTrade, interval: String) async {
-        guard focus == .live, interval == supportedInterval(trade.timeframe) else { return }
+        guard interval == supportedInterval(trade.timeframe) else { return }
+        if liveAnalysis == nil,
+           let cached = await SignalAnalysisService.lastKnownLive(baseURL: baseURL, signalID: trade.signalId, wide: showWideChart) {
+            guard !Task.isCancelled else { return }
+            liveAnalysis = cached
+        }
         let analysis = try? await SignalAnalysisService.loadLive(
             baseURL: baseURL, signalID: trade.signalId, symbol: trade.symbol, timeframe: trade.timeframe, wide: showWideChart
         )
         guard !Task.isCancelled else { return }
-        liveAnalysis = analysis
+        if let analysis {
+            liveAnalysis = analysis
+        }
     }
 
     private func loadCandles(_ trade: ConfirmedTrade, interval: String, refreshVerification: Bool = true, includeLiveAnalysis: Bool = true) async {
+        let fullHistory = needsFullHistory(trade, interval: interval)
+        let fullVerification = needsFullHistory(trade, interval: "5m")
         async let analysisLoad: Void = includeLiveAnalysis ? loadLiveAnalysis(trade, interval: interval) : ()
         if isIranStockTrade(trade) {
-            await feed.load(baseURL: baseURL, symbol: trade.symbol, interval: "1d", includeHistory: true)
+            await feed.load(baseURL: baseURL, symbol: trade.symbol, interval: "1d", includeHistory: fullHistory)
         } else if interval == "5m" {
-            await verificationFeed.load(baseURL: baseURL, symbol: trade.symbol, interval: interval, includeHistory: true)
+            await verificationFeed.load(baseURL: baseURL, symbol: trade.symbol, interval: interval, includeHistory: fullHistory)
         } else {
-            async let chartLoad: Void = feed.load(baseURL: baseURL, symbol: trade.symbol, interval: interval, includeHistory: true)
+            async let chartLoad: Void = feed.load(baseURL: baseURL, symbol: trade.symbol, interval: interval, includeHistory: fullHistory)
             if refreshVerification {
-                await verificationFeed.load(baseURL: baseURL, symbol: trade.symbol, interval: "5m", includeHistory: true)
+                async let verifyLoad: Void = verificationFeed.load(baseURL: baseURL, symbol: trade.symbol, interval: "5m", includeHistory: fullVerification)
+                await chartLoad
+                await verifyLoad
+            } else {
+                await chartLoad
             }
-            await chartLoad
         }
         await analysisLoad
     }

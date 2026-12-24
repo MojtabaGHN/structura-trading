@@ -198,59 +198,61 @@ struct MarketWatchlistScreen: View {
     // MARK: Section list
 
     private var sectionList: some View {
-        let sections = vm.sections(signalSymbols: signalSymbols)
+        let rows = vm.flatRows(signalSymbols: signalSymbols)
         return List {
-            if sections.isEmpty {
+            if rows.isEmpty {
                 emptyState
                     .listRowInsets(EdgeInsets())
                     .listRowBackground(MarketTheme.canvas)
                     .listRowSeparator(.hidden)
             } else {
-                ForEach(sections) { section in
-                    Section {
-                        ForEach(section.items) { symbol in
-                            MarketWatchlistRow(
-                                symbol: symbol,
-                                onTap: { onOpenSymbol(symbol) },
-                                onTogglePin: { vm.pin(symbol.id) },
-                                onRemove: { withAnimation { vm.removeSymbol(id: symbol.id) } },
-                                isPinned: vm.pinnedSymbolID == symbol.id,
-                                hasLiveSignal: signalSymbols.contains(symbol.id.uppercased()),
-                                cell: vm.service.cell(for: symbol.id)
-                            )
+                ForEach(rows) { row in
+                    switch row {
+                    case .header(let kind, let count):
+                        sectionHeader(kind: kind, count: count)
                             .listRowInsets(EdgeInsets())
                             .listRowBackground(MarketTheme.canvas)
-                            .listRowSeparator(.visible)
-                            .listRowSeparatorTint(MarketTheme.hairline)
-                            .alignmentGuide(.listRowSeparatorLeading) { _ in 64 }
-                            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                                Button(role: .destructive) {
-                                    withAnimation { vm.removeSymbol(id: symbol.id) }
-                                } label: {
-                                    Label("حذف", systemImage: "trash")
-                                }
-                            }
-                            .swipeActions(edge: .leading, allowsFullSwipe: false) {
-                                Button {
-                                    vm.pin(symbol.id)
-                                } label: {
-                                    Label(
-                                        vm.pinnedSymbolID == symbol.id ? "برداشتن" : "سنجاق",
-                                        systemImage: vm.pinnedSymbolID == symbol.id ? "pin.slash" : "pin"
-                                    )
-                                }
-                                .tint(MarketTheme.accent)
+                            .listRowSeparator(.hidden)
+                            .moveDisabled(true)
+                    case .symbol(let symbol, _):
+                        MarketWatchlistRow(
+                            symbol: symbol,
+                            onTap: { onOpenSymbol(symbol) },
+                            onTogglePin: { vm.pin(symbol.id) },
+                            onRemove: { withAnimation { vm.removeSymbol(id: symbol.id) } },
+                            isPinned: vm.pinnedSymbolID == symbol.id,
+                            hasLiveSignal: signalSymbols.contains(symbol.id.uppercased()),
+                            cell: vm.service.cell(for: symbol.id)
+                        )
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(MarketTheme.canvas)
+                        .listRowSeparator(.visible)
+                        .listRowSeparatorTint(MarketTheme.hairline)
+                        .alignmentGuide(.listRowSeparatorLeading) { _ in 64 }
+                        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                            Button(role: .destructive) {
+                                withAnimation { vm.removeSymbol(id: symbol.id) }
+                            } label: {
+                                Label("حذف", systemImage: "trash")
                             }
                         }
-                        .onMove { source, destination in
-                            vm.moveInSection(section.kind, signalSymbols: signalSymbols, from: source, to: destination, persist: true)
+                        .swipeActions(edge: .leading, allowsFullSwipe: false) {
+                            Button {
+                                vm.pin(symbol.id)
+                            } label: {
+                                Label(
+                                    vm.pinnedSymbolID == symbol.id ? "برداشتن" : "سنجاق",
+                                    systemImage: vm.pinnedSymbolID == symbol.id ? "pin.slash" : "pin"
+                                )
+                            }
+                            .tint(MarketTheme.accent)
                         }
-                    } header: {
-                        sectionHeader(section)
-                            .listRowInsets(EdgeInsets())
-                            .textCase(nil)
                     }
-                    .listSectionSeparator(.hidden)
+                }
+                .onMove { source, destination in
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        vm.moveFlatItem(from: source, to: destination, rows: rows)
+                    }
                 }
             }
         }
@@ -294,13 +296,13 @@ struct MarketWatchlistScreen: View {
         }
     }
 
-    private func sectionHeader(_ section: WatchlistViewModel.Section) -> some View {
+    private func sectionHeader(kind: MarketSectionKind, count: Int) -> some View {
         HStack(spacing: 6) {
-            Text(section.kind.title)
+            Text(kind.title)
                 .font(.marketText(11, weight: .bold))
                 .tracking(0.8)
-                .foregroundStyle(section.kind == .buy ? MarketTheme.bullish : MarketTheme.tertiaryText)
-            Text("\(section.items.count)")
+                .foregroundStyle(kind == .buy ? MarketTheme.bullish : MarketTheme.tertiaryText)
+            Text("\(count)")
                 .font(.marketPrice(10, weight: .medium))
                 .foregroundStyle(MarketTheme.tertiaryText)
             Spacer()

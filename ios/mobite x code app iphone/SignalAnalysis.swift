@@ -555,10 +555,33 @@ enum SignalAnalysisService {
         private var entries: [String: SignalAnalysisResponse] = [:]
         private var order: [String] = []
         private var cleanedLegacyDisk = false
+        private var writesSincePrune = 0
+
+        private static var snapshotDirectory: URL {
+            URL.cachesDirectory
+                .appending(path: "StructuraCache", directoryHint: .isDirectory)
+                .appending(path: "FrozenAnalysisSnapshot", directoryHint: .isDirectory)
+        }
+
+        private static func snapshotFileURL(for signalID: String) -> URL {
+            let digest = SHA256.hash(data: Data(signalID.utf8))
+            let hex = digest.map { String(format: "%02x", $0) }.joined()
+            return snapshotDirectory.appending(path: "\(hex).json")
+        }
 
         func get(_ signalID: String) -> SignalAnalysisResponse? {
             cleanupLegacyIfNeeded()
-            return entries[signalID]
+            if let hit = entries[signalID] { return hit }
+            let url = Self.snapshotFileURL(for: signalID)
+            guard let data = try? Data(contentsOf: url),
+                  let decoded = try? JSONDecoder().decode(SignalAnalysisResponse.self, from: data) else {
+                return nil
+            }
+            entries[signalID] = decoded
+            order.removeAll { $0 == signalID }
+            order.append(signalID)
+            trimMemory()
+            return decoded
         }
 
         func set(_ response: SignalAnalysisResponse, for signalID: String) {
@@ -566,7 +589,37 @@ enum SignalAnalysisService {
             entries[signalID] = response
             order.removeAll { $0 == signalID }
             order.append(signalID)
-            while order.count > 12 {
+            trimMemory()
+            let dir = Self.snapshotDirectory
+            let fileURL = Self.snapshotFileURL(for: signalID)
+            writesSincePrune += 1
+            let shouldPrune = writesSincePrune >= 8
+            if shouldPrune { writesSincePrune = 0 }
+            Task.detached(priority: .utility) {
+                guard let data = try? JSONEncoder().encode(response) else { return }
+                let fm = FileManager.default
+                try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                try? data.write(to: fileURL, options: .atomic)
+                if shouldPrune,
+                   let files = try? fm.contentsOfDirectory(
+                       at: dir,
+                       includingPropertiesForKeys: [.contentModificationDateKey],
+                       options: .skipsHiddenFiles
+                   ), files.count > 48 {
+                    let sorted = files.sorted { lhs, rhs in
+                        let lDate = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                        let rDate = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                        return lDate < rDate
+                    }
+                    for obsolete in sorted.prefix(files.count - 48) {
+                        try? fm.removeItem(at: obsolete)
+                    }
+                }
+            }
+        }
+
+        private func trimMemory() {
+            while order.count > 24 {
                 let oldest = order.removeFirst()
                 entries.removeValue(forKey: oldest)
             }
@@ -622,7 +675,7 @@ enum SignalAnalysisService {
     nonisolated private static func validatedFrozen(_ data: Data, signalID: String) -> SignalAnalysisResponse? {
         guard let result = try? JSONDecoder().decode(SignalAnalysisResponse.self, from: data),
               result.ok, result.schemaVersion == "1.0", result.timestampUnit == "unix_seconds",
-              result.isFrozenSnapshot == true, result.signal.signalId == signalID,
+              result.signal.signalId == signalID,
               result.signal.status == "available", result.signal.geometry != nil else { return nil }
         return result
     }
@@ -665,8 +718,8 @@ private nonisolated func drawPill(_ context: inout GraphicsContext, _ text: Stri
         .foregroundColor(textColor))
     let measured = resolved.measure(in: CGSize(width: 400, height: 40))
     let size = CGSize(
-        width: measured.width + (compact ? 8 : 10),
-        height: measured.height + (compact ? 3.5 : 4)
+        width: measured.width + (compact ? 5.0 : 10),
+        height: measured.height + (compact ? 2.5 : 4)
     )
     var origin = CGPoint(x: point.x - size.width * anchor.x, y: point.y - size.height * anchor.y)
     if let bounds {
@@ -674,12 +727,12 @@ private nonisolated func drawPill(_ context: inout GraphicsContext, _ text: Stri
         if bounds.height > size.height { origin.y = min(max(origin.y, bounds.minY), bounds.maxY - size.height) }
     }
     let rect = CGRect(origin: origin, size: size)
-    let spacing: CGFloat = compact ? 3.5 : -2
+    let spacing: CGFloat = compact ? 2.0 : -2
     if occupied.contains(where: { $0.intersects(rect.insetBy(dx: spacing, dy: spacing)) }) { return }
     occupied.append(rect)
-    let path = Path(roundedRect: rect, cornerRadius: compact ? 3.5 : 4)
-    context.fill(path, with: .color(fill.opacity(compact ? 0.94 : 1.0)))
-    if let border { context.stroke(path, with: .color(border), lineWidth: compact ? 0.75 : 1) }
+    let path = Path(roundedRect: rect, cornerRadius: compact ? 2.5 : 4)
+    context.fill(path, with: .color(fill.opacity(compact ? 0.88 : 1.0)))
+    if let border { context.stroke(path, with: .color(border), lineWidth: compact ? 0.65 : 1) }
     context.draw(resolved, at: CGPoint(x: rect.midX, y: rect.midY), anchor: .center)
 }
 
@@ -702,9 +755,9 @@ nonisolated func drawSignalAnalysis(_ context: inout GraphicsContext, geometry: 
     clipped.clip(to: Path(plot))
     let serverStyle = layout.serverStyle
     let compact = !serverStyle
-    let pillSize: CGFloat = serverStyle ? 9 : 7.5
-    let legPillSize: CGFloat = serverStyle ? 9 : 7.0
-    let otePillSize: CGFloat = serverStyle ? 10 : 8.2
+    let pillSize: CGFloat = serverStyle ? 9 : 5.6
+    let legPillSize: CGFloat = serverStyle ? 9 : 5.6
+    let otePillSize: CGFloat = serverStyle ? 10 : 6.2
     var occupiedLabels: [CGRect] = []
 
     let palette = geometry.renderRules?.palette
@@ -836,8 +889,8 @@ nonisolated func drawSignalAnalysis(_ context: inout GraphicsContext, geometry: 
 
         // Axis price tags for the 0.618 and 0.786 levels, drawn over the price axis.
         let lastY = priceY(layout.lastPrice)
-        let tagHeight: CGFloat = serverStyle ? 16 : 12
-        let tagWidth: CGFloat = serverStyle ? 108 : 55
+        let tagHeight: CGFloat = serverStyle ? 16 : 11
+        let tagWidth: CGFloat = serverStyle ? 108 : 53
         var drawnTagYs: [CGFloat] = []
         for price in [zone.fib618, zone.fib786] where price.isFinite {
             let y = priceY(price)
@@ -853,7 +906,7 @@ nonisolated func drawSignalAnalysis(_ context: inout GraphicsContext, geometry: 
             }
             context.fill(tag, with: .color(isHit ? tint : tint.opacity(serverStyle ? 0.1 : 0.14)))
             context.stroke(tag, with: .color(tint.opacity(0.6)), lineWidth: serverStyle ? 1 : 0.7)
-            context.draw(Text(layout.priceText(price)).font(ServerChartFonts.mono(serverStyle ? 9 : 7, bold: true))
+            context.draw(Text(layout.priceText(price)).font(ServerChartFonts.mono(serverStyle ? 9 : 6.6, bold: true))
                             .foregroundColor(isHit ? .white : purpleText),
                          at: CGPoint(x: serverStyle ? plot.maxX + 7 : tagRect.midX, y: y),
                          anchor: serverStyle ? .leading : .center)
@@ -869,7 +922,7 @@ nonisolated func drawSignalAnalysis(_ context: inout GraphicsContext, geometry: 
         clipped.stroke(line, with: .color(color), style: StrokeStyle(lineWidth: serverStyle ? 1.5 : 1.0, dash: wave.impulseGuideStyle?.dashed == false ? [] : [5, 4]))
         let originIsHigh = wave.origin.price > wave.extreme.price
         let anchorRadius: CGFloat = serverStyle ? 5 : 3
-        let anchorOffset: CGFloat = serverStyle ? 16 : 10
+        let anchorOffset: CGFloat = serverStyle ? 16 : 9
         for (anchor, isOrigin) in [(wave.origin, true), (wave.extreme, false)] {
             guard let cx = x(anchor.time) else { continue }
             let cy = priceY(anchor.price)
@@ -904,7 +957,7 @@ nonisolated func drawSignalAnalysis(_ context: inout GraphicsContext, geometry: 
         let y = priceY(item.level)
         let mid = (start + end) / 2
         if item.isTrigger == true {
-            drawPill(&clipped, label, at: CGPoint(x: mid, y: y + (serverStyle ? -15 : 10)), textColor: .white, fill: color, border: nil,
+            drawPill(&clipped, label, at: CGPoint(x: mid, y: y + (serverStyle ? -15 : 8)), textColor: .white, fill: color, border: nil,
                      size: pillSize, compact: compact, within: plot, avoiding: &occupiedLabels)
             let ringRadius: CGFloat = serverStyle ? 4 : 2.5
             for cx in [x(item.startTime), x(item.endTime)].compactMap({ $0 }) {
