@@ -718,8 +718,8 @@ private nonisolated func drawPill(_ context: inout GraphicsContext, _ text: Stri
         .foregroundColor(textColor))
     let measured = resolved.measure(in: CGSize(width: 400, height: 40))
     let size = CGSize(
-        width: measured.width + (compact ? 5.0 : 10),
-        height: measured.height + (compact ? 2.5 : 4)
+        width: measured.width + (compact ? 3.8 : 10),
+        height: measured.height + (compact ? 1.8 : 4)
     )
     var origin = CGPoint(x: point.x - size.width * anchor.x, y: point.y - size.height * anchor.y)
     if let bounds {
@@ -727,12 +727,12 @@ private nonisolated func drawPill(_ context: inout GraphicsContext, _ text: Stri
         if bounds.height > size.height { origin.y = min(max(origin.y, bounds.minY), bounds.maxY - size.height) }
     }
     let rect = CGRect(origin: origin, size: size)
-    let spacing: CGFloat = compact ? 2.0 : -2
+    let spacing: CGFloat = compact ? 1.6 : -2
     if occupied.contains(where: { $0.intersects(rect.insetBy(dx: spacing, dy: spacing)) }) { return }
     occupied.append(rect)
-    let path = Path(roundedRect: rect, cornerRadius: compact ? 2.5 : 4)
-    context.fill(path, with: .color(fill.opacity(compact ? 0.88 : 1.0)))
-    if let border { context.stroke(path, with: .color(border), lineWidth: compact ? 0.65 : 1) }
+    let path = Path(roundedRect: rect, cornerRadius: compact ? 2.0 : 4)
+    context.fill(path, with: .color(fill.opacity(compact ? 0.86 : 1.0)))
+    if let border { context.stroke(path, with: .color(border), lineWidth: compact ? 0.5 : 1) }
     context.draw(resolved, at: CGPoint(x: rect.midX, y: rect.midY), anchor: .center)
 }
 
@@ -755,9 +755,9 @@ nonisolated func drawSignalAnalysis(_ context: inout GraphicsContext, geometry: 
     clipped.clip(to: Path(plot))
     let serverStyle = layout.serverStyle
     let compact = !serverStyle
-    let pillSize: CGFloat = serverStyle ? 9 : 5.6
-    let legPillSize: CGFloat = serverStyle ? 9 : 5.6
-    let otePillSize: CGFloat = serverStyle ? 10 : 6.2
+    let pillSize: CGFloat = serverStyle ? 9 : 4.8
+    let legPillSize: CGFloat = serverStyle ? 9 : 4.8
+    let otePillSize: CGFloat = serverStyle ? 10 : 5.3
     var occupiedLabels: [CGRect] = []
 
     let palette = geometry.renderRules?.palette
@@ -889,8 +889,8 @@ nonisolated func drawSignalAnalysis(_ context: inout GraphicsContext, geometry: 
 
         // Axis price tags for the 0.618 and 0.786 levels, drawn over the price axis.
         let lastY = priceY(layout.lastPrice)
-        let tagHeight: CGFloat = serverStyle ? 16 : 11
-        let tagWidth: CGFloat = serverStyle ? 108 : 53
+        let tagHeight: CGFloat = serverStyle ? 16 : 10
+        let tagWidth: CGFloat = serverStyle ? 108 : 50
         var drawnTagYs: [CGFloat] = []
         for price in [zone.fib618, zone.fib786] where price.isFinite {
             let y = priceY(price)
@@ -906,7 +906,7 @@ nonisolated func drawSignalAnalysis(_ context: inout GraphicsContext, geometry: 
             }
             context.fill(tag, with: .color(isHit ? tint : tint.opacity(serverStyle ? 0.1 : 0.14)))
             context.stroke(tag, with: .color(tint.opacity(0.6)), lineWidth: serverStyle ? 1 : 0.7)
-            context.draw(Text(layout.priceText(price)).font(ServerChartFonts.mono(serverStyle ? 9 : 6.6, bold: true))
+            context.draw(Text(layout.priceText(price)).font(ServerChartFonts.mono(serverStyle ? 9 : 6.0, bold: true))
                             .foregroundColor(isHit ? .white : purpleText),
                          at: CGPoint(x: serverStyle ? plot.maxX + 7 : tagRect.midX, y: y),
                          anchor: serverStyle ? .leading : .center)

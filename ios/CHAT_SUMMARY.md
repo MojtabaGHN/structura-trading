@@ -95,4 +95,30 @@
 
 ### وضعیت بیلد
 - `BuildProject` روی آخرین کد با **۰ خطا و ۰ هشدار** موفق شد.
+## ۵. به‌روزرسانی جدید: اصلاحات فوروارد تست، چارت زنده، تعامل چارت واچ‌لیست و مقایسهٔ جفت‌ارز
 
+### الف) اصلاح ۶ مورد صفحهٔ فوروارد تست و چارت معاملات (کامیت `6cbff8f`)
+- **مدیریت صحیح مسیر ناوبری (`TradeJournal.swift`):** استفاده از `navPath: [JournalRoute]` در `NavigationStack` برای رفع باگ دکمهٔ بازگشت پس از چند push، و نمایش `StrategySettingsView` به‌صورت `.sheet`.
+- **تعیین وضعیت دستی و حذف معاملات (`TradeJournal.swift` و `ForwardTradeChartView.swift`):** افزودن `ManualTradeResolution` با ذخیره‌سازی محلی (`forward_manual_resolutions_v1`) و گزینه‌های حذف/تعیین وضعیت در swipe، context menu، نوار ابزار و `unresolvedActionsCard`.
+- **نمایش تحلیل برای تمام معاملات (`SignalAnalysis.swift` و `ForwardTradeChartView.swift`):** کش دیسکی `FrozenMemoryCache` (سقف ۴۸ فایل SHA-256) و بازگشت خودکار به `lastKnownLive`/`liveAnalysis` در نبود snapshot سرور.
+- **حذف ناپدید شدن تصویر سرور:** نگه داشتن بخش `تصویر تحلیل سرور` با پیام شفاف در صورت در دسترس نبودن.
+- **مقیاس لگاریتمی و پاک‌سازی رابط (`LiveChartView.swift` و `ForwardTradeChartView.swift`):** افزودن `useLogScale` (لگاریتمی + ۱۲٪ پدینگ پویا + دکمهٔ شناور «آخرین کندل») و `hidesControlsBar: true` برای حذف دکمه‌های اضافی پایین چارت فوروارد تست، همراه با بارگذاری موازی کندل‌ها.
+
+### ب) بهینه‌سازی چارت زنده و انتقال آزاد بین بخش‌های واچ‌لیست (کامیت `6cbff8f`)
+- **فشرده‌سازی هدر چارت زنده (`LiveChartView.swift` و `TradeJournal.swift`):** فشرده‌سازی `controlsHeader`، نوار تایم‌فریم، `activeSignalSummaryBanner` و حالت فشردهٔ `TradePositionLevelsView` و کاهش `fixedHeight` از `430` به `375` تا **محور زمان پایین چارت** بدون اسکرول در صفحهٔ اصلی دیده شود.
+- **مقیاس لگاریتمی و پیش‌واکشی در چارت زنده (`LiveChartView.swift`):** فعال‌سازی `useLogScale: !usesServerStyle` در `LiveChartPanel` و افزودن `CandleFeed.prefetch` برای نماد جفت‌شده و ۳ نماد ابتدای نوار سریع.
+- **کشیدن و رها کردن آزاد بین بخش‌های واچ‌لیست (`WatchlistViewModel.swift` و `MarketWatchlistScreen.swift`):** تخت‌سازی لیست با `FlatRow` (هدرها با `.moveDisabled(true)`) و یک `.onMove` واحد، همراه با ذخیرهٔ `sectionOverrides` در `UserDefaults` (`structura_market_section_overrides_v1`) تا انتقال نمادها بین `MARKET` / `BUY` / `NOBITEX` (مثلاً `BTC/USDT` از `BUY` به `MARKET`) روی همهٔ نسخه‌های iOS پایدار باشد.
+
+### پ) تعامل کامل چارت واچ‌لیست، چارت مقایسه و چیدمان سریع تأیید/رد (بیلد و اجرا روی گوشی تأیید شده)
+- **تعاملی‌کردن کامل چارت واچ‌لیست (`StructuraMarket/Components/MarketCandleChartView.swift`):**
+  - افزودن حاشیهٔ راست `rightCandleMargin = 10` و پشتیبانی از `rightOffset` منفی (فضای آینده).
+  - کشیدن عمودی روی **محور قیمت (راست)** برای زوم عمودی (`priceScale` بین `0.25` تا `4.0`) + جابه‌جایی عمودی چارت هنگام زوم دستی.
+  - کشیدن افقی روی **محور زمان (پایین)** برای زوم افقی (`visibleCount`).
+  - پن افقی پیوسته و دوبار ضربه (`double-tap`) برای بازنشانی نما بدون تداخل با اسکرول صفحه.
+- **چارت مقایسهٔ جفت‌ارز (`ContentView.swift`):** افزودن `latestPairSignal(for:)` و `bestFallbackTimeframe(excluding:)` در `PairedSignalChartSheet` تا در نبود سیگنال فعال روی تایم‌فریم هم‌نام (مثل `XLM/BTC 5m`) آخرین تحلیل موجود روی سایر تایم‌فریم‌ها یا کش محلی به‌صورت خودکار بارگذاری شود.
+- **کوچک‌تر کردن برچسب‌های موبایل (`SignalAnalysis.swift`):** کاهش اندازه در حالت `!serverStyle` (`pillSize = 4.8`، `legPillSize = 4.8`، `otePillSize = 5.3`، پدینگ و تگ محور فشرده‌تر) بدون تغییر تصویر سرور.
+- **دکمه‌های تأیید/رد نزدیک‌تر و متن کمتر (`LiveChartView.swift`):** انتقال `تأیید و تلگرام` و `رد (Reject)` (و `ارسال مجدد تلگرام`/`لغو تأیید` برای سیگنال‌های تأییدشده) دقیقاً زیر چارت و جمع‌کردن «مشخصات کامل سیگنال» و جزئیات ریسک داخل `DisclosureGroup` پیش‌فرض بسته.
+- **دریافت خودکار تاریخچهٔ کامل کندل‌ها (`LiveChartView.swift`):** در `LiveChartPanel`، اگر قدیمی‌ترین زمان موج/شکست تحلیل از اولین کندل دریافتی قدیمی‌تر باشد (`500` کندل)، به‌صورت خودکار درخواست `includeHistory: true` (`1500` کندل) ارسال می‌شود.
+
+### وضعیت بیلد و اجرا
+- `BuildProject` روی `iPhone 13 Pro Max` با **۰ خطا و ۰ هشدار** (`25.56s`) موفق شد و اپلیکیشن با `RunProject` روی گوشی اجرا شد (`PID: 16904`).

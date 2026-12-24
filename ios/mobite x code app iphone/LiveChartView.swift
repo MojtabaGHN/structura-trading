@@ -2468,6 +2468,8 @@ struct LiveChartPanel: View {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var feed = CandleFeed()
     @State private var retryCount = 0
+    @State private var needsFullHistory = false
+    @State private var didAttemptFullHistory = false
 
     private var position: ForwardChartPosition? {
         guard let tradeLevels, let last = feed.candles.last else { return nil }
@@ -2540,28 +2542,45 @@ struct LiveChartPanel: View {
                 let times = [analysis.wave?.origin.time, analysis.wave?.extreme.time,
                              analysis.triggerBreak?.startTime].compactMap { $0 }
                 if let earliest = times.min(), earliest < first.time {
-                    Text("بخشی از تاریخچهٔ تحلیل در کندل‌های دریافت‌شده نیست.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .environment(\.layoutDirection, .rightToLeft)
+                    if !didAttemptFullHistory {
+                        Color.clear
+                            .frame(height: 0)
+                            .onAppear { needsFullHistory = true }
+                    } else {
+                        Text("بخشی از تاریخچهٔ تحلیل در کندل‌های دریافت‌شده نیست.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .environment(\.layoutDirection, .rightToLeft)
+                    }
                 }
             }
         }
         .environment(\.layoutDirection, .leftToRight)
         .onChange(of: "\(baseURL)|\(symbol)|\(interval)", initial: true) {
+            needsFullHistory = false
+            didAttemptFullHistory = false
             let upper = symbol.uppercased()
             let crypto = signal?.category == "crypto" || signal?.category == "crypto_btc"
                 || (signal?.category == nil && (upper.hasSuffix("USDT") || upper.hasSuffix("BTC")))
             feed.hydrateFromCache(baseURL: baseURL, symbol: symbol, interval: interval, requiresFreshCrypto: crypto)
         }
-        .task(id: "\(baseURL)|\(symbol)|\(interval)|\(isActive)|\(scenePhase == .active)|\(retryCount)") {
+        .task(id: "\(baseURL)|\(symbol)|\(interval)|\(isActive)|\(scenePhase == .active)|\(retryCount)|\(needsFullHistory)") {
             guard isActive && scenePhase == .active else { return }
             let upper = symbol.uppercased()
             let isIran = ChartSymbolCatalog.isIranStock(symbol)
             while !Task.isCancelled {
                 let crypto = signal?.category == "crypto" || signal?.category == "crypto_btc"
                     || (signal?.category == nil && (upper.hasSuffix("USDT") || upper.hasSuffix("BTC")))
-                await feed.load(baseURL: baseURL, symbol: symbol, interval: interval, requiresFreshCrypto: crypto)
+                await feed.load(
+                    baseURL: baseURL,
+                    symbol: symbol,
+                    interval: interval,
+                    includeHistory: needsFullHistory,
+                    requiresFreshCrypto: crypto
+                )
+                if needsFullHistory {
+                    didAttemptFullHistory = true
+                }
                 let sleepSeconds: Int
                 if feed.errorMessage != nil && feed.candles.isEmpty {
                     sleepSeconds = 20
@@ -2968,6 +2987,7 @@ private struct NativeChartsView: View {
     @State private var isCancellingConfirmation = false
     @State private var showCancelConfirmation = false
     @State private var detailSignalSheetItem: OteSignal?
+    @State private var showFullSignalDetails = false
     @State private var isChartInteracting = false
 
     private let intervals: [(id: String, label: String)] = [
@@ -3741,131 +3761,75 @@ private struct NativeChartsView: View {
         let canReject = isDecisionReady || isAnalysisFailed || vm.chartURL(for: signal) == nil
         let isConfirmDisabled = !isDecisionReady || isPreparingTrade || vm.isSubmitting || decision == "reject" || vm.hasConfirmation(for: signal) || !tradeStore.canRegister(signalID: signal.id)
 
-        VStack(alignment: .leading, spacing: 10) {
-            if CryptoWeekendReminder.isWeekend(),
-               (signal.category == "crypto" || signal.category == "crypto_btc" ||
-                (signal.category == nil && (signal.symbol.uppercased().hasSuffix("USDT") || signal.ticker.uppercased().hasSuffix("/BTC")))) {
-                CryptoWeekendReminder()
+        VStack(alignment: .leading, spacing: 8) {
+            if let confirmError {
+                Text(confirmError)
+                    .font(.caption)
+                    .foregroundStyle(.red)
             }
 
-            if ["BTCUSDT", "BTCUSD", "BTCUSDC"].contains(signal.symbol.uppercased()) {
-                Label {
-                    Text("دامیننس تتر (USDT.D) را هم بررسی کن؛ معمولاً خلاف جهت بیت‌کوین است.")
-                } icon: {
-                    Image(systemName: "bell.badge")
+            // Primary action buttons immediately below the chart for fast access.
+            HStack(spacing: 8) {
+                Button {
+                    Task { await confirmTrade(for: signal) }
+                } label: {
+                    let confirmLabel = decision == "confirm"
+                        ? "قبلاً تأیید شده"
+                        : (decision == "reject" ? "قبلاً رد شده" : "تأیید و تلگرام")
+                    Label(confirmLabel, systemImage: "checkmark.circle.fill")
+                        .font(.subheadline.bold())
+                        .frame(maxWidth: .infinity, minHeight: 40)
                 }
-                .font(.caption)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
+                .buttonStyle(.borderedProminent)
+                .tint(.green)
+                .disabled(isConfirmDisabled || levels == nil)
+
+                Button {
+                    Task {
+                        guard canReject else { return }
+                        confirmError = nil
+                        if !(await vm.submitDecision(for: signal, decision: "reject")) {
+                            confirmError = vm.errorMessage ?? "ثبت رد سیگنال ناموفق بود."
+                        }
+                    }
+                } label: {
+                    Label("رد (Reject)", systemImage: "xmark.circle.fill")
+                        .font(.subheadline.bold())
+                        .frame(maxWidth: .infinity, minHeight: 40)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+                .disabled(vm.isSubmitting || isPreparingTrade || !canReject || tradeStore.lastServerSync == nil || decision != "pending")
+            }
+
+            if decision == "confirm" {
+                HStack(spacing: 8) {
+                    Button {
+                        Task { await vm.resendToTelegram(for: signal) }
+                    } label: {
+                        Label("ارسال مجدد تلگرام", systemImage: "paperplane.fill")
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: 34)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.blue)
+                    .disabled(vm.isSubmitting || !isDecisionReady)
+
+                    Button(role: .destructive) {
+                        showCancelConfirmation = true
+                    } label: {
+                        Label("لغو تأیید", systemImage: "arrow.uturn.backward.circle")
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: 34)
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(isCancellingConfirmation || isPreparingTrade || vm.isSubmitting || tradeStore.lastServerSync == nil)
+                }
             }
 
             if let confluence = signal.confluence {
                 WitnessCompactBar(confluence: confluence)
             }
-
-            // Full Signal Specifications Card
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("مشخصات کامل سیگنال")
-                        .font(.subheadline.bold())
-                    Spacer()
-                    if let relative = signal.relativeArrivalText {
-                        Text(relative)
-                            .font(.caption2.bold())
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                if let priceStr = signal.displayPriceText {
-                    detailInfoRow("قیمت لحظهٔ سیگنال", priceStr, monospaced: true)
-                }
-                if let dateText = signal.arrivalDateText {
-                    detailInfoRow("زمان تشخیص", dateText)
-                }
-                if let f618 = signal.fib618, let f786 = signal.fib786 {
-                    let lowText = PriceFormatterHelper.format(min(f618, f786), reference: signal.priceFormatted)
-                    let highText = PriceFormatterHelper.format(max(f618, f786), reference: signal.priceFormatted)
-                    detailInfoRow("ناحیه OTE (61.8% - 78.6%)", "\(lowText) – \(highText)", monospaced: true)
-                }
-                if let pct = signal.retracementPct {
-                    detailInfoRow("درصد اصلاح (Retracement)", "\(Int(pct.rounded()))٪")
-                }
-                if let touchLabel = signal.touchLevelLabel, !touchLabel.isEmpty {
-                    detailInfoRow("سطح برخورد", touchLabel)
-                }
-                if let imp = signal.impulsePower, let pb = signal.pullbackPower {
-                    let ratioText = signal.powerRatio.map { String(format: " (نسبت %.2fx)", $0) } ?? ""
-                    detailInfoRow("قدرت موج ایمپالس / اصلاح", String(format: "%.1f > %.1f%@", imp, pb, ratioText))
-                }
-                if let score = signal.score {
-                    detailInfoRow("امتیاز سیگنال", "\(score)")
-                }
-                if let reason = signal.signalReason?.summary, !reason.isEmpty {
-                    detailInfoRow("توضیح ساختار", reason)
-                }
-                if let marketSummary = signal.confluence?.marketSummaryFa, !marketSummary.isEmpty {
-                    detailInfoRow("همسویی بازار", marketSummary)
-                }
-                if let noteFa = signal.confluence?.noteFa, !noteFa.isEmpty {
-                    detailInfoRow("گزارش جفت", noteFa)
-                }
-            }
-            .padding(12)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
-
-            // Trade Plan & Journal Card
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text(trade != nil ? "معاملهٔ ثبت‌شده در ژورنال" : "جزئیات پوزیشن و مدیریت ریسک")
-                        .font(.subheadline.bold())
-                    Spacer()
-                    if let trade {
-                        let statusInfo: (String, Color) = {
-                            if trade.serverStatus == "unresolved" {
-                                return ("نیاز به بررسی", .orange)
-                            }
-                            switch trade.status {
-                            case .open: return ("در جریان", .blue)
-                            case .target: return ("تارگت خورد", .green)
-                            case .stop: return ("حد ضرر خورد", .red)
-                            }
-                        }()
-                        Text(statusInfo.0)
-                            .font(.caption2.bold())
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(statusInfo.1.opacity(0.15), in: Capsule())
-                            .foregroundStyle(statusInfo.1)
-                    }
-                }
-
-                if let trade {
-                    detailInfoRow("پیوت مبدأ", PriceFormatterHelper.format(trade.originPivotPrice, reference: trade.priceReference), monospaced: true)
-                    detailInfoRow("نقطه ورود", PriceFormatterHelper.format(trade.entryPrice, reference: trade.priceReference), monospaced: true)
-                    detailInfoRow("حد ضرر", PriceFormatterHelper.format(trade.stopLoss, reference: trade.priceReference), valueColor: ChartPalette.down, monospaced: true)
-                    detailInfoRow("تارگت", PriceFormatterHelper.format(trade.takeProfit, reference: trade.priceReference), valueColor: ChartPalette.up, monospaced: true)
-                    detailInfoRow("نسبت سود به ریسک", "1 : \(trade.rrRatio.formatted(.number.precision(.fractionLength(0...2))))", monospaced: true)
-                    if trade.serverStatus == "unresolved" {
-                        Text(trade.unresolvedExplanation)
-                            .font(.caption2)
-                            .foregroundStyle(.orange)
-                    }
-                } else if case .success(let plan) = previewPlan {
-                    detailInfoRow("پیوت مبدأ", PriceFormatterHelper.format(plan.originPivotPrice, reference: signal.priceFormatted), monospaced: true)
-                    detailInfoRow("ریسک / سود احتمالی", "−\(plan.riskPercent.formatted(.number.precision(.fractionLength(2...2))))٪ / +\(plan.rewardPercent.formatted(.number.precision(.fractionLength(2...2))))٪", monospaced: true)
-                    detailInfoRow("نسبت سود به ریسک", "1 : \(plan.rrRatio.formatted(.number.precision(.fractionLength(0...2))))", monospaced: true)
-                } else if case .failure(let error) = previewPlan {
-                    Text(error.localizedDescription)
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                }
-            }
-            .padding(12)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
 
             // Secondary Signal Navigation & Full Sheet Actions
             ScrollView(.horizontal, showsIndicators: false) {
@@ -3910,69 +3874,108 @@ private struct NativeChartsView: View {
                     .foregroundStyle(.secondary)
             }
 
-            if let confirmError {
-                Text(confirmError)
-                    .font(.caption)
-                    .foregroundStyle(.red)
+            if CryptoWeekendReminder.isWeekend(),
+               (signal.category == "crypto" || signal.category == "crypto_btc" ||
+                (signal.category == nil && (signal.symbol.uppercased().hasSuffix("USDT") || signal.ticker.uppercased().hasSuffix("/BTC")))) {
+                CryptoWeekendReminder()
             }
 
-            if decision == "confirm" {
-                HStack(spacing: 8) {
-                    Button {
-                        Task { await vm.resendToTelegram(for: signal) }
-                    } label: {
-                        Label("ارسال مجدد تلگرام", systemImage: "paperplane.fill")
-                            .font(.subheadline.weight(.semibold))
-                            .frame(maxWidth: .infinity, minHeight: 40)
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(.blue)
-                    .disabled(vm.isSubmitting || !isDecisionReady)
-
-                    Button(role: .destructive) {
-                        showCancelConfirmation = true
-                    } label: {
-                        Label("لغو تأیید", systemImage: "arrow.uturn.backward.circle")
-                            .font(.subheadline.weight(.semibold))
-                            .frame(maxWidth: .infinity, minHeight: 40)
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(isCancellingConfirmation || isPreparingTrade || vm.isSubmitting || tradeStore.lastServerSync == nil)
+            if ["BTCUSDT", "BTCUSD", "BTCUSDC"].contains(signal.symbol.uppercased()) {
+                Label {
+                    Text("دامیننس تتر (USDT.D) را هم بررسی کن؛ معمولاً خلاف جهت بیت‌کوین است.")
+                } icon: {
+                    Image(systemName: "bell.badge")
                 }
+                .font(.caption2)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
             }
 
-            HStack(spacing: 10) {
-                Button {
-                    Task { await confirmTrade(for: signal) }
-                } label: {
-                    let confirmLabel = decision == "confirm"
-                        ? "قبلاً تأیید شده"
-                        : (decision == "reject" ? "قبلاً رد شده" : "تأیید و تلگرام")
-                    Label(confirmLabel, systemImage: "checkmark.circle.fill")
-                        .font(.subheadline.bold())
-                        .frame(maxWidth: .infinity, minHeight: 42)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(.green)
-                .disabled(isConfirmDisabled || levels == nil)
-
-                Button {
-                    Task {
-                        guard canReject else { return }
-                        confirmError = nil
-                        if !(await vm.submitDecision(for: signal, decision: "reject")) {
-                            confirmError = vm.errorMessage ?? "ثبت رد سیگنال ناموفق بود."
+            // Collapsible full specifications so the screen stays concise and clean.
+            DisclosureGroup(isExpanded: $showFullSignalDetails) {
+                VStack(alignment: .leading, spacing: 6) {
+                    if let relative = signal.relativeArrivalText {
+                        detailInfoRow("زمان سپری‌شده", relative)
+                    }
+                    if let priceStr = signal.displayPriceText {
+                        detailInfoRow("قیمت لحظهٔ سیگنال", priceStr, monospaced: true)
+                    }
+                    if let dateText = signal.arrivalDateText {
+                        detailInfoRow("زمان تشخیص", dateText)
+                    }
+                    if let f618 = signal.fib618, let f786 = signal.fib786 {
+                        let lowText = PriceFormatterHelper.format(min(f618, f786), reference: signal.priceFormatted)
+                        let highText = PriceFormatterHelper.format(max(f618, f786), reference: signal.priceFormatted)
+                        detailInfoRow("ناحیه OTE", "\(lowText) – \(highText)", monospaced: true)
+                    }
+                    if let pct = signal.retracementPct {
+                        detailInfoRow("درصد اصلاح", "\(Int(pct.rounded()))٪")
+                    }
+                    if let touchLabel = signal.touchLevelLabel, !touchLabel.isEmpty {
+                        detailInfoRow("سطح برخورد", touchLabel)
+                    }
+                    if let imp = signal.impulsePower, let pb = signal.pullbackPower {
+                        let ratioText = signal.powerRatio.map { String(format: " (%.2fx)", $0) } ?? ""
+                        detailInfoRow("قدرت ایمپالس / اصلاح", String(format: "%.1f > %.1f%@", imp, pb, ratioText))
+                    }
+                    if let score = signal.score {
+                        detailInfoRow("امتیاز", "\(score)")
+                    }
+                    if let trade {
+                        Divider().padding(.vertical, 2)
+                        detailInfoRow("پیوت مبدأ", PriceFormatterHelper.format(trade.originPivotPrice, reference: trade.priceReference), monospaced: true)
+                        detailInfoRow("نقطه ورود", PriceFormatterHelper.format(trade.entryPrice, reference: trade.priceReference), monospaced: true)
+                        detailInfoRow("حد ضرر", PriceFormatterHelper.format(trade.stopLoss, reference: trade.priceReference), valueColor: ChartPalette.down, monospaced: true)
+                        detailInfoRow("تارگت", PriceFormatterHelper.format(trade.takeProfit, reference: trade.priceReference), valueColor: ChartPalette.up, monospaced: true)
+                        detailInfoRow("R:R", "1 : \(trade.rrRatio.formatted(.number.precision(.fractionLength(0...2))))", monospaced: true)
+                        if trade.serverStatus == "unresolved" {
+                            Text(trade.unresolvedExplanation)
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
                         }
+                    } else if case .success(let plan) = previewPlan {
+                        Divider().padding(.vertical, 2)
+                        detailInfoRow("پیوت مبدأ", PriceFormatterHelper.format(plan.originPivotPrice, reference: signal.priceFormatted), monospaced: true)
+                        detailInfoRow("ریسک / سود", "−\(plan.riskPercent.formatted(.number.precision(.fractionLength(2...2))))٪ / +\(plan.rewardPercent.formatted(.number.precision(.fractionLength(2...2))))٪", monospaced: true)
+                        detailInfoRow("R:R", "1 : \(plan.rrRatio.formatted(.number.precision(.fractionLength(0...2))))", monospaced: true)
+                    } else if case .failure(let error) = previewPlan {
+                        Text(error.localizedDescription)
+                            .font(.caption2)
+                            .foregroundStyle(.red)
                     }
-                } label: {
-                    Label("رد (Reject)", systemImage: "xmark.circle.fill")
-                        .font(.subheadline.bold())
-                        .frame(maxWidth: .infinity, minHeight: 42)
+                    if let reason = signal.signalReason?.summary, !reason.isEmpty {
+                        detailInfoRow("توضیح ساختار", reason)
+                    }
+                    if let marketSummary = signal.confluence?.marketSummaryFa, !marketSummary.isEmpty {
+                        detailInfoRow("همسویی بازار", marketSummary)
+                    }
+                    if let noteFa = signal.confluence?.noteFa, !noteFa.isEmpty {
+                        detailInfoRow("گزارش جفت", noteFa)
+                    }
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(.red)
-                .disabled(vm.isSubmitting || isPreparingTrade || !canReject || tradeStore.lastServerSync == nil || decision != "pending")
+                .padding(.top, 6)
+            } label: {
+                HStack(spacing: 6) {
+                    Text("مشخصات کامل سیگنال")
+                        .font(.caption.bold())
+                        .foregroundStyle(.primary)
+                    if let pct = signal.retracementPct {
+                        Text("اصلاح \(Int(pct.rounded()))٪")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    if let relative = signal.relativeArrivalText {
+                        Text("· \(relative)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
             }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
         }
     }
 

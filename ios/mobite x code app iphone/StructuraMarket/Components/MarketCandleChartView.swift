@@ -18,11 +18,17 @@ struct MarketCandleChartView: View {
     var onInteractionChange: ((Bool) -> Void)? = nil
 
     // Visible window: number of bars shown and how many bars back from the latest.
+    // Negative rightOffset = empty future space between latest candle and right price axis.
     @State private var visibleCount: Double = 120
     @State private var rightOffset: Double = 0
+    @State private var priceScale: Double = 1.0
+    @State private var priceOffset: Double = 0.0
     @State private var dragStartCount: Double? = nil
     @State private var dragStartOffset: Double? = nil
-    @State private var dragAxisLocked: Bool = false
+    @State private var dragStartPriceOffset: Double? = nil
+    @State private var dragMode: DragMode = .none
+    @State private var axisStartScale: Double? = nil
+    @State private var timeAxisStartCount: Double? = nil
     @State private var pinchStartCount: Double? = nil
     @State private var isPinching = false
     @State private var crosshairIndex: Int? = nil
@@ -30,8 +36,16 @@ struct MarketCandleChartView: View {
     @State private var showCrosshair = false
     @State private var hasInitializedWindow = false
 
-    private let axisWidth: CGFloat = 58
-    private let timeAxisHeight: CGFloat = 22
+    private enum DragMode {
+        case none
+        case panChart
+        case priceAxis
+        case timeAxis
+    }
+
+    private let axisWidth: CGFloat = 62
+    private let timeAxisHeight: CGFloat = 24
+    private let rightCandleMargin: CGFloat = 10
 
     // Cached language-neutral DateFormatters so Canvas never allocates formatters per frame.
     private static let timeFormatHM: DateFormatter = makeFormatter("HH:mm")
@@ -119,13 +133,18 @@ struct MarketCandleChartView: View {
     private func resetWindow() {
         visibleCount = defaultVisibleCount(for: candles.count)
         rightOffset = 0
+        priceScale = 1.0
+        priceOffset = 0.0
         endAllInteractions()
     }
 
     private func endAllInteractions() {
         dragStartCount = nil
         dragStartOffset = nil
-        dragAxisLocked = false
+        dragStartPriceOffset = nil
+        dragMode = .none
+        axisStartScale = nil
+        timeAxisStartCount = nil
         pinchStartCount = nil
         isPinching = false
         showCrosshair = false
@@ -140,14 +159,20 @@ struct MarketCandleChartView: View {
         GeometryReader { proxy in
             let size = proxy.size
             let plotRect = CGRect(x: 0, y: 0, width: max(size.width - axisWidth, 10), height: max(size.height - timeAxisHeight, 10))
+            let candlePlotRect = CGRect(x: plotRect.minX, y: plotRect.minY, width: max(plotRect.width - rightCandleMargin, 10), height: plotRect.height)
 
             Canvas { context, _ in
-                draw(context: context, size: size, plotRect: plotRect)
+                draw(context: context, size: size, plotRect: plotRect, candlePlotRect: candlePlotRect)
             }
             .contentShape(Rectangle())
-            .gesture(dragGesture(plotWidth: plotRect.width))
+            .onTapGesture(count: 2) {
+                withAnimation(.easeOut(duration: 0.18)) {
+                    resetWindow()
+                }
+            }
+            .gesture(dragGesture(plotRect: plotRect, candlePlotRect: candlePlotRect))
             .simultaneousGesture(pinchGesture())
-            .simultaneousGesture(crosshairGesture(plotRect: plotRect))
+            .simultaneousGesture(crosshairGesture(plotRect: candlePlotRect))
         }
     }
 
@@ -179,18 +204,22 @@ struct MarketCandleChartView: View {
                 showCrosshair = false
                 crosshairIndex = nil
                 crosshairY = nil
-                if !isPinching && dragStartOffset == nil {
+                if !isPinching && dragMode == .none {
                     onInteractionChange?(false)
                 }
             }
     }
 
-    private func draw(context: GraphicsContext, size: CGSize, plotRect: CGRect) {
+    private func draw(context: GraphicsContext, size: CGSize, plotRect: CGRect, candlePlotRect: CGRect) {
         let total = candles.count
         guard total > 0 else { return }
-        let (startIdx, endIdx) = visibleBounds()
-        let count = endIdx - startIdx
-        guard count > 0 else { return }
+        let count = Int(max(5, min(visibleCount, Double(total))))
+        let wholeRightOffset = max(0, Int(rightOffset.rounded(.down)))
+        let fracShift = rightOffset >= 0 ? (rightOffset - floor(rightOffset)) : rightOffset
+        let endIdx = max(1, min(total, total - wholeRightOffset))
+        let startIdx = max(0, endIdx - count)
+        let shown = endIdx - startIdx
+        guard shown > 0 else { return }
         let visible = candles[startIdx..<endIdx]
 
         // Single-pass min/max calculation (zero heap allocations).
@@ -201,9 +230,14 @@ struct MarketCandleChartView: View {
             if c.low < hMin { hMin = c.low }
             if c.high > hMax { hMax = c.high }
         }
-        let pad = max((hMax - hMin) * 0.08, hMax * 0.0005)
-        let minP = hMin - pad
-        let maxP = hMax + pad
+        let basePad = max((hMax - hMin) * 0.08, hMax * 0.0005)
+        let baseMin = hMin - basePad
+        let baseMax = hMax + basePad
+        let baseMid = (baseMin + baseMax) / 2
+        let baseHalf = max((baseMax - baseMin) / 2, .ulpOfOne)
+        let scaledHalf = baseHalf * priceScale
+        let minP = baseMid - scaledHalf + priceOffset
+        let maxP = baseMid + scaledHalf + priceOffset
         let priceSpan = max(maxP - minP, .ulpOfOne)
 
         @inline(__always)
@@ -231,8 +265,21 @@ struct MarketCandleChartView: View {
         }
         context.stroke(gridPath, with: .color(MarketTheme.gridLine), lineWidth: 1)
 
-        // Batched candles (4 draw calls total instead of 2 * N).
-        let slot = plotRect.width / CGFloat(count)
+        // Subtle axis divider lines so users can feel interactive Y/X axis strips.
+        var axisDivider = Path()
+        axisDivider.move(to: CGPoint(x: plotRect.maxX, y: plotRect.minY))
+        axisDivider.addLine(to: CGPoint(x: plotRect.maxX, y: plotRect.maxY))
+        axisDivider.move(to: CGPoint(x: plotRect.minX, y: plotRect.maxY))
+        axisDivider.addLine(to: CGPoint(x: plotRect.maxX, y: plotRect.maxY))
+        context.stroke(axisDivider, with: .color(MarketTheme.hairline.opacity(0.65)), lineWidth: 0.75)
+
+        // Clipped plot context for candles (keeps right margin clear of price axis).
+        var candleContext = context
+        candleContext.clip(to: Path(plotRect))
+
+        let slot = candlePlotRect.width / CGFloat(max(count, 1))
+        let shiftX = CGFloat(fracShift) * slot
+        let rightPadSlots = CGFloat(max(0, count - shown))
         let bodyWidth = max(min(slot * 0.68, 11), 1.0)
         let halfBody = bodyWidth / 2
         let wickWidth = max(min(bodyWidth * 0.18, 1.4), 0.75)
@@ -244,9 +291,10 @@ struct MarketCandleChartView: View {
         var bullBodies = Path()
         var bearBodies = Path()
 
-        for offset in 0..<count {
+        for offset in 0..<shown {
             let candle = candles[startIdx + offset]
-            let centerX = plotRect.minX + (CGFloat(offset) + 0.5) * slot
+            let centerX = candlePlotRect.minX + (CGFloat(offset) + rightPadSlots + 0.5) * slot + shiftX
+            if centerX + halfBody < plotRect.minX - 2 || centerX - halfBody > plotRect.maxX + 2 { continue }
             let highY = y(candle.high)
             let lowY = y(candle.low)
             let openY = y(candle.open)
@@ -274,18 +322,19 @@ struct MarketCandleChartView: View {
             }
         }
 
-        context.stroke(bullWicks, with: .color(MarketTheme.bullish), lineWidth: wickWidth)
-        context.stroke(bearWicks, with: .color(MarketTheme.bearish), lineWidth: wickWidth)
-        context.fill(bullBodies, with: .color(MarketTheme.bullish))
-        context.fill(bearBodies, with: .color(MarketTheme.bearish))
+        candleContext.stroke(bullWicks, with: .color(MarketTheme.bullish), lineWidth: wickWidth)
+        candleContext.stroke(bearWicks, with: .color(MarketTheme.bearish), lineWidth: wickWidth)
+        candleContext.fill(bullBodies, with: .color(MarketTheme.bullish))
+        candleContext.fill(bearBodies, with: .color(MarketTheme.bearish))
 
         // Time axis labels (cached DateFormatter, clamped edge anchors so labels never clip).
-        let labelCount = min(4, max(count / 12, 2))
+        let labelCount = min(4, max(shown / 12, 2))
         let formatter = timeAxisFormatter(firstTime: visible[startIdx].time, lastTime: visible[endIdx - 1].time)
         for i in 0..<labelCount {
-            let localIdx = count == 1 ? 0 : Int(round(Double(count - 1) * Double(i) / Double(labelCount - 1)))
-            let candle = candles[startIdx + min(localIdx, count - 1)]
-            let rawX = plotRect.minX + (CGFloat(localIdx) + 0.5) * slot
+            let localIdx = shown == 1 ? 0 : Int(round(Double(shown - 1) * Double(i) / Double(labelCount - 1)))
+            let candle = candles[startIdx + min(localIdx, shown - 1)]
+            let rawX = candlePlotRect.minX + (CGFloat(localIdx) + rightPadSlots + 0.5) * slot + shiftX
+            if rawX < plotRect.minX - 10 || rawX > plotRect.maxX + 10 { continue }
             let anchor: UnitPoint = (i == 0 && rawX < 28) ? .leading : ((i == labelCount - 1 && plotRect.maxX - rawX < 28) ? .trailing : .center)
             let clampedX = min(max(rawX, plotRect.minX + 2), plotRect.maxX - 2)
             let text = Text(formatter.string(from: Date(timeIntervalSince1970: candle.time)))
@@ -298,9 +347,9 @@ struct MarketCandleChartView: View {
         // Crosshair drawn directly inside Canvas (no extra SwiftUI layout pass per drag pixel).
         if showCrosshair, let index = crosshairIndex, candles.indices.contains(index) {
             let localIdx = index - startIdx
-            if localIdx >= 0 && localIdx < count {
+            if localIdx >= 0 && localIdx < shown {
                 let candle = candles[index]
-                let cx = plotRect.minX + (CGFloat(localIdx) + 0.5) * slot
+                let cx = min(max(candlePlotRect.minX + (CGFloat(localIdx) + rightPadSlots + 0.5) * slot + shiftX, plotRect.minX), plotRect.maxX)
                 let closeY = min(max(y(candle.close), plotRect.minY + 9), plotRect.maxY - 9)
 
                 var crossPath = Path()
@@ -367,29 +416,78 @@ struct MarketCandleChartView: View {
 
     // MARK: Gestures
 
-    private func dragGesture(plotWidth: CGFloat) -> some Gesture {
-        DragGesture(minimumDistance: 6)
+    private func dragGesture(plotRect: CGRect, candlePlotRect: CGRect) -> some Gesture {
+        DragGesture(minimumDistance: 5)
             .onChanged { value in
                 guard !showCrosshair, !isPinching else { return }
-                if !dragAxisLocked {
-                    // Only claim horizontal pans; let vertical gestures scroll the parent ScrollView.
-                    guard abs(value.translation.width) >= abs(value.translation.height) else { return }
-                    dragAxisLocked = true
-                    dragStartCount = visibleCount
-                    dragStartOffset = rightOffset
-                    onInteractionChange?(true)
+                if dragMode == .none {
+                    let start = value.startLocation
+                    if start.x >= plotRect.maxX - 6 {
+                        dragMode = .priceAxis
+                        axisStartScale = priceScale
+                        onInteractionChange?(true)
+                    } else if start.y >= plotRect.maxY - 6 {
+                        dragMode = .timeAxis
+                        timeAxisStartCount = visibleCount
+                        onInteractionChange?(true)
+                    } else {
+                        // On chart body: horizontal pan always works; vertical drag pans price only when zoomed vertically.
+                        let isHorizontal = abs(value.translation.width) >= abs(value.translation.height)
+                        if !isHorizontal && abs(priceScale - 1.0) <= 0.02 {
+                            return
+                        }
+                        dragMode = .panChart
+                        dragStartCount = visibleCount
+                        dragStartOffset = rightOffset
+                        dragStartPriceOffset = priceOffset
+                        onInteractionChange?(true)
+                    }
                 }
-                let visible = max(Int(dragStartCount ?? visibleCount), 1)
-                let slot = plotWidth / CGFloat(visible)
-                let barDelta = Double(value.translation.width / max(slot, 1))
-                let total = Double(candles.count)
-                let newOffset = (dragStartOffset ?? rightOffset) + barDelta
-                rightOffset = max(0, min(newOffset, max(total - 5, 0)))
+
+                switch dragMode {
+                case .priceAxis:
+                    let startScale = axisStartScale ?? priceScale
+                    let factor = exp(Double(value.translation.height) / 140.0)
+                    priceScale = max(0.25, min(4.0, startScale * factor))
+                case .timeAxis:
+                    let startCount = timeAxisStartCount ?? visibleCount
+                    let total = Double(max(candles.count, 5))
+                    let factor = exp(Double(value.translation.width) / 140.0)
+                    visibleCount = max(8, min(total, startCount * factor))
+                case .panChart:
+                    let visible = max(dragStartCount ?? visibleCount, 1)
+                    let slot = candlePlotRect.width / CGFloat(visible)
+                    let barDelta = Double(value.translation.width / max(slot, 1))
+                    let total = Double(candles.count)
+                    let minOffset = -min(visible * 0.35, 40)
+                    let maxOffset = max(total - 5, 0)
+                    rightOffset = max(minOffset, min((dragStartOffset ?? rightOffset) + barDelta, maxOffset))
+
+                    if abs(priceScale - 1.0) > 0.02 {
+                        let (start, end) = visibleBounds()
+                        if end > start {
+                            var lo = candles[start].low
+                            var hi = candles[start].high
+                            for i in (start + 1)..<end {
+                                lo = min(lo, candles[i].low)
+                                hi = max(hi, candles[i].high)
+                            }
+                            let span = max((hi - lo) * 1.16 * priceScale, max(abs(hi) * 0.001, 1e-12))
+                            let dy = Double(value.translation.height / max(plotRect.height, 1))
+                            priceOffset = (dragStartPriceOffset ?? priceOffset) + dy * span
+                        }
+                    }
+                case .none:
+                    break
+                }
             }
             .onEnded { _ in
                 dragStartCount = nil
                 dragStartOffset = nil
-                dragAxisLocked = false
+                dragStartPriceOffset = nil
+                axisStartScale = nil
+                timeAxisStartCount = nil
+                dragMode = .none
                 if !isPinching && !showCrosshair {
                     onInteractionChange?(false)
                 }
@@ -412,7 +510,7 @@ struct MarketCandleChartView: View {
             .onEnded { _ in
                 pinchStartCount = nil
                 isPinching = false
-                if !showCrosshair && !dragAxisLocked {
+                if !showCrosshair && dragMode == .none {
                     onInteractionChange?(false)
                 }
             }

@@ -3884,6 +3884,28 @@ private struct PairedSignalChartSheet: View {
         }
     }
 
+    private func latestPairSignal(for tf: String) -> OteSignal? {
+        if let active = activePairSignal(for: tf) { return active }
+        return signals
+            .filter { $0.symbol.uppercased() == pair.uppercased() && $0.timeframe == tf }
+            .max { ($0.arrivedTimestampMs ?? -.infinity) < ($1.arrivedTimestampMs ?? -.infinity) }
+    }
+
+    private func bestFallbackTimeframe(excluding currentTf: String) -> String? {
+        let pairMatches = signals.filter { $0.symbol.uppercased() == pair.uppercased() && $0.timeframe != currentTf }
+        if let bestActive = pairMatches
+            .filter({ $0.decision != "reject" })
+            .max(by: { ($0.arrivedTimestampMs ?? -.infinity) < ($1.arrivedTimestampMs ?? -.infinity) }) {
+            return bestActive.timeframe
+        }
+        if let contextTf = timeframes.first(where: { $0.id != currentTf && hasAnyOteContext(for: $0.id) }) {
+            return contextTf.id
+        }
+        return pairMatches
+            .max(by: { ($0.arrivedTimestampMs ?? -.infinity) < ($1.arrivedTimestampMs ?? -.infinity) })?
+            .timeframe
+    }
+
     private func matchesPairZone(_ summary: WitnessZoneSummary, tf: String) -> Bool {
         if let stable = summary.stableZoneId {
             let parts = stable.split(separator: ":").map(String.init)
@@ -4015,7 +4037,7 @@ private struct PairedSignalChartSheet: View {
             }
 
             if autoSwitchedFromMainTf && activeInterval != timeframe {
-                Text("در تایم‌فریم \(chartIntervalLabel(timeframe)) سیگنال فعالی نبود؛ نمایش خودکار \(chartIntervalLabel(activeInterval)) (دارای سیگنال زنده)")
+                Text("در تایم‌فریم \(chartIntervalLabel(timeframe)) تحلیلی نبود؛ نمایش خودکار آخرین تحلیل \(chartIntervalLabel(activeInterval))")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -4108,14 +4130,14 @@ private struct PairedSignalChartSheet: View {
             guard !didAutoSelectFallback else { return }
             didAutoSelectFallback = true
             if !hasAnyOteContext(for: selectedTimeframe),
-               let fallbackTf = timeframes.first(where: { $0.id != selectedTimeframe && activePairSignal(for: $0.id) != nil }) {
+               let fallbackTf = bestFallbackTimeframe(excluding: selectedTimeframe) {
                 autoSwitchedFromMainTf = true
-                selectedTimeframe = fallbackTf.id
+                selectedTimeframe = fallbackTf
             }
         }
         .task(id: "\(scenePhase == .active)|\(baseURL)|\(pair)|\(activeInterval)|\(matchedSignal?.id ?? "")") {
             guard scenePhase == .active else { return }
-            guard let target = activePairSignal(for: activeInterval) else {
+            guard let target = activePairSignal(for: activeInterval) ?? latestPairSignal(for: activeInterval) else {
                 if directWitnessGeometry(for: activeInterval) == nil && witnessZoneSummary(for: activeInterval) == nil {
                     loadedPairAnalysis = nil
                 }
