@@ -661,17 +661,26 @@ final class CandleFeed: ObservableObject {
         interval: String,
         limitCount: Int
     ) async -> [Candle]? {
-        if let mofidCandles = await fetchIranCandlesFromMofid(symbol: symbol, interval: interval, limitCount: limitCount),
-           !mofidCandles.isEmpty {
-            return mofidCandles
+        guard interval == "1d" else {
+            return await fetchIranCandlesFromMofid(symbol: symbol, interval: interval, limitCount: limitCount)
         }
-        if Task.isCancelled { return nil }
-        if interval == "1d",
-           let tsetmcCandles = await fetchIranCandlesFromTSETMC(symbol: symbol, limitCount: limitCount),
-           !tsetmcCandles.isEmpty {
-            return tsetmcCandles
+        return await withTaskGroup(of: [Candle]?.self) { group in
+            group.addTask {
+                let rows = await fetchIranCandlesFromMofid(symbol: symbol, interval: interval, limitCount: limitCount)
+                return (rows?.isEmpty == false) ? rows : nil
+            }
+            group.addTask {
+                let rows = await fetchIranCandlesFromTSETMC(symbol: symbol, limitCount: limitCount)
+                return (rows?.isEmpty == false) ? rows : nil
+            }
+            for await result in group {
+                if let result, !result.isEmpty {
+                    group.cancelAll()
+                    return result
+                }
+            }
+            return nil
         }
-        return nil
     }
 
     /// Internal bridge for the StructuraMarket layer so it reuses the same direct

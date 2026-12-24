@@ -330,12 +330,19 @@ nonisolated final class BinanceWebSocketProvider: NSObject, @unchecked Sendable 
         session.invalidateAndCancel()
     }
 
-    /// Start a reconnecting tick stream for `symbols`, e.g. `["BTCUSDT", "SOLUSDT"]`.
+    /// Start a reconnecting tick stream for `symbols`, e.g. `["BTCUSDT", "SOLUSDT", "BNBBTC"]`.
     func tickStream(symbols: [String]) -> AsyncStream<MarketTick> {
+        var seen = Set<String>()
         let nextStreams = symbols
             .map { $0.uppercased() }
-            .filter { $0.hasSuffix("USDT") && $0.count > 4 }
-            .map { String($0.dropLast(4)).lowercased() + "usdt@miniTicker" }
+            .filter { upper in
+                guard !upper.contains("."), !upper.contains("TOTAL") else { return false }
+                let validUSDT = upper.hasSuffix("USDT") && upper.count > 4
+                let validBTC = upper.hasSuffix("BTC") && upper.count > 3 && upper != "BTC"
+                guard validUSDT || validBTC else { return false }
+                return seen.insert(upper).inserted
+            }
+            .map { $0.lowercased() + "@miniTicker" }
             .joined(separator: "/")
 
         return AsyncStream { continuation in
@@ -587,12 +594,14 @@ final class MarketDataService: ObservableObject {
     static let shared = MarketDataService()
 
     private(set) var provider: MarketDataProvider
+    private let wsProvider = BinanceWebSocketProvider()
     let chart = ChartStore()
 
     private var cells: [String: SymbolQuoteCell] = [:]
     private var pendingTicks: [String: MarketTick] = [:]
     private var flushTask: Task<Void, Never>?
     private var tickTask: Task<Void, Never>?
+    private var wsTask: Task<Void, Never>?
     private var subscribedSymbols: Set<String> = []
     private var isPollingActive = true
     private var chartTask: Task<Void, Never>?
@@ -625,6 +634,7 @@ final class MarketDataService: ObservableObject {
     deinit {
         flushTask?.cancel()
         tickTask?.cancel()
+        wsTask?.cancel()
         chartTask?.cancel()
         backgroundRefreshTask?.cancel()
         loadCacheTask?.cancel()
@@ -655,6 +665,8 @@ final class MarketDataService: ObservableObject {
         } else {
             tickTask?.cancel()
             tickTask = nil
+            wsTask?.cancel()
+            wsTask = nil
             flushTask?.cancel()
             flushTask = nil
         }
@@ -806,6 +818,8 @@ final class MarketDataService: ObservableObject {
     private func restartTickStream() {
         tickTask?.cancel()
         tickTask = nil
+        wsTask?.cancel()
+        wsTask = nil
         let symbols = Array(subscribedSymbols)
         guard !symbols.isEmpty, isPollingActive else { return }
         let stream = provider.tickStream(symbols: symbols)
@@ -813,6 +827,21 @@ final class MarketDataService: ObservableObject {
             for await tick in stream {
                 if Task.isCancelled { return }
                 self?.enqueue(tick)
+            }
+        }
+        if provider is RESTMarketDataProvider {
+            let cryptoSymbols = symbols.filter { upper in
+                !upper.contains(".") && !upper.contains("TOTAL") &&
+                    ((upper.hasSuffix("USDT") && upper.count > 4) || (upper.hasSuffix("BTC") && upper.count > 3 && upper != "BTC"))
+            }
+            if !cryptoSymbols.isEmpty {
+                let wsStream = wsProvider.tickStream(symbols: cryptoSymbols)
+                wsTask = Task { [weak self] in
+                    for await tick in wsStream {
+                        if Task.isCancelled { return }
+                        self?.enqueue(tick)
+                    }
+                }
             }
         }
     }

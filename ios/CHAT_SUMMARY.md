@@ -122,3 +122,7 @@
 
 ### وضعیت بیلد و اجرا
 - `BuildProject` روی `iPhone 13 Pro Max` با **۰ خطا و ۰ هشدار** (`25.56s`) موفق شد و اپلیکیشن با `RunProject` روی گوشی اجرا شد (`PID: 16904`).
+## ۶. بهینه‌سازی سرعت (WebSocket زنده + دریافت موازی بورس ایران)
+- **WebSocket زنده در `MarketDataService.swift`:** اتصال `BinanceWebSocketProvider` به `MarketDataService` (در حالت زنده `RESTMarketDataProvider`) با پشتیبانی از جفت‌های `USDT` و `BTC` و مدیریت توقف/شروع با `isPollingActive` و `deinit` (REST به‌عنوان پشتیبان باقی ماند).
+- **دریافت موازی بورس ایران در `LiveChartView.swift`:** اجرای هم‌زمان `Mofid` و `TSETMC` با `withTaskGroup` در `fetchIranStockCandlesDirectly` برای تایم‌فریم `1d` (انتخاب سریع‌ترین پاسخ معتبر و لغو دیگری).
+- **وضعیت:** بیلد روی `iPhone 13 Pro Max` با ۰ خطا و ۰ هشدار (`25.26s`).
