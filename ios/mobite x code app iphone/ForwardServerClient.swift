@@ -28,15 +28,17 @@ enum ForwardCredentials {
     }
 
     static func validate(_ token: String) throws {
-        guard token.utf8.count == 64,
-              token.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
+        let normalized = token.lowercased()
+        guard normalized.utf8.count == 64,
+              normalized.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
             throw ConnectionError.invalidToken
         }
     }
 
     static func save(_ token: String, for baseURL: String) throws {
-        try validate(token)
-        let data = Data(token.utf8)
+        let normalized = token.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        try validate(normalized)
+        let data = Data(normalized.utf8)
         let request = query(for: baseURL)
         let updates = [kSecValueData as String: data]
         let status = SecItemUpdate(request as CFDictionary, updates as CFDictionary)
@@ -62,7 +64,7 @@ enum ForwardCredentials {
     }
 }
 
-struct ForwardSnapshot: Codable, Equatable {
+nonisolated struct ForwardSnapshot: Codable, Equatable {
     let signalId: String
     let symbol: String
     let ticker: String
@@ -106,7 +108,7 @@ struct ForwardSnapshot: Codable, Equatable {
     }
 }
 
-struct ForwardServerTrade: Decodable {
+nonisolated struct ForwardServerTrade: Decodable {
     let signalId: String
     let snapshot: ForwardSnapshot
     let status: String
@@ -160,7 +162,7 @@ nonisolated struct TelegramSignalAlert: Codable, Identifiable, Hashable {
     }
 }
 
-struct ForwardDelivery: Decodable {
+nonisolated struct ForwardDelivery: Decodable {
     let configured: Bool
     let pending: Int
 }
@@ -170,7 +172,7 @@ struct ForwardReport {
     let delivery: ForwardDelivery?
 }
 
-private struct ForwardResponse: Decodable {
+private nonisolated struct ForwardResponse: Decodable {
     let ok: Bool
     let delivery: ForwardDelivery?
     let trades: [ForwardServerTrade]?
@@ -191,7 +193,7 @@ private nonisolated struct ForwardAlertsResponse: Decodable {
     let error: String?
 }
 
-private struct ForwardCreatePayload: Encodable {
+private nonisolated struct ForwardCreatePayload: Encodable {
     let signalId: String
     let symbol: String
     let ticker: String
@@ -229,13 +231,20 @@ private struct ForwardCreatePayload: Encodable {
     }
 }
 
-private struct ForwardAnalysisResponse: Decodable {
+private nonisolated struct ForwardAnalysisResponse: Decodable {
     let ok: Bool
     let analysis: SignalAnalysisResponse?
 }
 
 enum ForwardServerClient {
-    private static let session = URLSession(configuration: .ephemeral)
+    private static let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 20
+        config.timeoutIntervalForResource = 30
+        config.waitsForConnectivity = true
+        config.httpMaximumConnectionsPerHost = 6
+        return URLSession(configuration: config)
+    }()
 
     static func validateBaseURL(_ baseURL: String) throws {
         guard let components = URLComponents(string: baseURL),
@@ -253,12 +262,14 @@ enum ForwardServerClient {
         request.timeoutInterval = 20
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if method != "GET" {
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
         return request
     }
 
     static func list(baseURL: String, token: String) async throws -> ForwardReport {
-        let response = try await send(request(baseURL: baseURL, token: token, method: "GET"))
+        let response = try await send(request(baseURL: baseURL, token: token, method: "GET"), badRequestError: .invalidResponse)
         guard let trades = response.trades else { throw ServerError.invalidResponse }
         return ForwardReport(trades: trades, delivery: response.delivery)
     }
@@ -270,17 +281,27 @@ enum ForwardServerClient {
         if http.statusCode == 404 || http.statusCode == 405 { throw ServerError.alertsUnavailable }
         if http.statusCode == 401 { throw ServerError.unauthorized }
         if http.statusCode == 403 { throw ServerError.forbidden }
-        guard (200...299).contains(http.statusCode),
-              let decoded = try? JSONDecoder().decode(ForwardAlertsResponse.self, from: data),
-              decoded.ok, let items = decoded.alerts else { throw ServerError.unavailable }
-        return items.compactMap(\.value)
+        guard (200...299).contains(http.statusCode) else { throw ServerError.unavailable }
+        let decoded = await Task.detached(priority: .userInitiated) {
+            try? JSONDecoder().decode(ForwardAlertsResponse.self, from: data)
+        }.value
+        guard let decoded, decoded.ok, let items = decoded.alerts else { throw ServerError.unavailable }
+        let parsed = items.compactMap(\.value)
+        // Guard against wiping cached alerts when every item fails decoding due to a schema mismatch.
+        if !items.isEmpty && parsed.isEmpty {
+            throw ServerError.invalidResponse
+        }
+        return parsed
     }
 
     static func create(baseURL: String, token: String, trade: ConfirmedTrade, note: String?, frozenAnalysis: SignalAnalysisResponse? = nil) async throws -> ForwardServerTrade {
         var request = try request(baseURL: baseURL, token: token, method: "POST")
         let snapshot = ForwardSnapshot(trade: trade, note: note)
-        request.httpBody = try JSONEncoder().encode(ForwardCreatePayload(snapshot: snapshot, frozenAnalysis: frozenAnalysis))
-        let response = try await send(request)
+        let payload = ForwardCreatePayload(snapshot: snapshot, frozenAnalysis: frozenAnalysis)
+        request.httpBody = try await Task.detached(priority: .userInitiated) {
+            try JSONEncoder().encode(payload)
+        }.value
+        let response = try await send(request, badRequestError: .invalidTrade)
         guard let trade = response.trade else { throw ServerError.invalidResponse }
         return trade
     }
@@ -302,9 +323,11 @@ enum ForwardServerClient {
         if http.statusCode == 404 || http.statusCode == 405 { return nil }
         if http.statusCode == 401 { throw ServerError.unauthorized }
         if http.statusCode == 403 { throw ServerError.forbidden }
-        guard (200...299).contains(http.statusCode),
-              let decoded = try? JSONDecoder().decode(ForwardAnalysisResponse.self, from: data),
-              decoded.ok else { return nil }
+        guard (200...299).contains(http.statusCode) else { return nil }
+        let decoded = await Task.detached(priority: .userInitiated) {
+            try? JSONDecoder().decode(ForwardAnalysisResponse.self, from: data)
+        }.value
+        guard let decoded, decoded.ok else { return nil }
         return decoded.analysis
     }
 
@@ -325,18 +348,20 @@ enum ForwardServerClient {
     static func registerPushDevice(deviceToken: String, environment: String, token: String) async throws {
         var request = try request(baseURL: ForwardServerAddress.cloud, token: token, method: "POST", resource: "push-device")
         request.httpBody = try JSONEncoder().encode(["token": deviceToken, "environment": environment])
-        _ = try await send(request)
+        _ = try await send(request, badRequestError: .invalidResponse)
     }
 
-    private static func send(_ request: URLRequest) async throws -> ForwardResponse {
+    private static func send(_ request: URLRequest, badRequestError: ServerError) async throws -> ForwardResponse {
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw ServerError.invalidResponse }
         if http.statusCode == 401 { throw ServerError.unauthorized }
         if http.statusCode == 403 { throw ServerError.forbidden }
-        if http.statusCode == 400 { throw ServerError.invalidTrade }
-        guard (200...299).contains(http.statusCode),
-              let decoded = try? JSONDecoder().decode(ForwardResponse.self, from: data),
-              decoded.ok else { throw ServerError.unavailable }
+        if http.statusCode == 400 { throw badRequestError }
+        guard (200...299).contains(http.statusCode) else { throw ServerError.unavailable }
+        let decoded = await Task.detached(priority: .userInitiated) {
+            try? JSONDecoder().decode(ForwardResponse.self, from: data)
+        }.value
+        guard let decoded, decoded.ok else { throw ServerError.unavailable }
         return decoded
     }
 

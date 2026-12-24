@@ -3,6 +3,7 @@ import SwiftUI
 import UserNotifications
 import Combine
 import SafariServices
+import CryptoKit
 // MARK: - Models
 
 nonisolated struct SignalsResponse: Codable {
@@ -95,9 +96,14 @@ struct MainPageSignalRef: Codable {
         )
     }
 
+    private static let iranPriceStyle = FloatingPointFormatStyle<Double>.number
+        .locale(Locale(identifier: "en_US_POSIX"))
+        .grouping(.automatic)
+        .precision(.fractionLength(0))
+
     private static func formatPrice(_ value: Double, category: String? = nil) -> String {
         if let cat = category?.lowercased(), ["iran_stocks", "iran_stock", "bourse", "tse"].contains(cat) {
-            return value.formatted(.number.locale(Locale(identifier: "en_US_POSIX")).grouping(.automatic).precision(.fractionLength(0)))
+            return value.formatted(iranPriceStyle)
         }
         let absVal = abs(value)
         if absVal >= 1000 { return String(format: "%.2f", value) }
@@ -213,12 +219,17 @@ nonisolated struct OteSignal: Codable, Identifiable, Hashable {
         }
         return false
     }
+    private static let iranDisplayPriceStyle = FloatingPointFormatStyle<Double>.number
+        .locale(Locale(identifier: "en_US_POSIX"))
+        .grouping(.automatic)
+        .precision(.fractionLength(0))
+
     var displayPriceText: String? {
         if let priceFormatted, !priceFormatted.isEmpty {
             return isIranStock && !priceFormatted.contains("ریال") ? "\(priceFormatted) ریال" : priceFormatted
         }
         if isIranStock {
-            return price.formatted(.number.locale(Locale(identifier: "en_US_POSIX")).grouping(.automatic).precision(.fractionLength(0))) + " ریال"
+            return price.formatted(Self.iranDisplayPriceStyle) + " ریال"
         }
         return nil
     }
@@ -414,8 +425,13 @@ final class SignalsViewModel: ObservableObject {
     @Published private(set) var cachedFilteredAlerts: [TelegramSignalAlert] = []
     @Published private(set) var cachedFilterCounts: [SignalFilter: Int] = [:]
     @Published private(set) var cachedOtherMarketMatchesCount: Int = 0
+    struct PairedPowerMetrics: Equatable {
+        let impulse: Double
+        let pullback: Double
+    }
+
     @Published private(set) var pairedPowerVerifiedBySignalID: [String: Bool] = [:]
-    @Published private(set) var pairedPowerMetricsBySignalID: [String: (impulse: Double, pullback: Double)] = [:]
+    @Published private(set) var pairedPowerMetricsBySignalID: [String: PairedPowerMetrics] = [:]
     @Published var isLoading = false
     @Published var isLoadingAlerts = false
     @Published var isServerScanning = false
@@ -554,6 +570,20 @@ final class SignalsViewModel: ObservableObject {
         activeSignalsBySymbol = bySymbol
     }
 
+    private static let pathDisallowedChars = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
+
+    func updateBaseURL(_ raw: String) {
+        let normalized = Self.normalizeBaseURL(raw)
+        guard !normalized.isEmpty, normalized != baseURL else { return }
+        baseURL = normalized
+        lastSnapshotVersion = nil
+        hasSyncedLiveFeed = false
+        signals = []
+        marketCounts = MarketSignalCounts(signals: [])
+        rebuildSignalIndex()
+        recomputeDerivedFilters()
+    }
+
     func recordWitnessPower(for signalID: String, signalDirection: String, witness: AnalysisWitness?) {
         guard let witness,
               let cmp = witness.geometry?.powerComparison,
@@ -561,7 +591,10 @@ final class SignalsViewModel: ObservableObject {
               let pb = cmp.pullbackPower else {
             return
         }
-        pairedPowerMetricsBySignalID[signalID] = (imp, pb)
+        let metrics = PairedPowerMetrics(impulse: imp, pullback: pb)
+        if pairedPowerMetricsBySignalID[signalID] != metrics {
+            pairedPowerMetricsBySignalID[signalID] = metrics
+        }
         let verified = witness.status == "in_ote" && witness.actualDirection == signalDirection && imp > pb
         if pairedPowerVerifiedBySignalID[signalID] != verified {
             pairedPowerVerifiedBySignalID[signalID] = verified
@@ -593,7 +626,10 @@ final class SignalsViewModel: ObservableObject {
            let pb = signal.confluence?.pairPullbackPower {
             return (imp, pb)
         }
-        return pairedPowerMetricsBySignalID[signal.id]
+        if let cached = pairedPowerMetricsBySignalID[signal.id] {
+            return (cached.impulse, cached.pullback)
+        }
+        return nil
     }
 
     private func verifyStrongPairWitnesses() {
@@ -835,21 +871,23 @@ final class SignalsViewModel: ObservableObject {
             }
         }
 
-        let sortedSignals = activeFilteredSignals.enumerated().sorted { left, right in
-            let leftGolden = isGoldenPairSignal(left.element)
-            let rightGolden = isGoldenPairSignal(right.element)
-            if leftGolden != rightGolden { return leftGolden }
-            let leftStrong = left.element.hasStrongAlignedPair
-            let rightStrong = right.element.hasStrongAlignedPair
-            if leftStrong != rightStrong { return leftStrong }
-            let leftTime = left.element.arrivedTimestampMs.flatMap { $0.isFinite ? $0 : nil } ?? -.infinity
-            let rightTime = right.element.arrivedTimestampMs.flatMap { $0.isFinite ? $0 : nil } ?? -.infinity
-            if leftTime != rightTime { return leftTime > rightTime }
-            let leftScore = left.element.score ?? 0
-            let rightScore = right.element.score ?? 0
-            if leftScore != rightScore { return leftScore > rightScore }
+        let keyedSignals = activeFilteredSignals.enumerated().map { offset, sig in
+            (
+                offset: offset,
+                signal: sig,
+                isGolden: isGoldenPairSignal(sig),
+                isStrong: sig.hasStrongAlignedPair,
+                time: sig.arrivedTimestampMs.flatMap { $0.isFinite ? $0 : nil } ?? -.infinity,
+                score: sig.score ?? 0
+            )
+        }
+        let sortedSignals = keyedSignals.sorted { left, right in
+            if left.isGolden != right.isGolden { return left.isGolden }
+            if left.isStrong != right.isStrong { return left.isStrong }
+            if left.time != right.time { return left.time > right.time }
+            if left.score != right.score { return left.score > right.score }
             return left.offset < right.offset
-        }.map(\.element)
+        }.map(\.signal)
 
         let searchMatchedAlerts: [TelegramSignalAlert] = query.isEmpty
             ? telegramAlerts
@@ -931,6 +969,12 @@ final class SignalsViewModel: ObservableObject {
 
     func pairedAnyLiveSignal(for signal: OteSignal) -> OteSignal? {
         guard let pair = signal.pairedMarketSymbol?.uppercased(), !pair.isEmpty else { return nil }
+        if let indexed = activeSignalsBySymbol[pair], !indexed.isEmpty {
+            if let exact = indexed.first(where: { $0.timeframe == signal.timeframe }) {
+                return exact
+            }
+            return indexed.first
+        }
         let candidates = signals.filter {
             effectiveDecision(for: $0) != "reject" && $0.symbol.uppercased() == pair
         }
@@ -948,11 +992,13 @@ final class SignalsViewModel: ObservableObject {
         cachedFilterCounts[filter] ?? 0
     }
 
+    private var lastAlertsCooldownSeconds: TimeInterval = 30
+    private var alertsConsecutiveErrors = 0
+
     func fetchTelegramAlerts(force: Bool = false) async {
         guard !isAlertsFetchInFlight else { return }
         if !force, let last = lastAlertsFetchAttempt,
-           Date().timeIntervalSince(last) < Self.alertsRefreshIntervalSeconds,
-           alertsError == nil {
+           Date().timeIntervalSince(last) < lastAlertsCooldownSeconds {
             return
         }
         isAlertsFetchInFlight = true
@@ -965,11 +1011,15 @@ final class SignalsViewModel: ObservableObject {
         do {
             guard let token = try ForwardCredentials.read(for: ForwardServerAddress.cloud) else {
                 alertsError = ForwardCredentials.ConnectionError.missingToken.localizedDescription
+                // Pause automatic polling until the user saves a token (force=true).
+                lastAlertsCooldownSeconds = 3600
                 return
             }
             let incoming = try await ForwardServerClient.listAlerts(baseURL: ForwardServerAddress.cloud, token: token)
             if Task.isCancelled { return }
             hasLoadedAlerts = true
+            alertsConsecutiveErrors = 0
+            lastAlertsCooldownSeconds = Self.alertsRefreshIntervalSeconds
             applyTelegramAlerts(incoming)
             if alertsError != nil { alertsError = nil }
             let now = Date()
@@ -978,6 +1028,12 @@ final class SignalsViewModel: ObservableObject {
         } catch {
             if Task.isCancelled || (error as? URLError)?.code == .cancelled { return }
             alertsError = error.localizedDescription
+            if case ForwardServerClient.ServerError.alertsUnavailable = error {
+                lastAlertsCooldownSeconds = 300
+            } else {
+                alertsConsecutiveErrors += 1
+                lastAlertsCooldownSeconds = min(Self.alertsRefreshIntervalSeconds * pow(2, Double(min(alertsConsecutiveErrors - 1, 4))), 300)
+            }
         }
     }
 
@@ -1006,12 +1062,10 @@ final class SignalsViewModel: ObservableObject {
             } catch let urlError as URLError where urlError.code == .cancelled {
                 throw urlError
             } catch let urlError as URLError where attempt < retries && (
-                urlError.code == .timedOut ||
                 urlError.code == .networkConnectionLost ||
                 urlError.code == .cannotConnectToHost ||
                 urlError.code == .cannotFindHost ||
-                urlError.code == .dnsLookupFailed ||
-                urlError.code == .notConnectedToInternet
+                urlError.code == .dnsLookupFailed
             ) {
                 lastError = urlError
                 continue
@@ -1191,9 +1245,8 @@ final class SignalsViewModel: ObservableObject {
 
     func resetDeletedTradeSignal(_ signalID: String) async -> String? {
         guard !isSubmitting,
-              !tradeStore.trades.contains(where: { $0.signalId == signalID }),
-              let encoded = signalID.addingPercentEncoding(
-                withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))),
+              !tradeStore.hasTrade(signalID: signalID),
+              let encoded = signalID.addingPercentEncoding(withAllowedCharacters: Self.pathDisallowedChars),
               let url = URL(string: "\(cleanedBaseURL)/api/signals/\(encoded)/decision") else {
             return "معامله از فوروارد حذف شد، اما وضعیت سیگنال به انتظار برنگشت؛ از صفحه سیگنال «بازگشت به انتظار» را بزنید."
         }
@@ -1205,7 +1258,7 @@ final class SignalsViewModel: ObservableObject {
             request.timeoutInterval = 15
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = try JSONEncoder().encode(DecisionRequest(decision: "pending", note: nil))
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await Self.networkSession.data(for: request)
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
                   let result = try? JSONDecoder().decode(DecisionResponse.self, from: data),
                   result.ok, result.decision == "pending" else {
@@ -1232,14 +1285,14 @@ final class SignalsViewModel: ObservableObject {
 
     @discardableResult
     func submitDecision(for signal: OteSignal, decision: String, note: String? = nil, plan: TradePlan? = nil, frozenAnalysis: SignalAnalysisResponse? = nil) async -> Bool {
-        guard let encodedId = signal.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+        guard let encodedId = signal.id.addingPercentEncoding(withAllowedCharacters: Self.pathDisallowedChars),
               let url = URL(string: "\(cleanedBaseURL)/api/signals/\(encodedId)/decision") else {
             errorMessage = "ساخت آدرس ارسال تصمیم ناموفق بود."
             return false
         }
         guard !isSubmitting else { return false }
         if decision == "reject", (tradeStore.lastServerSync == nil || effectiveDecision(for: signal) != "pending") { return false }
-        if decision == "pending", tradeStore.trades.contains(where: { $0.signalId == signal.id }) { return false }
+        if decision == "pending", tradeStore.hasTrade(signalID: signal.id) { return false }
         if decision == "confirm" {
             guard effectiveDecision(for: signal) == "pending" else { return false }
             guard plan != nil else {
@@ -1252,9 +1305,11 @@ final class SignalsViewModel: ObservableObject {
         isSubmitting = true
         defer { isSubmitting = false }
 
+        var tradeRegistered = false
         if decision == "confirm", let plan {
             do {
                 try await tradeStore.register(signal: signal, plan: plan, note: note, frozenAnalysis: frozenAnalysis)
+                tradeRegistered = true
             } catch {
                 errorMessage = String(localized: "ثبت معامله در ژورنال آنلاین تأیید نشد. دوباره تلاش کنید. \(error.localizedDescription)")
                 return false
@@ -1264,16 +1319,29 @@ final class SignalsViewModel: ObservableObject {
         let feedback = UIImpactFeedbackGenerator(style: decision == "confirm" ? .medium : .light)
         feedback.impactOccurred()
 
+        // Ensure local signal state stays consistent with Supabase if the signal server fails after register.
+        func markLocallyConfirmed() {
+            signalDecisionRevision += 1
+            if let idx = signals.firstIndex(where: { $0.id == signal.id }) {
+                signals[idx].decision = "confirm"
+                signals[idx].decisionNote = note
+                rebuildSignalIndex()
+                recomputeDerivedFilters()
+            }
+        }
+
         do {
             var request = URLRequest(url: url)
             request.httpMethod = "POST"
+            request.timeoutInterval = 20
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = try JSONEncoder().encode(
                 DecisionRequest(decision: decision, note: note?.isEmpty == true ? nil : note)
             )
 
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await Self.networkSession.data(for: request)
             if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                if tradeRegistered { markLocallyConfirmed() }
                 errorMessage = decision == "confirm"
                     ? String(localized: "معامله در ژورنال آنلاین ثبت شد، ولی دریافت پاسخ تأیید سیگنال ناموفق بود (کد \(http.statusCode)).")
                     : "ارسال تصمیم ناموفق بود (کد \(http.statusCode))."
@@ -1281,6 +1349,7 @@ final class SignalsViewModel: ObservableObject {
             }
             let decoded = try JSONDecoder().decode(DecisionResponse.self, from: data)
             if !decoded.ok {
+                if tradeRegistered { markLocallyConfirmed() }
                 errorMessage = decision == "confirm"
                     ? String(localized: "معامله در ژورنال آنلاین ثبت شد، ولی سرور سیگنال تأیید را نپذیرفت.")
                     : decoded.error ?? "خطا در ثبت تصمیم"
@@ -1313,6 +1382,7 @@ final class SignalsViewModel: ObservableObject {
                 }
             }
         } catch {
+            if tradeRegistered { markLocallyConfirmed() }
             errorMessage = decision == "confirm"
                 ? String(localized: "معامله در ژورنال آنلاین ثبت شد ولی ارتباط با سرور سیگنال قطع شد. \(error.localizedDescription)")
                 : "خطا در ارسال تصمیم: \(error.localizedDescription)"
@@ -1432,23 +1502,19 @@ struct CryptoWeekendReminder: View {
     }
 
     var body: some View {
-        TimelineView(.everyMinute) { context in
-            switch Self.calendar.component(.weekday, from: context.date) {
-            case 7:
-                Label("کریپتو · شنبه‌ها ممنوع", systemImage: "exclamationmark.circle")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.red)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 4)
-            case 1:
-                Label("کریپتو · یکشنبه‌ها احتیاط بیشتر", systemImage: "exclamationmark.triangle")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.orange)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 4)
-            default:
-                EmptyView()
-            }
+        let weekday = Self.calendar.component(.weekday, from: Date())
+        if weekday == 7 {
+            Label("کریپتو · شنبه‌ها ممنوع", systemImage: "exclamationmark.circle")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.red)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 4)
+        } else if weekday == 1 {
+            Label("کریپتو · یکشنبه‌ها احتیاط بیشتر", systemImage: "exclamationmark.triangle")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.orange)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 4)
         }
     }
 }
@@ -1799,8 +1865,7 @@ struct SignalsListView: View {
                         SignalCardRow(
                             signal: sig,
                             decision: vm.effectiveDecision(for: sig),
-                            isGoldenStar: vm.isGoldenPairSignal(sig),
-                            pairedPowerMetrics: vm.pairedPowerMetrics(for: sig)
+                            isGoldenStar: vm.isGoldenPairSignal(sig)
                         )
                             .contentShape(Rectangle())
                             .onTapGesture { selectedSignal = sig }
@@ -1888,7 +1953,6 @@ struct SignalsListView: View {
 
 struct ContentView: View {
     @StateObject private var vm = SignalsViewModel()
-    @StateObject private var watchlistStore = WatchlistStore()
     @AppStorage("forward_cloud_credential_revision") private var journalCredentialRevision = 0
     @Environment(\.scenePhase) private var scenePhase
     @State private var selectedTab = 0
@@ -1974,7 +2038,6 @@ struct SignalCardRow: View {
     let signal: OteSignal
     let decision: String
     var isGoldenStar: Bool = false
-    var pairedPowerMetrics: (impulse: Double, pullback: Double)? = nil
 
     private var strategyTitle: String {
         if let cls = signal.strategy {
@@ -2300,6 +2363,7 @@ struct ExpiredAlertDetailSheet: View {
     let onOpenLiveSignal: (OteSignal) -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @State private var showPairChart = false
 
     private var signal: OteSignal { alert.snapshot }
@@ -2600,7 +2664,8 @@ final class SignalChartCache {
         }
     }
     private let entries = NSCache<NSURL, Entry>()
-    private var inFlightPrefetch: Set<URL> = []
+    private var inFlight: [String: Task<UIImage, Error>] = [:]
+    private var writesSincePrune = 0
     private static let session: URLSession = {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 25
@@ -2647,26 +2712,29 @@ final class SignalChartCache {
         return components.url ?? url
     }
 
+    /// SHA-256 hex guarantees fixed 68-byte filenames (never hits APFS 255-byte limit).
     private static func diskFileURL(for normalizedURL: URL) -> URL {
-        let safe = Data(normalizedURL.absoluteString.utf8).base64EncodedString()
-            .replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: "+", with: "-")
-            .replacingOccurrences(of: "=", with: "")
-        return diskDirectory.appending(path: "\(safe).png")
+        let digest = SHA256.hash(data: Data(normalizedURL.absoluteString.utf8))
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        return diskDirectory.appending(path: "\(hex).png")
     }
 
     private func persistToDisk(_ data: Data, normalizedURL: URL) {
         let dir = Self.diskDirectory
         let fileURL = Self.diskFileURL(for: normalizedURL)
+        writesSincePrune += 1
+        let shouldPrune = writesSincePrune >= 8
+        if shouldPrune { writesSincePrune = 0 }
         Task.detached(priority: .utility) {
             let fm = FileManager.default
             try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
             try? data.write(to: fileURL, options: .atomic)
-            if let files = try? fm.contentsOfDirectory(
-                at: dir,
-                includingPropertiesForKeys: [.contentModificationDateKey],
-                options: .skipsHiddenFiles
-            ), files.count > 30 {
+            if shouldPrune,
+               let files = try? fm.contentsOfDirectory(
+                   at: dir,
+                   includingPropertiesForKeys: [.contentModificationDateKey],
+                   options: .skipsHiddenFiles
+               ), files.count > 30 {
                 let sorted = files.sorted { lhs, rhs in
                     let lDate = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
                     let rDate = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
@@ -2700,9 +2768,6 @@ final class SignalChartCache {
            Date().timeIntervalSince(entry.storedAt) < 20 {
             return
         }
-        if inFlightPrefetch.contains(keyURL) { return }
-        inFlightPrefetch.insert(keyURL)
-        defer { inFlightPrefetch.remove(keyURL) }
         _ = try? await image(for: url, requireWide: false)
     }
 
@@ -2713,69 +2778,81 @@ final class SignalChartCache {
            Date().timeIntervalSince(entry.storedAt) < 15 {
             return entry.image
         }
-        var request = URLRequest(url: url)
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-        request.timeoutInterval = 25
+        let flightKey = "\(keyURL.absoluteString)|\(requireWide)"
+        if let existing = inFlight[flightKey] {
+            return try await existing.value
+        }
+        let task = Task<UIImage, Error> { [self] in
+            var request = URLRequest(url: url)
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            request.timeoutInterval = 25
 
-        var data: Data?
-        var response: URLResponse?
-        for attempt in 0..<2 {
-            if attempt > 0 {
-                try? await Task.sleep(for: .milliseconds(500))
-                try Task.checkCancellation()
-            }
-            do {
-                let result = try await Self.session.data(for: request)
-                if let http = result.1 as? HTTPURLResponse, (502...504).contains(http.statusCode), attempt == 0 {
-                    continue
+            var data: Data?
+            var response: URLResponse?
+            for attempt in 0..<2 {
+                if attempt > 0 {
+                    try? await Task.sleep(for: .milliseconds(500))
+                    try Task.checkCancellation()
                 }
-                data = result.0
-                response = result.1
-                break
-            } catch let urlError as URLError where attempt == 0 && (
-                urlError.code == .timedOut ||
-                urlError.code == .networkConnectionLost ||
-                urlError.code == .cannotConnectToHost
-            ) {
-                continue
-            } catch {
-                if !requireWide, let fallback = cachedImage(for: url) {
+                do {
+                    let result = try await Self.session.data(for: request)
+                    if let http = result.1 as? HTTPURLResponse, (502...504).contains(http.statusCode), attempt == 0 {
+                        continue
+                    }
+                    data = result.0
+                    response = result.1
+                    break
+                } catch let urlError as URLError where attempt == 0 && (
+                    urlError.code == .networkConnectionLost ||
+                    urlError.code == .cannotConnectToHost
+                ) {
+                    continue
+                } catch {
+                    if !requireWide, let fallback = self.cachedImage(for: url) {
+                        return fallback
+                    }
+                    throw error
+                }
+            }
+            guard let data, !Task.isCancelled, let http = response as? HTTPURLResponse else {
+                if !requireWide, let fallback = self.cachedImage(for: url) {
                     return fallback
                 }
-                throw error
+                throw URLError(.badServerResponse)
             }
-        }
-        guard let data, !Task.isCancelled, let http = response as? HTTPURLResponse else {
-            if !requireWide, let fallback = cachedImage(for: url) {
-                return fallback
+            if http.statusCode == 404 {
+                if !requireWide, let fallback = self.cachedImage(for: url) {
+                    return fallback
+                }
+                throw ImageError.signalExpired
             }
-            throw URLError(.badServerResponse)
-        }
-        if http.statusCode == 404 {
-            if !requireWide, let fallback = cachedImage(for: url) {
-                return fallback
+            if http.statusCode == 422,
+               let detail = try? JSONDecoder().decode(ServerError.self, from: data),
+               detail.insufficientHistory == true { throw ImageError.insufficientHistory }
+            guard (200...299).contains(http.statusCode) else {
+                if !requireWide, let fallback = self.cachedImage(for: url) {
+                    return fallback
+                }
+                throw URLError(.badServerResponse)
             }
-            throw ImageError.signalExpired
-        }
-        if http.statusCode == 422,
-           let detail = try? JSONDecoder().decode(ServerError.self, from: data),
-           detail.insufficientHistory == true { throw ImageError.insufficientHistory }
-        guard (200...299).contains(http.statusCode) else {
-            if !requireWide, let fallback = cachedImage(for: url) {
-                return fallback
+            if requireWide && http.value(forHTTPHeaderField: "X-Chart-Zoom")?.lowercased() != "out" {
+                throw ImageError.wideUnavailable
             }
-            throw URLError(.badServerResponse)
+            // Decode PNG bytes off the main actor.
+            let decoded: UIImage? = await Task.detached(priority: .userInitiated) {
+                UIImage(data: data)
+            }.value
+            guard let image = decoded else { throw URLError(.cannotDecodeContentData) }
+            let cost = image.cgImage.map { $0.bytesPerRow * $0.height } ?? data.count
+            self.entries.setObject(Entry(image: image), forKey: keyURL as NSURL, cost: cost)
+            if !requireWide {
+                self.persistToDisk(data, normalizedURL: keyURL)
+            }
+            return image
         }
-        if requireWide && http.value(forHTTPHeaderField: "X-Chart-Zoom")?.lowercased() != "out" {
-            throw ImageError.wideUnavailable
-        }
-        guard let image = UIImage(data: data) else { throw URLError(.cannotDecodeContentData) }
-        let cost = image.cgImage.map { $0.bytesPerRow * $0.height } ?? data.count
-        entries.setObject(Entry(image: image), forKey: keyURL as NSURL, cost: cost)
-        if !requireWide {
-            persistToDisk(data, normalizedURL: keyURL)
-        }
-        return image
+        inFlight[flightKey] = task
+        defer { inFlight.removeValue(forKey: flightKey) }
+        return try await task.value
     }
 }
 
@@ -3761,6 +3838,7 @@ private struct PairedSignalChartSheet: View {
     var onOpenLiveSignal: ((OteSignal) -> Void)? = nil
     var onOpenInChartsTab: ((String, String, String?) -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var selectedTimeframe: String
     @State private var loadedPairAnalysis: SignalAnalysisResponse?
@@ -4035,7 +4113,8 @@ private struct PairedSignalChartSheet: View {
                 selectedTimeframe = fallbackTf.id
             }
         }
-        .task(id: "\(baseURL)|\(pair)|\(activeInterval)|\(matchedSignal?.id ?? "")") {
+        .task(id: "\(scenePhase == .active)|\(baseURL)|\(pair)|\(activeInterval)|\(matchedSignal?.id ?? "")") {
+            guard scenePhase == .active else { return }
             guard let target = activePairSignal(for: activeInterval) else {
                 if directWitnessGeometry(for: activeInterval) == nil && witnessZoneSummary(for: activeInterval) == nil {
                     loadedPairAnalysis = nil
@@ -4048,6 +4127,7 @@ private struct PairedSignalChartSheet: View {
                 loadedPairAnalysis = known
             }
             var pollCount = 0
+            var errorCount = 0
             while !Task.isCancelled {
                 do {
                     let fresh = try await SignalAnalysisService.loadLive(
@@ -4055,16 +4135,19 @@ private struct PairedSignalChartSheet: View {
                         timeframe: target.timeframe, wide: false, bypassCache: pollCount > 0
                     )
                     pollCount += 1
+                    errorCount = 0
                     guard !Task.isCancelled else { return }
                     loadedPairAnalysis = fresh
                 } catch {
                     pollCount += 1
+                    errorCount += 1
                     guard !Task.isCancelled else { return }
                     if (error as? SignalAnalysisService.AnalysisError) == .expiredOnServer {
                         return
                     }
                 }
-                do { try await Task.sleep(for: .seconds(10)) }
+                let sleepSeconds = errorCount == 0 ? 10 : min(10 * Int(pow(2.0, Double(min(errorCount - 1, 3)))), 60)
+                do { try await Task.sleep(for: .seconds(sleepSeconds)) }
                 catch { return }
             }
         }
@@ -4144,6 +4227,7 @@ struct SettingsSheet: View {
     @AppStorage("forward_cloud_credential_revision") private var journalCredentialRevision = 0
     @State private var forwardToken = ""
     @State private var forwardSettingsError: String?
+    @State private var draftBaseURL = ""
     @AppStorage("app_appearance") private var appearance = "system"
     @AppStorage("trade_rr_ratio") private var rrRatio = 1.0
     @AppStorage("trade_wave_buffer_pct") private var waveBuffer = 2.0
@@ -4202,7 +4286,7 @@ struct SettingsSheet: View {
                     LabeledContent("نسخه", value: "\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "–") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "–"))")
                 }
                 Section("آدرس سرور Structura (Base URL)") {
-                    TextField("https://...", text: $vm.baseURL)
+                    TextField("https://...", text: $draftBaseURL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .keyboardType(.URL)
@@ -4210,15 +4294,20 @@ struct SettingsSheet: View {
                 }
                 Section {
                     Button("ذخیره و همگام‌سازی فوری") {
+                        vm.updateBaseURL(draftBaseURL)
                         dismiss()
                         Task { await vm.fetchSignals(forceScan: false) }
                     }
                     Button("اسکن مجدد کل بازار روی سرور") {
+                        vm.updateBaseURL(draftBaseURL)
                         dismiss()
                         Task { await vm.fetchSignals(forceScan: true) }
                     }
                     .foregroundStyle(.secondary)
                 }
+            }
+            .onAppear {
+                if draftBaseURL.isEmpty { draftBaseURL = vm.baseURL }
             }
             .navigationTitle("تنظیمات اتصال")
             .preferredColorScheme(appearance == "light" ? .light : appearance == "dark" ? .dark : nil)

@@ -64,11 +64,22 @@ struct TradePlan {
 }
 
 enum PriceFormatterHelper {
+    private static let posix = Locale(identifier: "en_US_POSIX")
+    private static let integerStyle = FloatingPointFormatStyle<Double>.number
+        .locale(posix)
+        .grouping(.automatic)
+        .precision(.fractionLength(0))
+
     static func format(_ value: Double, reference: String?) -> String {
-        let parts = reference?.components(separatedBy: ".") ?? []
-        let referenceDecimals = parts.count == 2 ? parts[1].count : 0
+        let referenceDecimals: Int
+        if let reference, let dot = reference.firstIndex(of: ".") {
+            let afterDot = reference.index(after: dot)
+            referenceDecimals = reference.distance(from: afterDot, to: reference.endIndex)
+        } else {
+            referenceDecimals = 0
+        }
         if reference != nil && referenceDecimals == 0 && abs(value) >= 100 {
-            return value.formatted(.number.locale(Locale(identifier: "en_US_POSIX")).grouping(.automatic).precision(.fractionLength(0)))
+            return value.formatted(integerStyle)
         }
         let significantDecimals = value != 0 && abs(value) < 1 ? Int(ceil(-log10(abs(value)))) + 3 : 4
         let decimals = min(referenceDecimals, 15)
@@ -116,13 +127,21 @@ struct ConfirmedTrade: Identifiable, Codable, Equatable {
 
 @MainActor
 final class TradeStore: ObservableObject {
-    @Published private(set) var trades: [ConfirmedTrade] = []
+    @Published private(set) var trades: [ConfirmedTrade] = [] {
+        didSet { tradeIDSet = Set(trades.map(\.signalId)) }
+    }
     @Published private(set) var serverSyncError: String?
     @Published private(set) var lastServerSync: Date?
+    private var tradeIDSet: Set<String> = []
     private var journalRevision = 0
+    private var inFlightRefreshTask: Task<Bool, Never>?
+
+    func hasTrade(signalID: String) -> Bool {
+        tradeIDSet.contains(signalID)
+    }
 
     func canRegister(signalID: String) -> Bool {
-        lastServerSync != nil && !trades.contains { $0.signalId == signalID }
+        lastServerSync != nil && !tradeIDSet.contains(signalID)
     }
 
     func register(signal: OteSignal, plan: TradePlan, note: String?, frozenAnalysis: SignalAnalysisResponse? = nil) async throws {
@@ -138,8 +157,16 @@ final class TradeStore: ObservableObject {
         do {
             record = try await ForwardServerClient.create(baseURL: ForwardServerAddress.cloud, token: token,
                                                           trade: trade, note: note, frozenAnalysis: trimmedFrozen)
+        } catch let serverError as ForwardServerClient.ServerError where {
+            switch serverError {
+            case .unauthorized, .forbidden, .invalidTrade: return true
+            default: return false
+            }
+        }() {
+            // Definite client/auth rejection: the trade was not written, keep lastServerSync intact.
+            throw serverError
         } catch {
-            // A lost response may follow a successful write. Check the journal before allowing another attempt.
+            // An ambiguous/lost response may follow a successful write. Check the journal before allowing another attempt.
             journalRevision += 1
             lastServerSync = nil
             let refreshed = await refresh()
@@ -203,26 +230,35 @@ final class TradeStore: ObservableObject {
 
     @discardableResult
     func refresh() async -> Bool {
-        let revision = journalRevision
-        do {
-            let report = try await ForwardServerClient.list(baseURL: ForwardServerAddress.cloud, token: accessToken())
-            guard !Task.isCancelled else { return false }
-            // A list requested before a confirmation cannot replace the newly registered trade.
-            guard journalRevision == revision else { return false }
-            var seen = Set<String>()
-            let updated = try report.trades.map { record in
-                guard seen.insert(record.signalId).inserted else { throw ForwardServerClient.ServerError.invalidResponse }
-                return try displayTrade(record)
-            }.sorted { $0.confirmedAt > $1.confirmedAt }
-            journalRevision += 1
-            if trades != updated { trades = updated }
-            lastServerSync = Date()
-            serverSyncError = nil
-            return true
-        } catch {
-            if !Task.isCancelled { serverSyncError = error.localizedDescription }
-            return false
+        if let existing = inFlightRefreshTask {
+            return await existing.value
         }
+        let revision = journalRevision
+        let task = Task<Bool, Never> { @MainActor [weak self] in
+            guard let self else { return false }
+            defer { self.inFlightRefreshTask = nil }
+            do {
+                let token = try self.accessToken()
+                let report = try await ForwardServerClient.list(baseURL: ForwardServerAddress.cloud, token: token)
+                guard !Task.isCancelled else { return false }
+                // A list requested before a local mutation cannot overwrite the newer mutation.
+                guard self.journalRevision == revision else { return false }
+                var seen = Set<String>()
+                let updated = try report.trades.map { record in
+                    guard seen.insert(record.signalId).inserted else { throw ForwardServerClient.ServerError.invalidResponse }
+                    return try self.displayTrade(record)
+                }.sorted { $0.confirmedAt > $1.confirmedAt }
+                if self.trades != updated { self.trades = updated }
+                self.lastServerSync = Date()
+                self.serverSyncError = nil
+                return true
+            } catch {
+                if !Task.isCancelled { self.serverSyncError = error.localizedDescription }
+                return false
+            }
+        }
+        inFlightRefreshTask = task
+        return await task.value
     }
 
     private func accessToken() throws -> String {
@@ -371,7 +407,9 @@ enum TradePriceService {
     }()
 
     static func latestPrice(baseURL: String, symbol: String, isIranStock: Bool = false) async throws -> Double {
-        guard var components = URLComponents(string: baseURL + "/api/klines") else {
+        let trimmedBase = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard var components = URLComponents(string: trimmedBase + "/api/klines") else {
             throw PriceError.unavailable
         }
         let interval = isIranStock ? "1d" : "5m"
@@ -441,23 +479,57 @@ struct TradesJournalView: View {
     @State private var deleteError: String?
 
     var body: some View {
+        let sortedTrades = JournalFilter.all.trades(in: store.trades)
         NavigationStack {
             List {
-                Section {
-                    if let error = store.serverSyncError { Text(error).font(.footnote).foregroundStyle(.red) }
-                    if let date = store.lastServerSync {
-                        Text("آخرین دریافت ژورنال آنلاین: \(date, format: .dateTime.hour().minute().second())")
-                            .font(.caption)
+                if let error = store.serverSyncError {
+                    Section {
+                        Label(error, systemImage: "exclamationmark.triangle.fill")
+                            .font(.footnote)
+                            .foregroundStyle(.red)
                     }
                 }
-                if store.lastServerSync != nil { statistics }
-                if store.lastServerSync != nil && store.trades.isEmpty {
-                    Text("هنوز معامله‌ای ثبت نشده است.").foregroundStyle(.secondary)
+                if store.lastServerSync != nil {
+                    Section {
+                        statisticsCard
+                    }
+                    .listRowInsets(EdgeInsets(top: 6, leading: 14, bottom: 6, trailing: 14))
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
                 }
-                ForEach(JournalFilter.all.trades(in: store.trades)) { trade in
-                    tradeRow(trade)
+                if store.lastServerSync != nil && sortedTrades.isEmpty {
+                    Section {
+                        VStack(spacing: 8) {
+                            Image(systemName: "chart.line.uptrend.xyaxis")
+                                .font(.title2)
+                                .foregroundStyle(.secondary)
+                            Text("هنوز معامله‌ای ثبت نشده است.")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 28)
+                    }
+                    .listRowBackground(Color.clear)
+                } else {
+                    Section {
+                        ForEach(sortedTrades) { trade in
+                            tradeRow(trade)
+                        }
+                    } header: {
+                        HStack {
+                            Text("معامله‌ها")
+                            Spacer()
+                            if let date = store.lastServerSync {
+                                Text("به‌روزرسانی \(date, format: .dateTime.hour().minute())")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
                 }
             }
+            .listStyle(.insetGrouped)
             .navigationTitle("فوروارد تست")
             .navigationDestination(for: TradeChartRoute.self) { route in
                 ForwardTradeChartView(store: store, tradeID: route.id, baseURL: chartBaseURL)
@@ -567,29 +639,112 @@ struct TradesJournalView: View {
         return ([header] + rows).joined(separator: "\r\n")
     }
 
-    private var statistics: some View {
-        let wins = JournalFilter.target.trades(in: store.trades)
-        let losses = JournalFilter.stop.trades(in: store.trades)
-        let resolvedCount = wins.count + losses.count
-        let winRate = resolvedCount == 0 ? "—" : (Double(wins.count) / Double(resolvedCount)).formatted(.percent.precision(.fractionLength(1)))
-        let totalR = wins.reduce(0.0) { $0 + $1.rrRatio } - Double(losses.count)
+    private var statisticsCard: some View {
+        var openCount = 0
+        var targetTrades: [ConfirmedTrade] = []
+        var stopCount = 0
+        var reviewCount = 0
+        for trade in store.trades {
+            if trade.serverStatus == "unresolved" {
+                reviewCount += 1
+            } else {
+                switch trade.status {
+                case .open: openCount += 1
+                case .target: targetTrades.append(trade)
+                case .stop: stopCount += 1
+                }
+            }
+        }
+        let resolvedCount = targetTrades.count + stopCount
+        let winRate = resolvedCount == 0 ? "—" : (Double(targetTrades.count) / Double(resolvedCount)).formatted(.percent.precision(.fractionLength(1)))
+        let totalR = targetTrades.reduce(0.0) { $0 + $1.rrRatio } - Double(stopCount)
+        let rColor: Color = totalR > 0 ? ChartPalette.up : (totalR < 0 ? ChartPalette.down : .primary)
 
-        return Section("آمار فوروارد تست") {
-            statistic("کل سیگنال‌های ثبت‌شده", value: store.trades.count.formatted(), filter: .all)
-            statistic("معامله‌های باز", value: JournalFilter.open.trades(in: store.trades).count.formatted(), filter: .open)
-            statistic("معامله‌های بسته", value: resolvedCount.formatted(), filter: .closed)
-            statistic("سودها", value: wins.count.formatted(), filter: .target)
-            statistic("ضررها", value: losses.count.formatted(), filter: .stop)
-            statistic("وین‌ریت", value: winRate, filter: .closed)
-            statistic("مجموع R نظری", value: totalR.formatted(.number.precision(.fractionLength(2))), filter: .closed)
-            statistic("نیاز به بررسی", value: JournalFilter.review.trades(in: store.trades).count.formatted(), filter: .review)
+        return VStack(spacing: 10) {
+            HStack(spacing: 10) {
+                NavigationLink(value: JournalFilter.closed) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("وین‌ریت")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text(winRate)
+                            .font(.title2.bold().monospacedDigit())
+                            .foregroundStyle(.primary)
+                            .environment(\.layoutDirection, .leftToRight)
+                        Text("\(resolvedCount.formatted()) بسته")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12)
+                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
+                }
+                .buttonStyle(.plain)
+
+                NavigationLink(value: JournalFilter.closed) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("مجموع R")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text((totalR > 0 ? "+" : "") + totalR.formatted(.number.precision(.fractionLength(2))))
+                            .font(.title2.bold().monospacedDigit())
+                            .foregroundStyle(rColor)
+                            .environment(\.layoutDirection, .leftToRight)
+                        Text("نظری")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12)
+                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
+                }
+                .buttonStyle(.plain)
+            }
+
+            HStack(spacing: 8) {
+                filterChip("کل", value: store.trades.count.formatted(), tint: .primary, filter: .all)
+                filterChip("باز", value: openCount.formatted(), tint: .blue, filter: .open)
+                filterChip("سود", value: targetTrades.count.formatted(), tint: ChartPalette.up, filter: .target)
+                filterChip("ضرر", value: stopCount.formatted(), tint: ChartPalette.down, filter: .stop)
+            }
+
+            if reviewCount > 0 {
+                NavigationLink(value: JournalFilter.review) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.circle.fill")
+                            .foregroundStyle(.orange)
+                        Text("\(reviewCount.formatted()) معامله نیاز به بررسی دارد")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.orange)
+                        Spacer()
+                        Image(systemName: "chevron.left")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.orange.opacity(0.8))
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
+                }
+                .buttonStyle(.plain)
+            }
         }
     }
 
-    private func statistic(_ title: LocalizedStringKey, value: String, filter: JournalFilter) -> some View {
+    private func filterChip(_ title: LocalizedStringKey, value: String, tint: Color, filter: JournalFilter) -> some View {
         NavigationLink(value: filter) {
-            LabeledContent(title) { Text(value) }
+            VStack(spacing: 2) {
+                Text(value)
+                    .font(.subheadline.bold().monospacedDigit())
+                    .foregroundStyle(tint)
+                Text(title)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 8)
+            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
         }
+        .buttonStyle(.plain)
     }
 
     private func tradeRow(_ trade: ConfirmedTrade) -> some View {
@@ -603,43 +758,103 @@ struct TradesJournalView: View {
     }
 
     private func tradeSummary(_ trade: ConfirmedTrade) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text(trade.ticker).font(.headline)
-                Text(trade.tfLabel).font(.caption)
-                Spacer()
-                Text(trade.serverStatus == "unresolved" ? "نیاز به بررسی" : trade.status == .open ? "باز" : trade.status == .target ? "تارگت ثبت شد" : "حد ضرر ثبت شد")
-                    .font(.caption)
+        let isLong = trade.direction == "bullish"
+        let isUnresolved = trade.serverStatus == "unresolved"
+        let statusTitle: String
+        let statusColor: Color
+        if isUnresolved {
+            statusTitle = "بررسی"
+            statusColor = .orange
+        } else {
+            switch trade.status {
+            case .open:
+                statusTitle = "باز"
+                statusColor = .blue
+            case .target:
+                statusTitle = "تارگت"
+                statusColor = ChartPalette.up
+            case .stop:
+                statusTitle = "حد ضرر"
+                statusColor = ChartPalette.down
             }
-            Text(trade.label).font(.caption).foregroundStyle(.secondary)
-            if trade.serverStatus == "unresolved" {
-                Text(trade.unresolvedExplanation).font(.caption).foregroundStyle(.orange)
-            }
-            LabeledContent("جهت", value: trade.direction == "bullish" ? "خرید" : "فروش")
-            LabeledContent("نسبت ثبت‌شده", value: "1 : \(trade.rrRatio.formatted(.number.precision(.fractionLength(0...2))))")
-            LabeledContent("ورود", value: PriceFormatterHelper.format(trade.entryPrice, reference: trade.priceReference))
-            LabeledContent("حد ضرر", value: PriceFormatterHelper.format(trade.stopLoss, reference: trade.priceReference))
-            LabeledContent("تارگت", value: PriceFormatterHelper.format(trade.takeProfit, reference: trade.priceReference))
-            if let candle = trade.serverCandleAt {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(trade.serverStatus == "unresolved" ? "زمان کندل نیازمند بررسی" : trade.status == .target ? "زمان کندل برخورد به تارگت" : "زمان کندل برخورد به حد ضرر")
-                        .font(.caption.weight(.semibold))
-                    Text(candle, format: .dateTime.year().month().day().hour().minute())
-                        .font(.subheadline.monospacedDigit())
-                    Text("شروع کندل ۵ دقیقه‌ای؛ زمان دقیق برخورد ثبت نشده است.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            } else if trade.status != .open || trade.serverStatus == "unresolved" {
-                Text("زمان کندل نتیجه در دسترس نیست.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            if trade.status != .open {
-                LabeledContent("نتیجه نظری R", value: (trade.status == .target ? trade.rrRatio : -1).formatted(.number.precision(.fractionLength(2))))
-            }
-            Text("زمان ورود: \(trade.confirmedAt, format: .dateTime.year().month().day().hour().minute())")
-                .font(.caption).foregroundStyle(.secondary)
         }
-        .font(.subheadline)
+        let realizedR = trade.status == .target ? trade.rrRatio : -1.0
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Text(trade.ticker)
+                    .font(.subheadline.weight(.bold).monospaced())
+                    .environment(\.layoutDirection, .leftToRight)
+                Text(trade.tfLabel)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 5))
+                Text(isLong ? "لانگ" : "شورت")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(isLong ? ChartPalette.up : ChartPalette.down)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background((isLong ? ChartPalette.up : ChartPalette.down).opacity(0.12), in: RoundedRectangle(cornerRadius: 5))
+                Spacer(minLength: 4)
+                Text(statusTitle)
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(statusColor)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(statusColor.opacity(0.12), in: Capsule())
+            }
+
+            HStack(spacing: 8) {
+                compactPrice("ورود", value: trade.entryPrice, reference: trade.priceReference, color: .primary)
+                compactPrice("حد ضرر", value: trade.stopLoss, reference: trade.priceReference, color: ChartPalette.down)
+                compactPrice("تارگت", value: trade.takeProfit, reference: trade.priceReference, color: ChartPalette.up)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+
+            HStack(spacing: 8) {
+                Text("R:R 1:\(trade.rrRatio.formatted(.number.precision(.fractionLength(0...2))))")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .environment(\.layoutDirection, .leftToRight)
+                if trade.status != .open && !isUnresolved {
+                    Text((realizedR > 0 ? "+" : "") + realizedR.formatted(.number.precision(.fractionLength(2))) + "R")
+                        .font(.caption2.weight(.bold).monospacedDigit())
+                        .foregroundStyle(realizedR >= 0 ? ChartPalette.up : ChartPalette.down)
+                        .environment(\.layoutDirection, .leftToRight)
+                }
+                Spacer(minLength: 4)
+                Text(trade.serverCandleAt ?? trade.confirmedAt, format: .dateTime.month().day().hour().minute())
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+
+            if isUnresolved {
+                Text(trade.unresolvedExplanation)
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                    .lineLimit(2)
+            }
+        }
+        .padding(.vertical, 3)
+    }
+
+    private func compactPrice(_ title: LocalizedStringKey, value: Double, reference: String?, color: Color) -> some View {
+        VStack(spacing: 2) {
+            Text(title)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            Text(PriceFormatterHelper.format(value, reference: reference))
+                .font(.caption.weight(.semibold).monospacedDigit())
+                .foregroundStyle(color)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+                .environment(\.layoutDirection, .leftToRight)
+        }
+        .frame(maxWidth: .infinity)
     }
 
     private struct TradeChartRoute: Hashable {

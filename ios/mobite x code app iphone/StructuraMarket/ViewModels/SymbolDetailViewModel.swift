@@ -32,6 +32,8 @@ final class SymbolDetailViewModel: ObservableObject {
     @Published var content: MarketDetailContent
 
     private var allTimeTask: Task<Void, Never>?
+    private var hydrationTask: Task<Void, Never>?
+    private var hasAppeared = false
 
     init(symbol: MarketSymbol, service: MarketDataService? = nil) {
         let service = service ?? .shared
@@ -49,9 +51,23 @@ final class SymbolDetailViewModel: ObservableObject {
     /// Start chart loading + quote hydration + all-time change computation.
     func onAppear() {
         service.subscribe(symbols: [symbol.id])
-        Task { await service.hydrateQuoteIfNeeded(symbol: symbol.id) }
-        loadRange(.oneMonth)
-        loadAllTimeChange()
+        hydrationTask?.cancel()
+        hydrationTask = Task { [weak self] in
+            guard let self else { return }
+            await self.service.hydrateQuoteIfNeeded(symbol: self.symbol.id)
+        }
+        loadRange(hasAppeared ? range : .oneMonth)
+        hasAppeared = true
+        if allTimeChange == nil {
+            loadAllTimeChange()
+        }
+    }
+
+    func onDisappear() {
+        allTimeTask?.cancel()
+        allTimeTask = nil
+        hydrationTask?.cancel()
+        hydrationTask = nil
     }
 
     func selectRange(_ newRange: MarketTimeRange) {
@@ -69,27 +85,23 @@ final class SymbolDetailViewModel: ObservableObject {
         service.reloadChart(symbol: symbol.id, range: range)
     }
 
-    /// Compute "all time" % change from the earliest available daily candle to now.
+    /// Compute "all time" % change from the shared full-history daily cache.
     private func loadAllTimeChange() {
         allTimeTask?.cancel()
-        let symbol = self.symbol
-        let provider = service.provider
+        let symbolID = self.symbol.id
         allTimeTask = Task { [weak self] in
-            // limit 0 requests the provider's full available daily history.
-            guard let candles = try? await provider.fetchCandles(symbol: symbol.id, interval: "1d", limit: 0),
+            guard let self,
+                  let candles = await self.service.loadFullDailyHistory(symbol: symbolID),
+                  !Task.isCancelled,
                   let first = candles.first, let last = candles.last, first.open > 0 else { return }
-            if Task.isCancelled { return }
             let delta = last.close - first.open
             let pct = delta / first.open * 100
-            self?.allTimeChange = (delta: delta, percent: pct)
+            guard delta.isFinite, pct.isFinite else { return }
+            self.allTimeChange = (delta: delta, percent: pct)
         }
     }
 
-    // MARK: Static editorial content
-    //
-    // The backend does not expose symbol news yet. This deterministic content is
-    // clearly labeled as preview copy and can be swapped by a real news endpoint
-    // via `MarketDataProvider` (see README in this folder).
+    // MARK: Static editorial content (preview copy until a news endpoint is wired)
 
     static func fallbackContent(for symbol: MarketSymbol) -> MarketDetailContent {
         let now = Date()
@@ -97,13 +109,13 @@ final class SymbolDetailViewModel: ObservableObject {
         let news: [MarketNewsItem] = [
             MarketNewsItem(id: "n1",
                            headline: "ساختار بازار \(displayName) بالای حمایت کلیدی سازنده باقی مانده است",
-                           source: "تحلیل ساختار", publishedAt: now.addingTimeInterval(-18 * 60), url: nil),
+                           source: "تحلیل ساختار (پیش‌نمایش)", publishedAt: now.addingTimeInterval(-18 * 60), url: nil),
             MarketNewsItem(id: "n2",
                            headline: "معامله‌گران نواحی نقدینگی \(symbol.ticker) را تا پایان جلسه زیر نظر دارند",
-                           source: "خبر بازار", publishedAt: now.addingTimeInterval(-2 * 3600), url: nil),
+                           source: "خبر بازار (پیش‌نمایش)", publishedAt: now.addingTimeInterval(-2 * 3600), url: nil),
             MarketNewsItem(id: "n3",
                            headline: "پروفایل حجمی نشان‌دهندهٔ تجمیع در اصلاح‌های \(symbol.ticker) است",
-                           source: "تحلیل جریان سفارش", publishedAt: now.addingTimeInterval(-5 * 3600), url: nil)
+                           source: "تحلیل جریان سفارش (پیش‌نمایش)", publishedAt: now.addingTimeInterval(-5 * 3600), url: nil)
         ]
         let overview = "\(displayName) (\(symbol.ticker)) در \(symbol.exchangeLocalizedName) معامله می‌شود. نمای کلی، کنش قیمتی بازهٔ انتخاب‌شده، مومنتوم و سطوح کلیدی را از موتور بازار ساختارا نمایش می‌دهد."
         return MarketDetailContent(

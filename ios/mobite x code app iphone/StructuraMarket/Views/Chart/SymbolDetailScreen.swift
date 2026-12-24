@@ -12,6 +12,14 @@ struct MarketSymbolDetailScreen: View {
     let onSwitchSymbol: ((MarketSymbol) -> Void)?
 
     @State private var isFullscreen = false
+    @State private var isChartInteracting = false
+
+    private static let relativeFormatter: RelativeDateTimeFormatter = {
+        let formatter = RelativeDateTimeFormatter()
+        formatter.locale = Locale(identifier: "fa_IR")
+        formatter.unitsStyle = .abbreviated
+        return formatter
+    }()
 
     init(symbol: MarketSymbol,
          service: MarketDataService? = nil,
@@ -38,17 +46,34 @@ struct MarketSymbolDetailScreen: View {
                         .padding(.top, 10)
                         .padding(.bottom, 10)
 
-                    chartSection
-                        .padding(.horizontal, 0)
+                    // Isolated observer for ChartStore so async candle loads ALWAYS repaint.
+                    ChartSectionView(
+                        chart: vm.chart,
+                        symbol: vm.symbol,
+                        range: vm.range,
+                        onRetry: { vm.retry() },
+                        onExpand: {
+                            if let callback = onOpenFullscreenChart {
+                                callback(vm.symbol, vm.range)
+                            } else {
+                                isFullscreen = true
+                            }
+                        },
+                        onInteractionChange: { interacting in
+                            isChartInteracting = interacting
+                        }
+                    )
 
                     timeframeBar
                         .padding(.horizontal, 12)
                         .padding(.top, 8)
                         .padding(.bottom, 10)
 
-                    tradeButton
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, 14)
+                    if onTrade != nil {
+                        tradeButton
+                            .padding(.horizontal, 16)
+                            .padding(.bottom, 14)
+                    }
 
                     detailTabs
                         .padding(.horizontal, 16)
@@ -61,6 +86,7 @@ struct MarketSymbolDetailScreen: View {
                         .padding(.bottom, 24)
                 }
             }
+            .scrollDisabled(isChartInteracting)
         }
         .background(MarketTheme.canvas)
         .environment(\.layoutDirection, .rightToLeft)
@@ -68,8 +94,9 @@ struct MarketSymbolDetailScreen: View {
         .navigationBarBackButtonHidden(true)
         .toolbar(.hidden, for: .navigationBar)
         .onAppear { vm.onAppear() }
+        .onDisappear { vm.onDisappear() }
         .fullScreenCover(isPresented: $isFullscreen) {
-            MarketFullscreenChartScreen(symbol: vm.symbol, range: vm.range, candles: vm.chart.candles)
+            MarketFullscreenChartScreen(symbol: vm.symbol, range: vm.range, chart: vm.chart, onRetry: { vm.retry() })
         }
     }
 
@@ -101,16 +128,16 @@ struct MarketSymbolDetailScreen: View {
                     }
                 } label: {
                     HStack(spacing: 4) {
-                        Text(vm.symbol.id)
+                        Text(vm.symbol.ticker)
                             .font(.marketText(16, weight: .semibold))
                             .foregroundStyle(MarketTheme.text)
-                            .environment(\.layoutDirection, .leftToRight)
+                            .environment(\.layoutDirection, vm.symbol.isIranStock ? .rightToLeft : .leftToRight)
                         Image(systemName: "chevron.down")
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(MarketTheme.secondaryText)
                     }
                 }
-                Text("\(vm.symbol.id) · \(vm.symbol.exchangeLocalizedName)")
+                Text("\(vm.symbol.ticker) · \(vm.symbol.exchangeLocalizedName)")
                     .font(.marketText(11, weight: .medium))
                     .foregroundStyle(MarketTheme.secondaryText)
                     .lineLimit(1)
@@ -119,32 +146,10 @@ struct MarketSymbolDetailScreen: View {
 
             Spacer()
 
-            Menu {
-                ShareLink(item: shareText) {
-                    Label("اشتراک‌گذاری", systemImage: "square.and.arrow.up")
-                }
-                Button {
-                    UIPasteboard.general.string = shareText
-                } label: {
-                    Label("کپی قیمت", systemImage: "doc.on.doc")
-                }
-            } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(MarketTheme.text)
-                    .frame(width: 34, height: 34)
-            }
-            .accessibilityLabel("بیشتر")
+            ShareMenuButton(symbol: vm.symbol, cell: vm.quoteCell)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
-    }
-
-    private var shareText: String {
-        if let quote = vm.quoteCell.quote {
-            return "\(vm.symbol.id) \(MarketFormat.price(quote.price, symbol: vm.symbol)) (\(MarketFormat.percent(quote.changePercent)))"
-        }
-        return vm.symbol.id
     }
 
     /// Persian label for the price unit.
@@ -156,45 +161,6 @@ struct MarketSymbolDetailScreen: View {
         case "IRR": return "ریال"
         case "%": return "درصد"
         default: return vm.symbol.unit
-        }
-    }
-
-    // MARK: Chart
-
-    private var chartSection: some View {
-        MarketCandleChartView(
-            candles: vm.chart.candles,
-            symbol: vm.symbol,
-            isLoading: vm.chart.isTransitioning || vm.chart.isLoading,
-            resetKey: "\(vm.symbol.id)|\(vm.range.rawValue)",
-            onExpand: {
-                if let callback = onOpenFullscreenChart {
-                    callback(vm.symbol, vm.range)
-                } else {
-                    isFullscreen = true
-                }
-            }
-        )
-        .frame(height: 300)
-        // The chart keeps LTR layout so the price axis stays on the right and the
-        // expand control stays bottom-right, as in TradingView.
-        .environment(\.layoutDirection, .leftToRight)
-        .padding(.horizontal, 4)
-        .overlay(alignment: .center) {
-            if let error = vm.chart.errorMessage, !vm.chart.isLoading {
-                VStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle")
-                        .foregroundStyle(.orange)
-                    Text(error)
-                        .font(.marketText(12))
-                        .foregroundStyle(MarketTheme.secondaryText)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 30)
-                    Button("تلاش دوباره") { vm.retry() }
-                        .font(.marketText(13, weight: .semibold))
-                        .foregroundStyle(MarketTheme.accent)
-                }
-            }
         }
     }
 
@@ -279,23 +245,36 @@ struct MarketSymbolDetailScreen: View {
             }
         case .news:
             VStack(alignment: .leading, spacing: 12) {
+                previewBadge
                 ForEach(vm.content.news) { item in
                     newsRow(item)
                 }
             }
         case .minds:
             VStack(alignment: .leading, spacing: 10) {
+                previewBadge
                 ForEach(Array(vm.content.minds.enumerated()), id: \.offset) { _, line in
                     textCard(line, icon: "bubble.left.and.bubble.right")
                 }
             }
         case .ideas:
             VStack(alignment: .leading, spacing: 10) {
+                previewBadge
                 ForEach(Array(vm.content.ideas.enumerated()), id: \.offset) { _, line in
                     textCard(line, icon: "lightbulb")
                 }
             }
         }
+    }
+
+    private var previewBadge: some View {
+        HStack(spacing: 4) {
+            Image(systemName: "info.circle")
+                .font(.system(size: 11))
+            Text("محتوای نمونه تا زمان اتصال به سرویس اخبار زنده")
+                .font(.marketText(11, weight: .medium))
+        }
+        .foregroundStyle(MarketTheme.tertiaryText)
     }
 
     private func infoRow(_ title: String, _ value: String) -> some View {
@@ -318,7 +297,7 @@ struct MarketSymbolDetailScreen: View {
                     .foregroundStyle(MarketTheme.secondaryText)
                 Text("·")
                     .foregroundStyle(MarketTheme.tertiaryText)
-                Text(relativeTime(item.publishedAt))
+                Text(Self.relativeFormatter.localizedString(for: item.publishedAt, relativeTo: Date()))
                     .font(.marketPrice(11))
                     .foregroundStyle(MarketTheme.tertiaryText)
             }
@@ -345,19 +324,86 @@ struct MarketSymbolDetailScreen: View {
         .padding(10)
         .background(MarketTheme.surface, in: RoundedRectangle(cornerRadius: 10))
     }
+}
 
-    private func relativeTime(_ date: Date) -> String {
-        let formatter = RelativeDateTimeFormatter()
-        formatter.locale = Locale(identifier: "fa_IR")
-        formatter.unitsStyle = .abbreviated
-        return formatter.localizedString(for: date, relativeTo: Date())
+// MARK: - Isolated Chart Section (observes ChartStore only)
+
+private struct ChartSectionView: View {
+    @ObservedObject var chart: MarketDataService.ChartStore
+    let symbol: MarketSymbol
+    let range: MarketTimeRange
+    let onRetry: () -> Void
+    let onExpand: () -> Void
+    let onInteractionChange: (Bool) -> Void
+
+    var body: some View {
+        MarketCandleChartView(
+            candles: chart.candles,
+            symbol: symbol,
+            isLoading: chart.isTransitioning || chart.isLoading,
+            resetKey: "\(symbol.id)|\(range.rawValue)",
+            initialVisibleBars: range.fetchLimit,
+            onExpand: onExpand,
+            onInteractionChange: onInteractionChange
+        )
+        .frame(height: 300)
+        // Keep LTR so the price axis stays on the right and expand stays bottom-right.
+        .environment(\.layoutDirection, .leftToRight)
+        .padding(.horizontal, 4)
+        .overlay(alignment: .center) {
+            if let error = chart.errorMessage, !chart.isLoading {
+                VStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .foregroundStyle(.orange)
+                    Text(error)
+                        .font(.marketText(12))
+                        .foregroundStyle(MarketTheme.secondaryText)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 30)
+                    Button("تلاش دوباره", action: onRetry)
+                        .font(.marketText(13, weight: .semibold))
+                        .foregroundStyle(MarketTheme.accent)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Isolated Share Menu (observes quoteCell for fresh share price)
+
+private struct ShareMenuButton: View {
+    let symbol: MarketSymbol
+    @ObservedObject var cell: MarketDataService.SymbolQuoteCell
+
+    private var shareText: String {
+        if let quote = cell.quote {
+            return "\(symbol.id) \(MarketFormat.price(quote.price, symbol: symbol)) (\(MarketFormat.percent(quote.changePercent)))"
+        }
+        return symbol.id
+    }
+
+    var body: some View {
+        Menu {
+            ShareLink(item: shareText) {
+                Label("اشتراک‌گذاری", systemImage: "square.and.arrow.up")
+            }
+            Button {
+                UIPasteboard.general.string = shareText
+            } label: {
+                Label("کپی قیمت", systemImage: "doc.on.doc")
+            }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(MarketTheme.text)
+                .frame(width: 34, height: 34)
+        }
+        .accessibilityLabel("بیشتر")
     }
 }
 
 // MARK: - Isolated Price Header
 
-/// Subscribes to the quote cell only, so ticks update the header without
-/// invalidating the chart or the rest of the detail screen.
 private struct PriceHeaderView: View {
     let symbol: MarketSymbol
     @ObservedObject var cell: MarketDataService.SymbolQuoteCell
@@ -376,10 +422,12 @@ private struct PriceHeaderView: View {
                         .foregroundStyle(MarketTheme.secondaryText)
                 }
                 .environment(\.layoutDirection, .leftToRight)
-                HStack(spacing: 6) {
-                    deltaPill(title: "امروز", delta: quote.change, percent: quote.changePercent)
-                    if let allTime = allTimeChange, allTime.percent.isFinite {
-                        deltaPill(title: "کل تاریخچه", delta: allTime.delta, percent: allTime.percent)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        deltaPill(title: "امروز", delta: quote.change, percent: quote.changePercent)
+                        if let allTime = allTimeChange, allTime.delta.isFinite, allTime.percent.isFinite {
+                            deltaPill(title: "کل تاریخچه", delta: allTime.delta, percent: allTime.percent)
+                        }
                     }
                 }
             } else {
@@ -399,7 +447,6 @@ private struct PriceHeaderView: View {
                 .foregroundStyle(MarketTheme.secondaryText)
             Text("\(MarketFormat.signed(delta, symbol: symbol)) (\(MarketFormat.percent(percent)))")
                 .font(.marketPrice(11.5, weight: .semibold))
-                .monospacedDigit()
                 .foregroundStyle(color)
                 .lineLimit(1)
                 .environment(\.layoutDirection, .leftToRight)
@@ -415,7 +462,8 @@ private struct PriceHeaderView: View {
 struct MarketFullscreenChartScreen: View {
     let symbol: MarketSymbol
     let range: MarketTimeRange
-    let candles: [MarketCandle]
+    @ObservedObject var chart: MarketDataService.ChartStore
+    var onRetry: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -436,10 +484,31 @@ struct MarketFullscreenChartScreen: View {
             .padding(.horizontal, 10)
             .padding(.top, 8)
             Divider().overlay(MarketTheme.hairline)
-            MarketCandleChartView(candles: candles, symbol: symbol, isLoading: candles.isEmpty)
-                .environment(\.layoutDirection, .leftToRight)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .padding(6)
+            MarketCandleChartView(
+                candles: chart.candles,
+                symbol: symbol,
+                isLoading: chart.isTransitioning || chart.isLoading,
+                initialVisibleBars: range.fetchLimit
+            )
+            .environment(\.layoutDirection, .leftToRight)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .padding(6)
+            .overlay {
+                if let error = chart.errorMessage, !chart.isLoading, chart.candles.isEmpty {
+                    VStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle")
+                            .foregroundStyle(.orange)
+                        Text(error)
+                            .font(.marketText(12))
+                            .foregroundStyle(MarketTheme.secondaryText)
+                        if let onRetry {
+                            Button("تلاش دوباره", action: onRetry)
+                                .font(.marketText(13, weight: .semibold))
+                                .foregroundStyle(MarketTheme.accent)
+                        }
+                    }
+                }
+            }
         }
         .background(MarketTheme.canvas)
         .environment(\.layoutDirection, .rightToLeft)

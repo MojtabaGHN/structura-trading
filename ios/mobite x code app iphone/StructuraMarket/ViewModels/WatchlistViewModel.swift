@@ -5,9 +5,9 @@ import SwiftUI
 // MARK: - Watchlist ViewModel (MVVM)
 //
 // Keeps the screen's grouping/filtering state separate from the service.
-// The VM publishes only structural state (symbols, active tag, sections, banner
-// visibility). Live prices are NOT published here — each row subscribes to its
-// own `MarketDataService.SymbolQuoteCell`, so a tick never re-renders the list.
+// The VM publishes only structural state (symbols, active tag, sections).
+// Live prices are NOT published here — each row subscribes to its own
+// `MarketDataService.SymbolQuoteCell`, so a tick never re-renders the list.
 
 @MainActor
 final class WatchlistViewModel: ObservableObject {
@@ -26,6 +26,7 @@ final class WatchlistViewModel: ObservableObject {
     @Published var tags: [MarketWatchlist] = []
 
     let service: MarketDataService
+    private var hasStarted = false
 
     init(service: MarketDataService? = nil, initialSymbols: [String] = WatchlistViewModel.defaultSymbolIDs) {
         let service = service ?? MarketDataService.shared
@@ -51,7 +52,7 @@ final class WatchlistViewModel: ObservableObject {
         UserDefaults.standard.string(forKey: pinnedSymbolKey)
     }
 
-    private func persistSymbols() {
+    func persistSymbols() {
         if let data = try? JSONEncoder().encode(symbols.map(\.id)) {
             UserDefaults.standard.set(data, forKey: Self.mainSymbolsKey)
         }
@@ -82,9 +83,12 @@ final class WatchlistViewModel: ObservableObject {
     }
 
     var visibleSymbols: [MarketSymbol] {
-        let all = symbols.filter { symbol in
-            guard let allowed = activeTagSymbolIDs else { return true }
-            return allowed.contains(MarketDataService.normalize(symbol.id))
+        let allowed = activeTagSymbolIDs
+        let all: [MarketSymbol]
+        if let allowed {
+            all = symbols.filter { allowed.contains(MarketDataService.normalize($0.id)) }
+        } else {
+            all = symbols
         }
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return all }
@@ -97,9 +101,7 @@ final class WatchlistViewModel: ObservableObject {
         }
     }
 
-    /// Dynamic sections: MARKET / BUY / NOBITEX. Each symbol appears in exactly
-    /// one section; BUY holds crypto majors with live signals, NOBITEX holds
-    /// Iranian retail exchange pairs, MARKET holds everything else.
+    /// Dynamic sections: MARKET / BUY / NOBITEX.
     func sections(signalSymbols: Set<String>) -> [Section] {
         let items = visibleSymbols
         var buy: [MarketSymbol] = []
@@ -124,7 +126,7 @@ final class WatchlistViewModel: ObservableObject {
         ].filter { !$0.items.isEmpty }
     }
 
-    /// Title shown in the top bar (replaces the removed Upgrade pill).
+    /// Title shown in the top bar.
     var activeTagTitle: String {
         if activeTag == "main" { return "واچ‌لیست" }
         return tags.first(where: { $0.id == activeTag })?.title ?? "واچ‌لیست"
@@ -132,14 +134,14 @@ final class WatchlistViewModel: ObservableObject {
 
     /// Tag chips shown in the horizontal strip.
     var tagChips: [(id: String, title: String, count: Int, color: Color)] {
-        var chips: [(String, String, Int, Color)] = [
-            ("main", "Main", symbols.count, MarketTheme.accent)
+        var chips: [(id: String, title: String, count: Int, color: Color)] = [
+            (id: "main", title: "Main", count: symbols.count, color: MarketTheme.accent)
         ]
         for tag in tags {
             let color = Color(hex: tag.colorHex) ?? MarketTheme.accent
-            chips.append((tag.id, tag.title, tag.symbolIDs.count, color))
+            chips.append((id: tag.id, title: tag.title, count: tag.symbolIDs.count, color: color))
         }
-        return chips.map { (id: $0.0, title: $0.1, count: $0.2, color: $0.3) }
+        return chips
     }
 
     func createTag(title: String) {
@@ -183,9 +185,21 @@ final class WatchlistViewModel: ObservableObject {
         return symbols.contains { MarketDataService.normalize($0.id) == normalized }
     }
 
+    func normalizedSymbolIDSet() -> Set<String> {
+        Set(symbols.map { MarketDataService.normalize($0.id) })
+    }
+
     func removeSymbol(id: String) {
         let key = MarketDataService.normalize(id)
         symbols.removeAll { MarketDataService.normalize($0.id) == key }
+        // Prune removed IDs from custom tags so chip counts stay accurate.
+        var tagsChanged = false
+        for idx in tags.indices {
+            let before = tags[idx].symbolIDs.count
+            tags[idx].symbolIDs.removeAll { MarketDataService.normalize($0) == key }
+            if tags[idx].symbolIDs.count != before { tagsChanged = true }
+        }
+        if tagsChanged { persistTags() }
         if pinnedSymbolID.map(MarketDataService.normalize) == key {
             pinnedSymbolID = symbols.first?.id
             persistPinned()
@@ -194,21 +208,19 @@ final class WatchlistViewModel: ObservableObject {
         syncSubscription()
     }
 
-    /// Move rows within a section (e.g. MARKET / BUY / NOBITEX) and persist the
-    /// resulting custom order to `symbols`.
-    func moveInSection(_ kind: MarketSectionKind, signalSymbols: Set<String>, from source: IndexSet, to destination: Int) {
+    /// Move rows within a section (e.g. MARKET / BUY / NOBITEX). Set `persist: false`
+    /// while actively dragging and call `persistSymbols()` on drop completion.
+    func moveInSection(_ kind: MarketSectionKind, signalSymbols: Set<String>, from source: IndexSet, to destination: Int, persist: Bool = true) {
         let section = sections(signalSymbols: signalSymbols).first { $0.kind == kind }
         guard let section, !section.items.isEmpty else { return }
         var ids = section.items.map(\.id)
         ids.move(fromOffsets: source, toOffset: destination)
-        // Rebuild the global ordered list by replacing that section's positions.
-        let sectionSet = Set(section.items.map(\.id))
+        let sectionByID = Dictionary(section.items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var iterator = ids.makeIterator()
         var rebuilt: [MarketSymbol] = []
         rebuilt.reserveCapacity(symbols.count)
-        let sectionByID = Dictionary(uniqueKeysWithValues: section.items.map { ($0.id, $0) })
         for symbol in symbols {
-            if sectionSet.contains(symbol.id) {
+            if sectionByID[symbol.id] != nil {
                 if let nextID = iterator.next(), let nextSym = sectionByID[nextID] {
                     rebuilt.append(nextSym)
                 }
@@ -216,12 +228,22 @@ final class WatchlistViewModel: ObservableObject {
                 rebuilt.append(symbol)
             }
         }
-        // Append any section items not represented in `symbols` (defensive).
-        while let nextID = iterator.next(), let nextSym = section.items.first(where: { $0.id == nextID }) {
+        while let nextID = iterator.next(), let nextSym = sectionByID[nextID] {
             rebuilt.append(nextSym)
         }
         symbols = rebuilt
-        persistSymbols()
+        if persist { persistSymbols() }
+    }
+
+    /// Fast O(n) direct move for drag-and-drop without recomputing section groups.
+    func moveSymbol(id sourceID: String, toTargetID targetID: String, persist: Bool = false) {
+        guard sourceID != targetID,
+              let from = symbols.firstIndex(where: { $0.id == sourceID }),
+              let to = symbols.firstIndex(where: { $0.id == targetID }) else { return }
+        var copy = symbols
+        copy.move(fromOffsets: IndexSet(integer: from), toOffset: to > from ? to + 1 : to)
+        symbols = copy
+        if persist { persistSymbols() }
     }
 
     func pin(_ id: String) {
@@ -236,9 +258,12 @@ final class WatchlistViewModel: ObservableObject {
         return symbols.first
     }
 
-    /// Load cached quotes synchronously, then request ticks + bounded hydration.
+    /// Load cached quotes once, then request ticks + bounded hydration.
     func start() {
-        service.loadCachedQuotes()
+        if !hasStarted {
+            hasStarted = true
+            service.loadCachedQuotes()
+        }
         syncSubscription()
         service.hydrateQuotes(symbols: symbols.map(\.id))
     }
@@ -247,7 +272,7 @@ final class WatchlistViewModel: ObservableObject {
         service.setSubscription(symbols: symbols.map(\.id))
     }
 
-    // MARK: Persistence (tags only; symbols stay in-memory for now)
+    // MARK: Persistence
 
     private static let tagsKey = "structura_market_tags_v1"
 
@@ -274,7 +299,7 @@ extension Color {
         guard value.count == 6, let rgb = UInt64(value, radix: 16) else { return nil }
         let r = Double((rgb >> 16) & 0xFF) / 255.0
         let g = Double((rgb >> 8) & 0xFF) / 255.0
-        let b = Double(Double(rgb & 0xFF) / 255.0)
+        let b = Double(rgb & 0xFF) / 255.0
         self.init(red: r, green: g, blue: b)
     }
 }

@@ -20,7 +20,7 @@ struct MarketWatchlistRow: View {
     var body: some View {
         Button(action: onTap) {
             HStack(spacing: 12) {
-                WatchlistAssetLogoView(symbolID: symbol.id, category: category, size: 36)
+                WatchlistAssetLogoView(symbolID: symbol.id, category: symbol.assetClass.catalogCategory, size: 36)
                     .overlay(alignment: .bottomTrailing) {
                         if hasLiveSignal {
                             Circle()
@@ -37,15 +37,17 @@ struct MarketWatchlistRow: View {
                     }
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(symbol.id)
-                        .font(.marketText(15, weight: .semibold))
+                    Text(symbol.ticker)
+                        .font(.marketText(15, weight: symbol.isIranStock ? .bold : .semibold))
                         .foregroundStyle(MarketTheme.text)
                         .lineLimit(1)
                         .minimumScaleFactor(0.85)
+                        .environment(\.layoutDirection, symbol.isIranStock ? .rightToLeft : .leftToRight)
                     Text(subtitle)
                         .font(.marketText(12))
                         .foregroundStyle(MarketTheme.secondaryText)
                         .lineLimit(1)
+                        .environment(\.layoutDirection, symbol.isIranStock ? .rightToLeft : .leftToRight)
                 }
 
                 Spacer(minLength: 8)
@@ -56,10 +58,9 @@ struct MarketWatchlistRow: View {
             .padding(.vertical, 9)
             .contentShape(Rectangle())
         }
-        // Use a ButtonStyle for the pressed tint instead of a custom long-press
-        // gesture: the system long press now belongs entirely to drag-to-reorder
-        // (`onDrag`) and the context menu, so the two never fight each other.
         .buttonStyle(WatchlistRowButtonStyle())
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(accessibilitySummary)
         .contextMenu {
             Button(action: onTogglePin) {
                 Label(isPinned ? "برداشتن از نوار قیمت" : "سنجاق به نوار قیمت", systemImage: isPinned ? "pin.slash" : "pin")
@@ -70,22 +71,19 @@ struct MarketWatchlistRow: View {
         }
     }
 
-    private var category: ChartMarketCategory {
-        switch symbol.assetClass {
-        case .crypto, .index: return .crypto
-        case .metals, .forex: return .forex
-        case .iranStock: return .iranStocks
-        }
-    }
-
     private var subtitle: String {
         if symbol.isIranStock { return symbol.faName.isEmpty ? "بورس ایران" : symbol.faName }
-        switch symbol.assetClass {
-        case .index: return symbol.name
-        case .metals: return symbol.name
-        case .forex: return symbol.name
-        default: return symbol.name
+        return symbol.name
+    }
+
+    private var accessibilitySummary: String {
+        var parts = [symbol.id, subtitle]
+        if let quote = cell.quote {
+            parts.append(MarketFormat.price(quote.price, symbol: symbol))
+            parts.append(MarketFormat.percent(quote.changePercent))
         }
+        if hasLiveSignal { parts.append("سیگنال فعال") }
+        return parts.joined(separator: "، ")
     }
 }
 
@@ -100,13 +98,11 @@ private struct PriceCell: View {
                 Text(MarketFormat.price(quote.price, symbol: symbol))
                     .font(.marketPrice(15, weight: .semibold))
                     .foregroundStyle(MarketTheme.text)
-                    .monospacedDigit()
                     .lineLimit(1)
                     .marketPriceFlash(token: cell.flashToken, direction: cell.lastTickDirection)
 
                 Text(MarketFormat.percent(quote.changePercent))
                     .font(.marketPrice(12, weight: .medium))
-                    .monospacedDigit()
                     .foregroundStyle(quote.isPositive ? MarketTheme.bullish : MarketTheme.bearish)
                     .lineLimit(1)
             } else {
@@ -120,7 +116,6 @@ private struct PriceCell: View {
         .frame(minWidth: 84, alignment: .trailing)
     }
 }
-
 
 /// Pressed-state tint for watchlist rows (does not consume long-press gestures).
 private struct WatchlistRowButtonStyle: ButtonStyle {

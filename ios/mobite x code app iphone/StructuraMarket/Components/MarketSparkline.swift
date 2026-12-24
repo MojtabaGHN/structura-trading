@@ -10,8 +10,9 @@ struct MarketSparkline: View {
     var body: some View {
         GeometryReader { proxy in
             let size = proxy.size
-            if values.count >= 2 {
-                let path = Self.path(for: values, in: size)
+            let finite = values.filter(\.isFinite)
+            if finite.count >= 2, size.width > 0, size.height > 0 {
+                let path = Self.path(for: finite, in: size)
                 if filled {
                     path
                         .closed(in: size)
@@ -20,7 +21,7 @@ struct MarketSparkline: View {
                 path
                     .stroke(color, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round, lineJoin: .round))
             } else {
-                // Flat baseline for a single-value series.
+                // Flat baseline for a single-value or empty series.
                 Path { p in
                     p.move(to: CGPoint(x: 0, y: size.height / 2))
                     p.addLine(to: CGPoint(x: size.width, y: size.height / 2))
@@ -31,15 +32,25 @@ struct MarketSparkline: View {
     }
 
     private static func path(for values: [Double], in size: CGSize) -> Path {
-        let minV = values.min() ?? 0
-        let maxV = values.max() ?? 1
-        let span = max(maxV - minV, .ulpOfOne)
+        var minV = values[0]
+        var maxV = values[0]
+        for v in values.dropFirst() {
+            if v < minV { minV = v }
+            if v > maxV { maxV = v }
+        }
+        let rawSpan = maxV - minV
+        let isFlat = rawSpan <= .ulpOfOne * max(1, abs(maxV))
         let stepX = size.width / CGFloat(values.count - 1)
         var path = Path()
         for (i, v) in values.enumerated() {
             let x = CGFloat(i) * stepX
-            let norm = (v - minV) / span
-            let y = size.height - CGFloat(norm) * size.height
+            let y: CGFloat
+            if isFlat {
+                y = size.height / 2
+            } else {
+                let norm = (v - minV) / rawSpan
+                y = size.height - CGFloat(norm) * size.height
+            }
             if i == 0 { path.move(to: CGPoint(x: x, y: y)) }
             else { path.addLine(to: CGPoint(x: x, y: y)) }
         }

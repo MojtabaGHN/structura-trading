@@ -32,13 +32,17 @@ nonisolated struct MarketCandle: Codable, Hashable, Identifiable, Sendable {
 
     /// Merge a live trade tick into this bar. Used for the forming candle.
     func applyingTick(price: Double, volumeDelta: Double = 0) -> MarketCandle {
-        MarketCandle(
+        let updatedVolume: Double? = {
+            if let volume { return volume + volumeDelta }
+            return volumeDelta > 0 ? volumeDelta : nil
+        }()
+        return MarketCandle(
             time: time,
             open: open,
             high: max(high, price),
             low: min(low, price),
             close: price,
-            volume: (volume ?? 0) + volumeDelta
+            volume: updatedVolume
         )
     }
 
@@ -104,6 +108,15 @@ nonisolated struct MarketQuote: Codable, Hashable, Sendable {
         }
         return copy
     }
+
+    /// True when the visually displayed quote values match another quote.
+    func hasSameDisplayValues(as other: MarketQuote) -> Bool {
+        price == other.price &&
+        change == other.change &&
+        changePercent == other.changePercent &&
+        previousClose == other.previousClose &&
+        sparkline == other.sparkline
+    }
 }
 
 // MARK: - Symbols, Markets and Asset Classes
@@ -122,6 +135,14 @@ nonisolated enum MarketAssetClass: String, Codable, CaseIterable, Sendable {
         case .metals: return "GLOBAL"
         case .forex: return "FOREX"
         case .iranStock: return "TSE"
+        }
+    }
+
+    var catalogCategory: ChartMarketCategory {
+        switch self {
+        case .crypto, .index: return .crypto
+        case .metals, .forex: return .forex
+        case .iranStock: return .iranStocks
         }
     }
 }
@@ -255,7 +276,8 @@ nonisolated enum MarketTimeRange: String, CaseIterable, Identifiable, Codable, S
     var serverInterval: String {
         switch self {
         case .oneDay, .oneWeek: return "15m"
-        case .oneMonth, .threeMonths: return "1d"
+        case .oneMonth: return "4h"
+        case .threeMonths: return "1d"
         case .yearToDate, .oneYear, .fiveYears, .all: return "1d"
         }
     }
@@ -265,7 +287,7 @@ nonisolated enum MarketTimeRange: String, CaseIterable, Identifiable, Codable, S
         switch self {
         case .oneDay: return 96       // 24h of 15m bars
         case .oneWeek: return 700     // 7d of 15m bars
-        case .oneMonth: return 31
+        case .oneMonth: return 186    // 31d of 4h bars (richer detail than 31 daily bars)
         case .threeMonths: return 95
         case .yearToDate: return 370
         case .oneYear: return 380
@@ -293,11 +315,14 @@ nonisolated enum MarketTimeRange: String, CaseIterable, Identifiable, Codable, S
 
 nonisolated enum MarketFormat {
     static let posix = Locale(identifier: "en_US_POSIX")
+    private static let integerStyle = FloatingPointFormatStyle<Double>(locale: posix)
+        .grouping(.automatic)
+        .precision(.fractionLength(0))
 
     /// Format a price with the right precision for its asset class.
     static func price(_ value: Double, symbol: MarketSymbol) -> String {
         if symbol.isIranStock {
-            return value.formatted(.number.locale(posix).grouping(.automatic).precision(.fractionLength(0)))
+            return integerStyle.format(value)
         }
         if symbol.isMarketCapIndex {
             return value >= 1000 ? String(format: "%.3fT", value / 1000) : String(format: "%.2fB", value)
@@ -309,29 +334,33 @@ nonisolated enum MarketFormat {
     }
 
     static func signed(_ value: Double, symbol: MarketSymbol) -> String {
-        let sign = value >= 0 ? "+" : "−"
         let mag = abs(value)
+        let isTinyZero = symbol.isIranStock ? mag < 0.5 : mag < 1e-8
+        let normalized = isTinyZero ? 0.0 : value
+        let sign = normalized >= 0 ? "+" : "−"
+        let displayMag = abs(normalized)
         if symbol.isIranStock {
-            return sign + mag.formatted(.number.locale(posix).grouping(.automatic).precision(.fractionLength(0)))
+            return sign + integerStyle.format(displayMag)
         }
         if symbol.isMarketCapIndex {
-            return sign + (mag >= 1000 ? String(format: "%.3fT", mag / 1000) : String(format: "%.2fB", mag))
+            return sign + (displayMag >= 1000 ? String(format: "%.3fT", displayMag / 1000) : String(format: "%.2fB", displayMag))
         }
         if symbol.isDominanceIndex {
-            return sign + String(format: "%.2f%%", mag)
+            return sign + String(format: "%.2f%%", displayMag)
         }
-        return sign + chartFormatPrice(mag)
+        return sign + chartFormatPrice(displayMag)
     }
 
     static func percent(_ value: Double) -> String {
-        let sign = value >= 0 ? "+" : "−"
-        return sign + String(format: "%.2f%%", abs(value))
+        let normalized = abs(value) < 0.005 ? 0.0 : value
+        let sign = normalized >= 0 ? "+" : "−"
+        return sign + String(format: "%.2f%%", abs(normalized))
     }
 
     /// Axis label for candle prices.
     static func axisPrice(_ value: Double, symbol: MarketSymbol) -> String {
         if symbol.isIranStock {
-            return value.formatted(.number.locale(posix).grouping(.automatic).precision(.fractionLength(0)))
+            return integerStyle.format(value)
         }
         if symbol.isMarketCapIndex {
             return value >= 1000 ? String(format: "%.2fT", value / 1000) : String(format: "%.1fB", value)

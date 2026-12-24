@@ -6,17 +6,20 @@ import SwiftUI
 //  - Owns `WatchlistViewModel` (single source of truth for this tab).
 //  - Pushes `MarketSymbolDetailScreen` on row / floating-ticker tap.
 //  - Keeps the tab strictly LTR while the rest of the app stays RTL.
-//  - Exposes the live OTE signals (from `SignalsViewModel`) to drive the `BUY` section.
+//  - Pauses live polling when the tab is hidden or the app is backgrounded.
 
 struct MarketWatchlistTab: View {
     @ObservedObject var vm: SignalsViewModel
     let isActive: Bool
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var watchlistVM = WatchlistViewModel()
     @State private var selectedSymbol: MarketSymbol?
     @State private var showSettings = false
     /// Only updated when the set of symbols with live signals actually changes,
     /// so periodic signal polling does not re-render the whole watchlist.
     @State private var signalSymbols: Set<String> = []
+
+    private var shouldPoll: Bool { isActive && scenePhase == .active }
 
     private func deriveSignalSymbols() -> Set<String> {
         Set(
@@ -43,10 +46,7 @@ struct MarketWatchlistTab: View {
                     onSwitchSymbol: { next in selectedSymbol = next },
                     onOpenFullscreenChart: nil,
                     onTrade: { target in
-                        vm.openChart(
-                            symbol: target.id,
-                            timeframe: target.isIranStock ? "1d" : "1d"
-                        )
+                        vm.openChart(symbol: target.id, timeframe: "1d")
                     }
                 )
                 .id(symbol.id)
@@ -57,8 +57,9 @@ struct MarketWatchlistTab: View {
         .sheet(isPresented: $showSettings) {
             SettingsSheet(vm: vm)
         }
-        .task(id: isActive) {
-            guard isActive else { return }
+        .task(id: shouldPoll) {
+            watchlistVM.service.setPollingActive(shouldPoll)
+            guard shouldPoll else { return }
             watchlistVM.service.configure(baseURL: vm.cleanedBaseURL)
             watchlistVM.start()
         }

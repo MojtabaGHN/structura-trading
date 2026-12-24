@@ -1,5 +1,4 @@
 import SwiftUI
-import UniformTypeIdentifiers
 
 // MARK: - TradingView-style Watchlist Screen
 
@@ -18,7 +17,6 @@ struct MarketWatchlistScreen: View {
     @State private var showNewTagAlert = false
     @State private var newTagTitle = ""
     @State private var showAddSymbolSheet = false
-    @State private var draggingSymbolID: String? = nil
 
     var body: some View {
         VStack(spacing: 0) {
@@ -32,6 +30,7 @@ struct MarketWatchlistScreen: View {
                     .padding(.horizontal, 14)
                     .padding(.bottom, 4)
                     .transition(.opacity.combined(with: .move(edge: .top)))
+                    .onAppear { isSearchFocused = true }
             }
 
             tagStrip
@@ -60,7 +59,6 @@ struct MarketWatchlistScreen: View {
             Button("ساختن") { vm.createTag(title: newTagTitle); newTagTitle = "" }
             Button("انصراف", role: .cancel) { newTagTitle = "" }
         }
-        .task { vm.start() }
     }
 
     // MARK: Inline search
@@ -96,7 +94,6 @@ struct MarketWatchlistScreen: View {
 
     private var topBar: some View {
         ZStack {
-            // Centered list title (replaces the removed Upgrade pill).
             Text(vm.activeTagTitle)
                 .font(.marketText(15, weight: .semibold))
                 .foregroundStyle(MarketTheme.text)
@@ -106,8 +103,10 @@ struct MarketWatchlistScreen: View {
                 Button {
                     withAnimation(.easeInOut(duration: 0.18)) {
                         isSearchVisible.toggle()
-                        if isSearchVisible { isSearchFocused = true }
-                        else { vm.searchText = "" }
+                        if !isSearchVisible {
+                            isSearchFocused = false
+                            vm.searchText = ""
+                        }
                     }
                 } label: {
                     Image(systemName: isSearchVisible ? "xmark" : "magnifyingglass")
@@ -200,57 +199,98 @@ struct MarketWatchlistScreen: View {
 
     private var sectionList: some View {
         let sections = vm.sections(signalSymbols: signalSymbols)
-        return ScrollView {
-            LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
-                if sections.isEmpty {
-                    emptyState
-                } else {
-                    ForEach(sections) { section in
-                        Section {
-                            ForEach(section.items) { symbol in
-                                MarketWatchlistRow(
-                                    symbol: symbol,
-                                    onTap: { onOpenSymbol(symbol) },
-                                    onTogglePin: { vm.pin(symbol.id) },
-                                    onRemove: { withAnimation { vm.removeSymbol(id: symbol.id) } },
-                                    isPinned: vm.pinnedSymbolID == symbol.id,
-                                    hasLiveSignal: signalSymbols.contains(symbol.id.uppercased()),
-                                    cell: vm.service.cell(for: symbol.id)
-                                )
-                                .opacity(draggingSymbolID == symbol.id ? 0.45 : 1)
-                                .onDrag {
-                                    draggingSymbolID = symbol.id
-                                    return NSItemProvider(object: symbol.id as NSString)
+        return List {
+            if sections.isEmpty {
+                emptyState
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(MarketTheme.canvas)
+                    .listRowSeparator(.hidden)
+            } else {
+                ForEach(sections) { section in
+                    Section {
+                        ForEach(section.items) { symbol in
+                            MarketWatchlistRow(
+                                symbol: symbol,
+                                onTap: { onOpenSymbol(symbol) },
+                                onTogglePin: { vm.pin(symbol.id) },
+                                onRemove: { withAnimation { vm.removeSymbol(id: symbol.id) } },
+                                isPinned: vm.pinnedSymbolID == symbol.id,
+                                hasLiveSignal: signalSymbols.contains(symbol.id.uppercased()),
+                                cell: vm.service.cell(for: symbol.id)
+                            )
+                            .listRowInsets(EdgeInsets())
+                            .listRowBackground(MarketTheme.canvas)
+                            .listRowSeparator(.visible)
+                            .listRowSeparatorTint(MarketTheme.hairline)
+                            .alignmentGuide(.listRowSeparatorLeading) { _ in 64 }
+                            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                Button(role: .destructive) {
+                                    withAnimation { vm.removeSymbol(id: symbol.id) }
+                                } label: {
+                                    Label("حذف", systemImage: "trash")
                                 }
-                                .onDrop(
-                                    of: [UTType.text],
-                                    delegate: WatchlistRowDropDelegate(
-                                        target: symbol,
-                                        section: section.kind,
-                                        vm: vm,
-                                        signalSymbols: signalSymbols,
-                                        draggingSymbolID: $draggingSymbolID
-                                    )
-                                )
-                                Divider()
-                                    .overlay(MarketTheme.hairline)
-                                    .padding(.leading, 64)
                             }
-                        } header: {
-                            sectionHeader(section)
+                            .swipeActions(edge: .leading, allowsFullSwipe: false) {
+                                Button {
+                                    vm.pin(symbol.id)
+                                } label: {
+                                    Label(
+                                        vm.pinnedSymbolID == symbol.id ? "برداشتن" : "سنجاق",
+                                        systemImage: vm.pinnedSymbolID == symbol.id ? "pin.slash" : "pin"
+                                    )
+                                }
+                                .tint(MarketTheme.accent)
+                            }
                         }
+                        .onMove { source, destination in
+                            vm.moveInSection(section.kind, signalSymbols: signalSymbols, from: source, to: destination, persist: true)
+                        }
+                    } header: {
+                        sectionHeader(section)
+                            .listRowInsets(EdgeInsets())
+                            .textCase(nil)
                     }
+                    .listSectionSeparator(.hidden)
                 }
             }
-            .padding(.bottom, 8)
         }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .background(MarketTheme.canvas)
+        .environment(\.defaultMinListHeaderHeight, 0)
+        .environment(\.defaultMinListRowHeight, 0)
         .scrollDismissesKeyboard(.immediately)
         .refreshable {
-            for symbol in vm.symbols {
-                if let quote = try? await vm.service.provider.fetchQuote(symbol: symbol.id) {
-                    vm.service.seedQuote(quote)
+            await refreshAllQuotesConcurrently()
+        }
+    }
+
+    private func refreshAllQuotesConcurrently() async {
+        let symbolIDs = vm.symbols.map(\.id)
+        let provider = vm.service.provider
+        var didUpdate = false
+        for start in stride(from: 0, to: symbolIDs.count, by: 4) {
+            if Task.isCancelled { break }
+            let chunk = Array(symbolIDs[start..<min(start + 4, symbolIDs.count)])
+            let fetched: [MarketQuote] = await withTaskGroup(of: MarketQuote?.self) { group in
+                for id in chunk {
+                    group.addTask {
+                        try? await provider.fetchQuote(symbol: id)
+                    }
                 }
+                var out: [MarketQuote] = []
+                for await quote in group {
+                    if let quote { out.append(quote) }
+                }
+                return out
             }
+            for quote in fetched {
+                vm.service.seedQuote(quote)
+                didUpdate = true
+            }
+        }
+        if didUpdate {
+            vm.service.persistQuotes()
         }
     }
 
@@ -308,9 +348,6 @@ struct MarketAddSymbolSheet: View {
     @State private var searchText = ""
     @State private var tab: AddSymbolTab = .all
 
-    /// Tabs shown in the add sheet, including a combined «همه» tab so every
-    /// catalog symbol (crypto, indices, BTC pairs, forex, metals, US stocks,
-    /// Iran stocks) is reachable from one place.
     enum AddSymbolTab: String, CaseIterable, Identifiable {
         case all = "تمام"
         case crypto = "کریپتو"
@@ -334,7 +371,6 @@ struct MarketAddSymbolSheet: View {
         return q.isEmpty ? list : list.filter { $0.matches(q) }
     }
 
-    /// Allow adding a symbol that is not in the bundled catalog (typing its id).
     private var customEntry: ChartSymbolEntry? {
         let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -358,6 +394,7 @@ struct MarketAddSymbolSheet: View {
     }
 
     var body: some View {
+        let existingIDs = vm.normalizedSymbolIDSet()
         NavigationStack {
             VStack(spacing: 0) {
                 Picker("بازار", selection: $tab) {
@@ -371,55 +408,11 @@ struct MarketAddSymbolSheet: View {
 
                 List {
                     if let custom = customEntry {
-                        let exists = vm.containsSymbol(custom.id)
-                        Button {
-                            if exists { vm.removeSymbol(id: custom.id) } else { vm.addSymbol(custom.id) }
-                        } label: {
-                            HStack(spacing: 10) {
-                                WatchlistAssetLogoView(symbolID: custom.id, category: custom.category, size: 32)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(custom.ticker)
-                                        .font(.marketText(15, weight: .semibold))
-                                        .foregroundStyle(MarketTheme.text)
-                                    Text(custom.faName)
-                                        .font(.marketText(12))
-                                        .foregroundStyle(MarketTheme.secondaryText)
-                                }
-                                Spacer()
-                                Image(systemName: exists ? "checkmark.circle.fill" : "plus.circle")
-                                    .font(.title3)
-                                    .foregroundStyle(exists ? MarketTheme.bullish : MarketTheme.accent)
-                            }
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .listRowBackground(MarketTheme.canvas)
+                        entryRow(custom, exists: existingIDs.contains(MarketDataService.normalize(custom.id)))
                     }
 
                     ForEach(entries) { entry in
-                    let exists = vm.containsSymbol(entry.id)
-                    Button {
-                        if exists { vm.removeSymbol(id: entry.id) } else { vm.addSymbol(entry.id) }
-                    } label: {
-                        HStack(spacing: 10) {
-                            WatchlistAssetLogoView(symbolID: entry.id, category: entry.category, size: 32)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(entry.ticker)
-                                    .font(.marketText(15, weight: .semibold))
-                                    .foregroundStyle(MarketTheme.text)
-                                Text(entry.faName)
-                                    .font(.marketText(12))
-                                    .foregroundStyle(MarketTheme.secondaryText)
-                            }
-                            Spacer()
-                            Image(systemName: exists ? "checkmark.circle.fill" : "plus.circle")
-                                .font(.title3)
-                                .foregroundStyle(exists ? MarketTheme.bullish : MarketTheme.accent)
-                        }
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .listRowBackground(MarketTheme.canvas)
+                        entryRow(entry, exists: existingIDs.contains(MarketDataService.normalize(entry.id)))
                     }
                 }
                 .listStyle(.plain)
@@ -433,41 +426,34 @@ struct MarketAddSymbolSheet: View {
                 }
             }
         }
-        .environment(\.layoutDirection, .leftToRight)
+        .environment(\.layoutDirection, .rightToLeft)
         .preferredColorScheme(.light)
     }
-}
 
-// MARK: - Drag & Drop Reorder Delegate
-
-/// Handles live reordering within one section while a row is dragged.
-private struct WatchlistRowDropDelegate: DropDelegate {
-    let target: MarketSymbol
-    let section: MarketSectionKind
-    let vm: WatchlistViewModel
-    let signalSymbols: Set<String>
-    @Binding var draggingSymbolID: String?
-
-    func dropEntered(info: DropInfo) {
-        guard let draggingID = draggingSymbolID, draggingID != target.id else { return }
-        let sections = vm.sections(signalSymbols: signalSymbols)
-        guard let current = sections.first(where: { $0.kind == section }) else { return }
-        let items = current.items
-        guard let from = items.firstIndex(where: { $0.id == draggingID }),
-              let to = items.firstIndex(where: { $0.id == target.id }) else { return }
-        guard items[from].id != items[to].id else { return }
-        withAnimation(.easeInOut(duration: 0.16)) {
-            vm.moveInSection(section, signalSymbols: signalSymbols, from: IndexSet(integer: from), to: to > from ? to + 1 : to)
+    private func entryRow(_ entry: ChartSymbolEntry, exists: Bool) -> some View {
+        Button {
+            if exists { vm.removeSymbol(id: entry.id) } else { vm.addSymbol(entry.id) }
+        } label: {
+            HStack(spacing: 10) {
+                WatchlistAssetLogoView(symbolID: entry.id, category: entry.category, size: 32)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(entry.ticker)
+                        .font(.marketText(15, weight: .semibold))
+                        .foregroundStyle(MarketTheme.text)
+                        .environment(\.layoutDirection, .leftToRight)
+                    Text(entry.faName)
+                        .font(.marketText(12))
+                        .foregroundStyle(MarketTheme.secondaryText)
+                }
+                Spacer()
+                Image(systemName: exists ? "checkmark.circle.fill" : "plus.circle")
+                    .font(.title3)
+                    .foregroundStyle(exists ? MarketTheme.bullish : MarketTheme.accent)
+            }
+            .contentShape(Rectangle())
         }
-    }
-
-    func dropUpdated(info: DropInfo) -> DropProposal? {
-        DropProposal(operation: .move)
-    }
-
-    func performDrop(info: DropInfo) -> Bool {
-        draggingSymbolID = nil
-        return true
+        .buttonStyle(.plain)
+        .listRowBackground(MarketTheme.canvas)
     }
 }
 

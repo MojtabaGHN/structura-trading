@@ -118,7 +118,6 @@ final class WatchlistStore: ObservableObject {
     @Published var selectedCollectionID: String = "main"
     @Published var quotes: [String: CandleFeed.DailyQuoteSnapshot] = [:]
     @Published var isRefreshing = false
-    @Published var lastQuoteSync: Date?
 
     private static let collectionsStorageKey = "structura_watchlist_collections_v1"
     private static let selectedListStorageKey = "structura_watchlist_selected_id_v1"
@@ -130,13 +129,14 @@ final class WatchlistStore: ObservableObject {
             .appending(path: "watchlist_quotes_v1.json")
     }
 
-    private var refreshTask: Task<Void, Never>?
+    private var hasLoadedCachedQuotes = false
+    private var isRefreshInFlight = false
 
     init() {
         loadCollections()
-        // Read the tiny cached quote file synchronously so rows show prices
-        // the moment the app opens instead of flashing placeholders.
-        loadCachedQuotes()
+        Task { [weak self] in
+            await self?.loadCachedQuotesAsync()
+        }
     }
 
     var currentCollectionIndex: Int {
@@ -237,16 +237,22 @@ final class WatchlistStore: ObservableObject {
     }
 
     func refreshQuotes(baseURL: String, prioritySymbols: [String] = [], activeSignals: [OteSignal] = []) async {
+        guard !isRefreshInFlight else { return }
+        isRefreshInFlight = true
+        defer { isRefreshInFlight = false }
+
+        var nextQuotes = quotes
         // Seed missing prices immediately from live signal prices if no quote exists yet.
         var seededAny = false
         for sig in activeSignals where sig.price > 0 {
             let key = normalizedSymbolKey(sig.symbol)
-            if quotes[key] == nil {
-                quotes[key] = CandleFeed.DailyQuoteSnapshot(price: sig.price, change: 0, changePct: 0, updatedAt: Date())
+            if nextQuotes[key] == nil {
+                nextQuotes[key] = CandleFeed.DailyQuoteSnapshot(price: sig.price, change: 0, changePct: 0, updatedAt: Date())
                 seededAny = true
             }
         }
         if seededAny {
+            quotes = nextQuotes
             persistQuotesCache()
         }
 
@@ -266,10 +272,11 @@ final class WatchlistStore: ObservableObject {
         isRefreshing = true
         defer { isRefreshing = false }
 
+        var updatedAny = false
         // Bounded concurrency (4 at a time) keeps /api/klines fast and avoids server timeouts.
         let batchSize = 4
         for start in stride(from: 0, to: orderedIDs.count, by: batchSize) {
-            if Task.isCancelled { return }
+            if Task.isCancelled { break }
             let slice = Array(orderedIDs[start..<min(start + batchSize, orderedIDs.count)])
             let batchResults: [(String, CandleFeed.DailyQuoteSnapshot)] = await withTaskGroup(of: (String, CandleFeed.DailyQuoteSnapshot)?.self) { group in
                 for sym in slice {
@@ -286,20 +293,40 @@ final class WatchlistStore: ObservableObject {
                 }
                 return collected
             }
-            if Task.isCancelled { return }
-            if !batchResults.isEmpty {
-                for (sym, snap) in batchResults {
-                    quotes[normalizedSymbolKey(sym)] = snap
-                }
-                lastQuoteSync = Date()
+            if Task.isCancelled { break }
+            for (sym, snap) in batchResults {
+                nextQuotes[normalizedSymbolKey(sym)] = snap
+                updatedAny = true
             }
         }
-        persistQuotesCache()
+
+        // Prune quotes no longer belonging to any collection or active signal.
+        var activeKeys = Set<String>()
+        for col in collections {
+            for item in col.items {
+                activeKeys.insert(normalizedSymbolKey(item.id))
+            }
+        }
+        for sig in activeSignals {
+            activeKeys.insert(normalizedSymbolKey(sig.symbol))
+        }
+        let pruned = nextQuotes.filter { activeKeys.contains($0.key) }
+        if updatedAny || pruned.count != quotes.count {
+            quotes = pruned
+            persistQuotesCache()
+        }
+    }
+
+    func normalizedKey(for raw: String) -> String {
+        normalizedSymbolKey(raw)
     }
 
     private func normalizedSymbolKey(_ raw: String) -> String {
         let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "/", with: "")
+            .replacingOccurrences(of: "ي", with: "ی")
+            .replacingOccurrences(of: "ك", with: "ک")
+            .replacingOccurrences(of: "\u{200C}", with: "")
         return ChartSymbolCatalog.isIranStock(cleaned) ? cleaned : cleaned.uppercased()
     }
 
@@ -344,12 +371,26 @@ final class WatchlistStore: ObservableObject {
         UserDefaults.standard.set(selectedCollectionID, forKey: Self.selectedListStorageKey)
     }
 
-    private func loadCachedQuotes() {
-        guard let data = try? Data(contentsOf: Self.quoteCacheURL),
-              let decoded = try? JSONDecoder().decode([String: CandleFeed.DailyQuoteSnapshot].self, from: data),
-              !decoded.isEmpty else { return }
-        for (k, v) in decoded where quotes[k] == nil {
-            quotes[k] = v
+    private func loadCachedQuotesAsync() async {
+        guard !hasLoadedCachedQuotes else { return }
+        hasLoadedCachedQuotes = true
+        let url = Self.quoteCacheURL
+        let decoded: [String: CandleFeed.DailyQuoteSnapshot]? = await Task.detached(priority: .utility) {
+            guard let data = try? Data(contentsOf: url) else { return nil }
+            return try? JSONDecoder().decode([String: CandleFeed.DailyQuoteSnapshot].self, from: data)
+        }.value
+        guard let decoded, !decoded.isEmpty else { return }
+        var merged = quotes
+        var changed = false
+        for (k, v) in decoded {
+            let key = normalizedSymbolKey(k)
+            if merged[key] == nil {
+                merged[key] = v
+                changed = true
+            }
+        }
+        if changed {
+            quotes = merged
         }
     }
 
@@ -629,22 +670,95 @@ struct WatchlistAssetLogoView: View {
     let category: ChartMarketCategory
     var size: CGFloat = 36
 
-    private var kind: WatchlistLogoKind {
-        WatchlistLogoKind.resolve(symbolID: symbolID, category: category)
-    }
+    private static let indexBadgeStyles: [String: (text: String, bg: AnyShapeStyle)] = [
+        "TOTAL": ("T", AnyShapeStyle(LinearGradient(colors: [Color(red: 0.16, green: 0.38, blue: 1.0), Color(red: 0.10, green: 0.25, blue: 0.78)], startPoint: .topLeading, endPoint: .bottomTrailing))),
+        "TOTAL1": ("T1", AnyShapeStyle(LinearGradient(colors: [Color(red: 0.25, green: 0.44, blue: 0.96), Color(red: 0.18, green: 0.30, blue: 0.72)], startPoint: .topLeading, endPoint: .bottomTrailing))),
+        "TOTAL2": ("T2", AnyShapeStyle(LinearGradient(colors: [Color(red: 0.48, green: 0.36, blue: 0.95), Color(red: 0.32, green: 0.22, blue: 0.72)], startPoint: .topLeading, endPoint: .bottomTrailing))),
+        "TOTAL3": ("T3", AnyShapeStyle(LinearGradient(colors: [Color(red: 0.06, green: 0.65, blue: 0.91), Color(red: 0.02, green: 0.44, blue: 0.70)], startPoint: .topLeading, endPoint: .bottomTrailing))),
+        "OTHERS": ("OTH", AnyShapeStyle(LinearGradient(colors: [Color(red: 0.36, green: 0.41, blue: 0.52), Color(red: 0.20, green: 0.25, blue: 0.33)], startPoint: .topLeading, endPoint: .bottomTrailing))),
+        "XAUUSD": ("Au", AnyShapeStyle(LinearGradient(colors: [Color(red: 0.99, green: 0.80, blue: 0.28), Color(red: 0.76, green: 0.52, blue: 0.02)], startPoint: .topLeading, endPoint: .bottomTrailing))),
+        "GOLD18IRR": ("Au", AnyShapeStyle(LinearGradient(colors: [Color(red: 0.99, green: 0.80, blue: 0.28), Color(red: 0.76, green: 0.52, blue: 0.02)], startPoint: .topLeading, endPoint: .bottomTrailing))),
+        "XAGUSD": ("Ag", AnyShapeStyle(LinearGradient(colors: [Color(red: 0.82, green: 0.85, blue: 0.89), Color(red: 0.48, green: 0.52, blue: 0.58)], startPoint: .topLeading, endPoint: .bottomTrailing)))
+    ]
+
+    private static let iranStockBadgeStyles: [String: AnyShapeStyle] = [
+        "فولاد": AnyShapeStyle(LinearGradient(colors: [Color(red: 0.14, green: 0.39, blue: 0.66), Color(red: 0.08, green: 0.24, blue: 0.45)], startPoint: .topLeading, endPoint: .bottomTrailing)),
+        "فملی": AnyShapeStyle(LinearGradient(colors: [Color(red: 0.78, green: 0.39, blue: 0.14), Color(red: 0.55, green: 0.23, blue: 0.06)], startPoint: .topLeading, endPoint: .bottomTrailing)),
+        "شستا": AnyShapeStyle(LinearGradient(colors: [Color(red: 0.05, green: 0.58, blue: 0.53), Color(red: 0.04, green: 0.38, blue: 0.40)], startPoint: .topLeading, endPoint: .bottomTrailing)),
+        "فارس": AnyShapeStyle(LinearGradient(colors: [Color(red: 0.08, green: 0.52, blue: 0.70), Color(red: 0.04, green: 0.33, blue: 0.52)], startPoint: .topLeading, endPoint: .bottomTrailing)),
+        "وبملت": AnyShapeStyle(LinearGradient(colors: [Color(red: 0.76, green: 0.16, blue: 0.22), Color(red: 0.52, green: 0.08, blue: 0.13)], startPoint: .topLeading, endPoint: .bottomTrailing)),
+        "وتجارت": AnyShapeStyle(LinearGradient(colors: [Color(red: 0.15, green: 0.36, blue: 0.74), Color(red: 0.09, green: 0.21, blue: 0.50)], startPoint: .topLeading, endPoint: .bottomTrailing)),
+        "شبندر": AnyShapeStyle(LinearGradient(colors: [Color(red: 0.40, green: 0.30, blue: 0.68), Color(red: 0.26, green: 0.18, blue: 0.48)], startPoint: .topLeading, endPoint: .bottomTrailing)),
+        "شپنا": AnyShapeStyle(LinearGradient(colors: [Color(red: 0.62, green: 0.26, blue: 0.52), Color(red: 0.42, green: 0.15, blue: 0.36)], startPoint: .topLeading, endPoint: .bottomTrailing)),
+        "خودرو": AnyShapeStyle(LinearGradient(colors: [Color(red: 0.10, green: 0.46, blue: 0.80), Color(red: 0.06, green: 0.28, blue: 0.56)], startPoint: .topLeading, endPoint: .bottomTrailing)),
+        "خساپا": AnyShapeStyle(LinearGradient(colors: [Color(red: 0.84, green: 0.45, blue: 0.06), Color(red: 0.62, green: 0.28, blue: 0.02)], startPoint: .topLeading, endPoint: .bottomTrailing))
+    ]
+
+    private static let defaultIranStockStyle = AnyShapeStyle(LinearGradient(
+        colors: [Color(red: 0.06, green: 0.64, blue: 0.5), Color(red: 0.05, green: 0.45, blue: 0.56)],
+        startPoint: .topLeading, endPoint: .bottomTrailing
+    ))
 
     var body: some View {
+        let trimmed = symbolID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isIran = category == .iranStocks || ChartSymbolCatalog.isIranStock(trimmed)
+        let upperID = isIran ? "" : trimmed.replacingOccurrences(of: "/", with: "").uppercased()
+        let kind = WatchlistLogoKind.resolve(symbolID: trimmed, category: category)
+        let isBTCQuotePair = !isIran && upperID.hasSuffix("BTC") && upperID.count > 3
+
         Group {
             if case .forex(let base, let quote) = kind {
                 ForexPairLogo(base: base, quote: quote, size: size)
+            } else if let badge = Self.indexBadgeStyles[upperID] {
+                ZStack {
+                    Circle().fill(badge.bg)
+                    Text(badge.text)
+                        .font(.system(size: size * (badge.text.count >= 3 ? 0.29 : 0.38), weight: .bold))
+                        .foregroundStyle(.white)
+                        .minimumScaleFactor(0.65)
+                        .lineLimit(1)
+                }
+                .frame(width: size, height: size)
+                .clipShape(Circle())
+            } else if isIran {
+                ZStack {
+                    Circle().fill(Self.iranStockBadgeStyles[trimmed] ?? Self.defaultIranStockStyle)
+                    Text(String(trimmed.prefix(2)))
+                        .font(.system(size: size * 0.36, weight: .bold))
+                        .foregroundStyle(.white)
+                        .minimumScaleFactor(0.65)
+                        .lineLimit(1)
+                }
+                .frame(width: size, height: size)
+                .clipShape(Circle())
             } else {
                 ZStack {
                     Circle().fill(kind.backgroundStyle)
                     WatchlistLogoMark(kind: kind)
                         .frame(width: size * 0.68, height: size * 0.68)
+                        .drawingGroup()
+                    if kind == .btcDominance || kind == .usdtDominance {
+                        Text(kind == .btcDominance ? "₿" : "₮")
+                            .font(.system(size: size * 0.30, weight: .black, design: .rounded))
+                            .foregroundStyle(.white)
+                    }
                 }
                 .frame(width: size, height: size)
                 .clipShape(Circle())
+                .overlay(alignment: .bottomTrailing) {
+                    if isBTCQuotePair {
+                        ZStack {
+                            Circle()
+                                .fill(Color(red: 0.969, green: 0.576, blue: 0.102))
+                            Text("₿")
+                                .font(.system(size: size * 0.24, weight: .heavy))
+                                .foregroundStyle(.white)
+                        }
+                        .frame(width: size * 0.42, height: size * 0.42)
+                        .overlay(Circle().stroke(Color.white, lineWidth: 1.5))
+                        .offset(x: 2, y: 2)
+                    }
+                }
             }
         }
         .frame(width: size, height: size)
@@ -833,12 +947,14 @@ private struct WatchlistLogoMark: View {
                 }
                 context.stroke(arrow.applying(t), with: .color(solidWhite), style: StrokeStyle(lineWidth: 6 * s, lineCap: .round, lineJoin: .round))
             case .btcDominance, .usdtDominance, .dominance:
-                let track = Path(ellipseIn: CGRect(x: 16, y: 16, width: 68, height: 68))
-                context.stroke(track.applying(t), with: .color(solidWhite.opacity(0.3)), style: StrokeStyle(lineWidth: 12 * s))
+                let track = Path(ellipseIn: CGRect(x: 10, y: 10, width: 80, height: 80))
+                context.stroke(track.applying(t), with: .color(solidWhite.opacity(0.32)), style: StrokeStyle(lineWidth: 11 * s))
                 var arc = Path()
-                arc.addArc(center: CGPoint(x: 50, y: 50), radius: 34, startAngle: .degrees(-90), endAngle: .degrees(150), clockwise: false)
-                context.stroke(arc.applying(t), with: .color(solidWhite), style: StrokeStyle(lineWidth: 12 * s, lineCap: .round))
-                context.fill(wlCircle(50, 50, 10).applying(t), with: .color(solidWhite))
+                arc.addArc(center: CGPoint(x: 50, y: 50), radius: 40, startAngle: .degrees(-90), endAngle: .degrees(145), clockwise: false)
+                context.stroke(arc.applying(t), with: .color(solidWhite), style: StrokeStyle(lineWidth: 11 * s, lineCap: .round))
+                if kind == .dominance {
+                    context.fill(wlCircle(50, 50, 10).applying(t), with: .color(solidWhite))
+                }
             case .gold, .silver:
                 let ingotColor: Color = kind == .gold
                     ? Color(red: 1.0, green: 0.95, blue: 0.72)
@@ -928,6 +1044,7 @@ private struct ForexPairLogo: View {
         }
         .frame(width: size, height: size)
         .clipShape(Circle())
+        .drawingGroup()
     }
 }
 
@@ -1400,6 +1517,9 @@ private struct WatchlistRowView: View {
     private var primarySignal: OteSignal? { liveSignals.first }
 
     private static let posix = Locale(identifier: "en_US_POSIX")
+    private static let integerStyle = FloatingPointFormatStyle<Double>(locale: posix)
+        .grouping(.automatic)
+        .precision(.fractionLength(0))
 
     private var isMarketCapIndex: Bool {
         let u = item.id.uppercased()
@@ -1491,7 +1611,7 @@ private struct WatchlistRowView: View {
 
     private func formattedPrice(_ value: Double) -> String {
         if item.isIranStock {
-            return value.formatted(.number.locale(Self.posix).grouping(.automatic).precision(.fractionLength(0)))
+            return value.formatted(Self.integerStyle)
         }
         if isMarketCapIndex {
             // Server returns billions USD: >= 1000B shown as T (e.g. 1.790T), below as B (e.g. 824.02B)
@@ -1530,6 +1650,9 @@ private struct WatchlistSymbolDetailSheet: View {
     @AppStorage("trade_price_buffer_pct") private var priceBuffer = 0.05
 
     private static let posix = Locale(identifier: "en_US_POSIX")
+    private static let integerStyle = FloatingPointFormatStyle<Double>(locale: posix)
+        .grouping(.automatic)
+        .precision(.fractionLength(0))
 
     private let intervals: [(id: String, label: String)] = [
         ("5m", "5m"), ("15m", "15m"), ("30m", "30m"), ("4h", "4H"), ("1d", "1D")
@@ -1651,6 +1774,7 @@ private struct WatchlistSymbolDetailSheet: View {
                 return
             }
             if let cached = await SignalAnalysisService.cachedLive(baseURL: vm.cleanedBaseURL, signalID: target.id, wide: false) {
+                guard !Task.isCancelled else { return }
                 activeAnalysis = cached.signal.geometry
             } else if let fresh = try? await SignalAnalysisService.loadLive(
                 baseURL: vm.cleanedBaseURL,
@@ -1659,6 +1783,7 @@ private struct WatchlistSymbolDetailSheet: View {
                 timeframe: target.timeframe,
                 wide: false
             ) {
+                guard !Task.isCancelled else { return }
                 activeAnalysis = fresh.signal.geometry
             }
         }
@@ -1793,19 +1918,12 @@ private struct WatchlistSymbolDetailSheet: View {
     }
 
     private var periodLabel: String {
-        if item.isIranStock { return "امروز" }
-        switch effectiveInterval {
-        case "5m": return "۵ دقیقه"
-        case "15m": return "۱۵ دقیقه"
-        case "30m": return "۳۰ دقیقه"
-        case "4h": return "۴ ساعته"
-        default: return "۲۴ ساعته"
-        }
+        item.isIranStock ? "امروز" : "۲۴ ساعته"
     }
 
     private func formattedPrice(_ value: Double) -> String {
         if item.isIranStock {
-            return value.formatted(.number.locale(Self.posix).grouping(.automatic).precision(.fractionLength(0)))
+            return value.formatted(Self.integerStyle)
         }
         if isMarketCapIndex {
             return value >= 1000 ? String(format: "%.3fT", value / 1000.0) : String(format: "%.2fB", value)
@@ -1821,7 +1939,7 @@ private struct WatchlistSymbolDetailSheet: View {
         let mag = abs(value)
         let body: String
         if item.isIranStock {
-            body = mag.formatted(.number.locale(Self.posix).grouping(.automatic).precision(.fractionLength(0)))
+            body = mag.formatted(Self.integerStyle)
         } else if isMarketCapIndex {
             body = mag >= 1000 ? String(format: "%.3fT", mag / 1000.0) : String(format: "%.2fB", mag)
         } else if isDominanceIndex {
@@ -1944,7 +2062,12 @@ private struct WatchlistAddSymbolSheet: View {
         guard !trimmed.isEmpty else { return nil }
         let isPersian = ChartSymbolCatalog.isIranStock(trimmed)
         let cleaned = isPersian ? trimmed : trimmed.uppercased().replacingOccurrences(of: "/", with: "").replacingOccurrences(of: " ", with: "")
-        guard !cleaned.isEmpty, ChartSymbolCatalog.entry(for: cleaned) == nil else { return nil }
+        guard !cleaned.isEmpty else { return nil }
+        if !isPersian {
+            let valid = cleaned.allSatisfy { $0.isLetter || $0.isNumber || $0 == "." || $0 == "-" || $0 == "=" || $0 == ":" || $0 == "_" }
+            guard valid else { return nil }
+        }
+        guard ChartSymbolCatalog.entry(for: cleaned) == nil else { return nil }
         let category: ChartMarketCategory = isPersian ? .iranStocks : (selectedCategory == .iranStocks ? ChartSymbolCatalog.category(for: cleaned) : selectedCategory)
         return ChartSymbolEntry(
             id: cleaned,
@@ -1956,6 +2079,7 @@ private struct WatchlistAddSymbolSheet: View {
     }
 
     var body: some View {
+        let existingKeys = Set(store.currentItems.map { store.normalizedKey(for: $0.id) })
         NavigationStack {
             VStack(spacing: 0) {
                 Picker("بازار", selection: $selectedCategory) {
@@ -1969,7 +2093,7 @@ private struct WatchlistAddSymbolSheet: View {
 
                 List {
                     if let custom = customEntry {
-                        let exists = store.contains(symbol: custom.id)
+                        let exists = existingKeys.contains(store.normalizedKey(for: custom.id))
                         Section("افزودن نماد دلخواه") {
                             Button {
                                 store.toggleSymbol(custom)
@@ -1993,7 +2117,7 @@ private struct WatchlistAddSymbolSheet: View {
                     ForEach(sections, id: \.title) { section in
                         Section(section.title) {
                             ForEach(section.entries) { entry in
-                                let exists = store.contains(symbol: entry.id)
+                                let exists = existingKeys.contains(store.normalizedKey(for: entry.id))
                                 let hasLive = !vm.liveSignals(forSymbol: entry.id).isEmpty
                                 Button {
                                     store.toggleSymbol(entry)

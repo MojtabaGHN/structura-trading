@@ -1,4 +1,5 @@
 import SwiftUI
+import CryptoKit
 
 // All chart coordinates in this API are Unix seconds; metadata timestamps are milliseconds.
 nonisolated struct SignalAnalysisResponse: Codable {
@@ -296,14 +297,25 @@ nonisolated struct AnalysisPalette: Codable {
 }
 
 enum SignalAnalysisService {
+    private static let pathDisallowedChars = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
+    private static let slashSet = CharacterSet(charactersIn: "/")
+    private static let posixOneDecimalStyle = FloatingPointFormatStyle<Double>.number
+        .locale(Locale(identifier: "en_US_POSIX"))
+        .precision(.fractionLength(1))
+
     private actor LiveCache {
         struct Entry {
             let response: SignalAnalysisResponse
             let savedAt: Date
         }
+        struct InFlightEntry {
+            let token: UUID
+            let task: Task<SignalAnalysisResponse, Error>
+        }
         private var entries: [String: Entry] = [:]
-        private var inFlight: [String: Task<SignalAnalysisResponse, Error>] = [:]
+        private var inFlight: [String: InFlightEntry] = [:]
         private var lastPrefetch: [String: Date] = [:]
+        private var writesSincePrune = 0
 
         private static var snapshotDirectory: URL {
             URL.cachesDirectory
@@ -311,12 +323,18 @@ enum SignalAnalysisService {
                 .appending(path: "SignalAnalysisSnapshot", directoryHint: .isDirectory)
         }
 
+        /// SHA-256 hex guarantees fixed 69-byte filenames (never hits APFS 255-byte limit).
         private static func snapshotFileURL(for key: String) -> URL {
-            let safe = Data(key.utf8).base64EncodedString()
-                .replacingOccurrences(of: "/", with: "_")
-                .replacingOccurrences(of: "+", with: "-")
-                .replacingOccurrences(of: "=", with: "")
-            return snapshotDirectory.appending(path: "\(safe).json")
+            let digest = SHA256.hash(data: Data(key.utf8))
+            let hex = digest.map { String(format: "%02x", $0) }.joined()
+            return snapshotDirectory.appending(path: "\(hex).json")
+        }
+
+        private func trimEntries() {
+            while entries.count > 48,
+                  let oldest = entries.min(by: { $0.value.savedAt < $1.value.savedAt })?.key {
+                entries.removeValue(forKey: oldest)
+            }
         }
 
         func get(_ key: String) -> SignalAnalysisResponse? {
@@ -336,31 +354,33 @@ enum SignalAnalysisService {
                 return nil
             }
             entries[key] = Entry(response: decoded, savedAt: Date.distantPast)
+            trimEntries()
             return decoded
         }
 
         func set(_ key: String, response: SignalAnalysisResponse) {
             entries[key] = Entry(response: response, savedAt: Date())
-            if entries.count > 48,
-               let oldest = entries.min(by: { $0.value.savedAt < $1.value.savedAt })?.key {
-                entries.removeValue(forKey: oldest)
-            }
+            trimEntries()
             persistSnapshot(key: key, response: response)
         }
 
         private func persistSnapshot(key: String, response: SignalAnalysisResponse) {
             let dir = Self.snapshotDirectory
             let fileURL = Self.snapshotFileURL(for: key)
+            writesSincePrune += 1
+            let shouldPrune = writesSincePrune >= 10
+            if shouldPrune { writesSincePrune = 0 }
             Task.detached(priority: .utility) {
                 guard let data = try? JSONEncoder().encode(response) else { return }
                 let fm = FileManager.default
                 try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
                 try? data.write(to: fileURL, options: .atomic)
-                if let files = try? fm.contentsOfDirectory(
-                    at: dir,
-                    includingPropertiesForKeys: [.contentModificationDateKey],
-                    options: .skipsHiddenFiles
-                ), files.count > 40 {
+                if shouldPrune,
+                   let files = try? fm.contentsOfDirectory(
+                       at: dir,
+                       includingPropertiesForKeys: [.contentModificationDateKey],
+                       options: .skipsHiddenFiles
+                   ), files.count > 40 {
                     let sorted = files.sorted { lhs, rhs in
                         let lDate = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
                         let rDate = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
@@ -388,20 +408,33 @@ enum SignalAnalysisService {
 
         func task(for key: String, bypassCache: Bool, create: @escaping @Sendable () async throws -> SignalAnalysisResponse) -> Task<SignalAnalysisResponse, Error> {
             if !bypassCache, let existing = inFlight[key] {
-                return existing
+                return existing.task
             }
+            // Cancel any superseded task so an older response can never win.
+            if let previous = inFlight[key] {
+                previous.task.cancel()
+            }
+            let token = UUID()
             let created = Task {
-                defer { clearInFlight(key) }
+                defer { clearInFlight(key, token: token) }
                 let response = try await create()
-                set(key, response: response)
+                if isCurrent(key, token: token) {
+                    set(key, response: response)
+                }
                 return response
             }
-            inFlight[key] = created
+            inFlight[key] = InFlightEntry(token: token, task: created)
             return created
         }
 
-        private func clearInFlight(_ key: String) {
-            inFlight.removeValue(forKey: key)
+        private func isCurrent(_ key: String, token: UUID) -> Bool {
+            inFlight[key]?.token == token
+        }
+
+        private func clearInFlight(_ key: String, token: UUID) {
+            if inFlight[key]?.token == token {
+                inFlight.removeValue(forKey: key)
+            }
         }
     }
 
@@ -453,10 +486,10 @@ enum SignalAnalysisService {
 
     private static func fetchLiveRemote(baseURL: String, signalID: String, symbol: String, timeframe: String, wide: Bool) async throws -> SignalAnalysisResponse {
         guard var components = URLComponents(string: baseURL),
-              let encodedID = signalID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))) else {
+              let encodedID = signalID.addingPercentEncoding(withAllowedCharacters: pathDisallowedChars) else {
             throw AnalysisError.unavailable
         }
-        let prefix = components.percentEncodedPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let prefix = components.percentEncodedPath.trimmingCharacters(in: slashSet)
         components.percentEncodedPath = (prefix.isEmpty ? "" : "/" + prefix) + "/api/v1/signals/" + encodedID + "/analysis"
         components.queryItems = [URLQueryItem(name: "mode", value: "live")]
         if wide { components.queryItems?.append(URLQueryItem(name: "zoom", value: "out")) }
@@ -485,7 +518,9 @@ enum SignalAnalysisService {
                 guard (200...299).contains(http.statusCode) else { throw AnalysisError.server(http.statusCode) }
                 let result: SignalAnalysisResponse
                 do {
-                    result = try JSONDecoder().decode(SignalAnalysisResponse.self, from: data)
+                    result = try await Task.detached(priority: .userInitiated) {
+                        try JSONDecoder().decode(SignalAnalysisResponse.self, from: data)
+                    }.value
                 } catch {
                     throw AnalysisError.invalidResponse
                 }
@@ -504,10 +539,8 @@ enum SignalAnalysisService {
             } catch let urlError as URLError where urlError.code == .cancelled {
                 throw urlError
             } catch let urlError as URLError where attempt == 0 && (
-                urlError.code == .timedOut ||
                 urlError.code == .networkConnectionLost ||
-                urlError.code == .cannotConnectToHost ||
-                urlError.code == .notConnectedToInternet
+                urlError.code == .cannotConnectToHost
             ) {
                 lastError = urlError
                 continue
@@ -564,10 +597,10 @@ enum SignalAnalysisService {
             return hit
         }
         guard var components = URLComponents(string: baseURL),
-              let encodedID = signalID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))) else {
+              let encodedID = signalID.addingPercentEncoding(withAllowedCharacters: pathDisallowedChars) else {
             throw AnalysisError.unavailable
         }
-        let prefix = components.percentEncodedPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let prefix = components.percentEncodedPath.trimmingCharacters(in: slashSet)
         components.percentEncodedPath = (prefix.isEmpty ? "" : "/" + prefix) + "/api/v1/signals/" + encodedID + "/analysis"
         components.queryItems = [URLQueryItem(name: "mode", value: "auto")]
         guard let url = components.url else { throw AnalysisError.unavailable }
@@ -575,15 +608,18 @@ enum SignalAnalysisService {
         request.timeoutInterval = 15
         request.cachePolicy = .reloadIgnoringLocalCacheData
         let (data, response) = try await session.data(for: request)
+        try Task.checkCancellation()
         guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
-              let result = validatedFrozen(data, signalID: signalID) else {
+              let result = await Task.detached(priority: .userInitiated, operation: {
+                  validatedFrozen(data, signalID: signalID)
+              }).value else {
             throw AnalysisError.unavailable
         }
         await frozenCache.set(result, for: signalID)
         return result
     }
 
-    private static func validatedFrozen(_ data: Data, signalID: String) -> SignalAnalysisResponse? {
+    nonisolated private static func validatedFrozen(_ data: Data, signalID: String) -> SignalAnalysisResponse? {
         guard let result = try? JSONDecoder().decode(SignalAnalysisResponse.self, from: data),
               result.ok, result.schemaVersion == "1.0", result.timestampUnit == "unix_seconds",
               result.isFrozenSnapshot == true, result.signal.signalId == signalID,
@@ -629,8 +665,8 @@ private nonisolated func drawPill(_ context: inout GraphicsContext, _ text: Stri
         .foregroundColor(textColor))
     let measured = resolved.measure(in: CGSize(width: 400, height: 40))
     let size = CGSize(
-        width: measured.width + (compact ? 5 : 10),
-        height: measured.height + (compact ? 2 : 4)
+        width: measured.width + (compact ? 8 : 10),
+        height: measured.height + (compact ? 3.5 : 4)
     )
     var origin = CGPoint(x: point.x - size.width * anchor.x, y: point.y - size.height * anchor.y)
     if let bounds {
@@ -638,12 +674,12 @@ private nonisolated func drawPill(_ context: inout GraphicsContext, _ text: Stri
         if bounds.height > size.height { origin.y = min(max(origin.y, bounds.minY), bounds.maxY - size.height) }
     }
     let rect = CGRect(origin: origin, size: size)
-    let spacing: CGFloat = compact ? -1 : -2
+    let spacing: CGFloat = compact ? 3.5 : -2
     if occupied.contains(where: { $0.intersects(rect.insetBy(dx: spacing, dy: spacing)) }) { return }
     occupied.append(rect)
-    let path = Path(roundedRect: rect, cornerRadius: compact ? 2.5 : 4)
-    context.fill(path, with: .color(fill))
-    if let border { context.stroke(path, with: .color(border), lineWidth: compact ? 0.6 : 1) }
+    let path = Path(roundedRect: rect, cornerRadius: compact ? 3.5 : 4)
+    context.fill(path, with: .color(fill.opacity(compact ? 0.94 : 1.0)))
+    if let border { context.stroke(path, with: .color(border), lineWidth: compact ? 0.75 : 1) }
     context.draw(resolved, at: CGPoint(x: rect.midX, y: rect.midY), anchor: .center)
 }
 
@@ -666,9 +702,9 @@ nonisolated func drawSignalAnalysis(_ context: inout GraphicsContext, geometry: 
     clipped.clip(to: Path(plot))
     let serverStyle = layout.serverStyle
     let compact = !serverStyle
-    let pillSize: CGFloat = serverStyle ? 9 : 6
-    let legPillSize: CGFloat = serverStyle ? 9 : 5.5
-    let otePillSize: CGFloat = serverStyle ? 10 : 6.2
+    let pillSize: CGFloat = serverStyle ? 9 : 7.5
+    let legPillSize: CGFloat = serverStyle ? 9 : 7.0
+    let otePillSize: CGFloat = serverStyle ? 10 : 8.2
     var occupiedLabels: [CGRect] = []
 
     let palette = geometry.renderRules?.palette
@@ -686,9 +722,15 @@ nonisolated func drawSignalAnalysis(_ context: inout GraphicsContext, geometry: 
             let mid = (low + high) / 2
             if candles[mid].time < time { low = mid + 1 } else { high = mid }
         }
-        let candidates = [low - 1, low].filter { candles.indices.contains($0) }
-        guard let index = candidates.min(by: { abs(candles[$0].time - time) < abs(candles[$1].time - time) }),
-              abs(candles[index].time - time) <= intervalSeconds / 2 else { return nil }
+        let index: Int
+        if low == 0 {
+            index = 0
+        } else if low >= candles.count {
+            index = candles.count - 1
+        } else {
+            index = abs(candles[low - 1].time - time) <= abs(candles[low].time - time) ? (low - 1) : low
+        }
+        guard abs(candles[index].time - time) <= intervalSeconds / 2 else { return nil }
         return (CGFloat(Double(index) + layout.pad) + 0.5) * step
     }
 
@@ -753,8 +795,8 @@ nonisolated func drawSignalAnalysis(_ context: inout GraphicsContext, geometry: 
         guard pivot.price.isFinite, let px = x(pivot.time) else { continue }
         let isHigh = pivot.type == "high" || (pivot.type == nil && (pivot.label?.contains("H") ?? false))
         let cy = priceY(pivot.price) + (isHigh ? (serverStyle ? -7 : -4.5) : (serverStyle ? 7 : 4.5))
-        let dotR: CGFloat = serverStyle ? 2.5 : 1.75
-        let color = analysisColor(pivot.colorHex, fallback: isHigh ? .red : .green)
+        let dotR: CGFloat = serverStyle ? 2.5 : 1.6
+        let color = analysisColor(pivot.colorHex, fallback: isHigh ? .red : .green).opacity(compact ? 0.65 : 1.0)
         clipped.fill(Path(ellipseIn: CGRect(x: px - dotR, y: cy - dotR, width: dotR * 2, height: dotR * 2)), with: .color(color))
     }
 
@@ -776,6 +818,8 @@ nonisolated func drawSignalAnalysis(_ context: inout GraphicsContext, geometry: 
             clipped.stroke(line, with: .color(isHit ? tint : tint.opacity(0.75)),
                            style: StrokeStyle(lineWidth: isHit ? (serverStyle ? 2 : 1.2) : (serverStyle ? 1 : 0.75),
                                               dash: analysisDash(level.lineStyle == "dashed" ? "dashed" : nil)))
+            // On compact mobile charts, skip the middle 0.705 pill unless it is the hit level to reduce clutter.
+            if compact && level.tag == "0.705" && !isHit { continue }
             drawPill(&clipped, level.tag, at: CGPoint(x: box.right - 3, y: y), anchor: UnitPoint(x: 1, y: 0.5),
                      textColor: isHit ? .white : purpleText, fill: isHit ? tint : pillFill, border: tint.opacity(0.7),
                      size: pillSize, compact: compact, avoiding: &occupiedLabels)
@@ -868,25 +912,27 @@ nonisolated func drawSignalAnalysis(_ context: inout GraphicsContext, geometry: 
                 clipped.fill(ring, with: .color(.white))
                 clipped.stroke(ring, with: .color(color), lineWidth: serverStyle ? 2 : 1.2)
             }
-        } else {
-            drawPill(&clipped, label, at: CGPoint(x: mid, y: y - (serverStyle ? 11 : 8)), textColor: color, fill: pillFill,
+        } else if serverStyle {
+            drawPill(&clipped, label, at: CGPoint(x: mid, y: y - 11), textColor: color, fill: pillFill,
                      border: color.opacity(0.5), size: pillSize, compact: compact, within: plot, avoiding: &occupiedLabels)
         }
     }
 
-    // Wave power on each leg, hidden when the impulse/pullback callouts already show it.
+    // Wave power on each leg: shown on full server charts; hidden on compact mobile charts to avoid label clutter.
     let hasCallouts = geometry.powerCallouts?.impulse != nil || geometry.powerCallouts?.pullback != nil
     let hidesSignalLegs = geometry.renderRules?.hideWaveLegPowerWhenCalloutPresent == true && hasCallouts
-    for leg in geometry.waveLegs ?? [] {
-        guard let power = leg.power, leg.startPrice.isFinite, leg.endPrice.isFinite else { continue }
-        if hidesSignalLegs, leg.isSignalImpulse == true || leg.isSignalPullback == true { continue }
-        // Legs whose middle is outside the visible candles are skipped instead of piling up at the edge.
-        guard let midX = x((leg.startTime + leg.endTime) / 2) else { continue }
-        let color = analysisColor(leg.colorHex, fallback: .secondary)
-        drawPill(&clipped, power.formatted(.number.locale(Locale(identifier: "en_US_POSIX")).precision(.fractionLength(1))),
-                 at: CGPoint(x: midX, y: priceY((leg.startPrice + leg.endPrice) / 2)),
-                 textColor: color, fill: pillFill, border: color.opacity(0.35),
-                 size: legPillSize, compact: compact, within: plot, avoiding: &occupiedLabels)
+    if serverStyle {
+        for leg in geometry.waveLegs ?? [] {
+            guard let power = leg.power, leg.startPrice.isFinite, leg.endPrice.isFinite else { continue }
+            if hidesSignalLegs, leg.isSignalImpulse == true || leg.isSignalPullback == true { continue }
+            // Legs whose middle is outside the visible candles are skipped instead of piling up at the edge.
+            guard let midX = x((leg.startTime + leg.endTime) / 2) else { continue }
+            let color = analysisColor(leg.colorHex, fallback: .secondary)
+            drawPill(&clipped, String(format: "%.1f", power),
+                     at: CGPoint(x: midX, y: priceY((leg.startPrice + leg.endPrice) / 2)),
+                     textColor: color, fill: pillFill, border: color.opacity(0.35),
+                     size: legPillSize, compact: compact, within: plot, avoiding: &occupiedLabels)
+        }
     }
 
     // Orange ring on the live (signal) candle.
@@ -962,26 +1008,22 @@ nonisolated struct ServerTradeChartHeader {
             badge(touched, ink: color, fill: .yellow.opacity(0.13), border: .orange.opacity(0.5), minWidth: 104)
         }
         if let power = analysis?.powerComparison, let impulse = power.impulsePower, let pullback = power.pullbackPower {
-            let decimals = FloatingPointFormatStyle<Double>.number.locale(Locale(identifier: "en_US_POSIX"))
-                .precision(.fractionLength(1))
-            let ratio = power.powerRatio.map { " (\($0.formatted(decimals))x)" } ?? ""
+            let ratio = power.powerRatio.map { String(format: " (%.1fx)", $0) } ?? ""
             let grade = power.grade.map { " · \($0)" } ?? ""
-            badge("IMP \(impulse.formatted(decimals)) vs PB \(pullback.formatted(decimals))\(ratio)\(grade)",
+            badge("IMP \(String(format: "%.1f", impulse)) vs PB \(String(format: "%.1f", pullback))\(ratio)\(grade)",
                   ink: side, fill: side.opacity(0.06), border: side.opacity(0.4))
         }
 
         guard let latest = layout.slice.last else { return }
         let stamp = Self.timestampFormatter.string(from: Date(timeIntervalSince1970: latest.time))
         let price = layout.priceText(latest.close)
-        let numberFormat = FloatingPointFormatStyle<Double>.number.locale(Locale(identifier: "en_US_POSIX"))
-            .precision(.fractionLength(1))
         let retracement: String
         if let live = analysis?.liveCandle, live.time == latest.time, live.close == latest.close,
            let percentage = live.retracementPct {
-            retracement = " (\(percentage.formatted(numberFormat))%)"
+            retracement = String(format: " (%.1f%%)", percentage)
         } else if let wave = analysis?.wave, wave.extreme.price != wave.origin.price {
             let ratio = (wave.extreme.price - latest.close) / (wave.extreme.price - wave.origin.price) * 100
-            retracement = " (\(ratio.formatted(numberFormat))%)"
+            retracement = String(format: " (%.1f%%)", ratio)
         } else {
             retracement = ""
         }

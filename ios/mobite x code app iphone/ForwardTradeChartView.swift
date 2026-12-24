@@ -102,6 +102,7 @@ struct ForwardTradeChartView: View {
     @State private var frozenAnalysis: SignalAnalysisResponse?
     @State private var liveAnalysis: SignalAnalysisResponse?
     @State private var analysisLoadFinished = false
+    @State private var isChartInteracting = false
     private enum TimeFocus: Hashable {
         case live, entry, result
     }
@@ -121,7 +122,9 @@ struct ForwardTradeChartView: View {
             if let trade {
                 let dailyOnly = isIranStockTrade(trade)
                 let interval = (focus == .result && showFiveMinute && !dailyOnly) ? "5m" : supportedInterval(trade.timeframe)
-                let position = position(for: trade, interval: interval)
+                let cachedOutcome = trade.status != .open ? outcomeCandles(for: trade) : []
+                let outcomeVerified = isOutcomeVerified(trade, outcomeCandles: cachedOutcome)
+                let position = position(for: trade, interval: interval, outcomeVerified: outcomeVerified)
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
                         tradeHeader(trade)
@@ -138,10 +141,10 @@ struct ForwardTradeChartView: View {
                         Toggle(isOn: $showTradePosition) {
                             Label("ابزار سود و ریسک معامله", systemImage: "slider.horizontal.3")
                         }
-                        chart(trade: trade, interval: interval, position: position)
+                        chart(trade: trade, interval: interval, position: position, outcomeCandles: cachedOutcome)
                         if showTradePosition { tradeLevels(trade) }
                         if focus == .result, trade.status != .open {
-                            tradeResult(trade)
+                            tradeResult(trade, outcomeCandles: cachedOutcome)
                         }
                         if trade.status == .open, !serverChartUnavailable, let url = analysisURL(for: trade) {
                             DisclosureGroup("تصویر تحلیل سرور", isExpanded: $showServerChartDisclosure) {
@@ -155,12 +158,15 @@ struct ForwardTradeChartView: View {
                                 }
                             }
                         }
-                        outcomeDetails(trade)
+                        outcomeDetails(trade, outcomeVerified: outcomeVerified)
                     }
                     .padding()
                 }
-                .onChange(of: interval) {
-                    feed.reset()
+                .scrollDisabled(isChartInteracting)
+                .onChange(of: interval) { oldInterval, newInterval in
+                    if newInterval != "5m" && oldInterval != newInterval {
+                        feed.reset()
+                    }
                 }
                 .onChange(of: trade.status, initial: true) {
                     if trade.status != .open, focus == .live {
@@ -174,17 +180,29 @@ struct ForwardTradeChartView: View {
                 }
                 .refreshable {
                     await store.refresh()
-                    await loadCandles(trade, interval: interval)
+                    await loadCandles(trade, interval: interval, includeLiveAnalysis: false)
+                    if focus == .live && trade.status == .open {
+                        await loadLiveAnalysis(trade, interval: interval)
+                    }
                     if frozenAnalysis == nil { await loadAnalysis(trade: trade) }
                 }
                 .task(id: "\(tradeID)|\(baseURL)|\(trade.status.rawValue)") { await loadAnalysis(trade: trade) }
-                .task(id: "\(tradeID)|\(baseURL)|\(interval)|\(focus)|\(showWideChart)|\(scenePhase == .active)|\(trade.status)|\(trade.serverStatus ?? "")") {
+                .task(id: "\(tradeID)|\(baseURL)|\(interval)|\(focus)|\(showWideChart)|\(scenePhase == .active)|\(trade.status.rawValue)") {
+                    guard scenePhase == .active, trade.status == .open, focus == .live else { return }
+                    await loadLiveAnalysis(trade, interval: interval)
+                }
+                .task(id: "\(tradeID)|\(baseURL)|\(interval)|\(focus)|\(scenePhase == .active)|\(trade.status)|\(trade.serverStatus ?? "")") {
                     guard scenePhase == .active else { return }
-                    await loadCandles(trade, interval: interval)
+                    let chartFeed = interval == "5m" ? verificationFeed : feed
+                    if trade.status != .open, chartFeed.candles.count >= 2, !outcomeCandles(for: trade).isEmpty {
+                        return
+                    }
+                    await loadCandles(trade, interval: interval, refreshVerification: trade.status == .open || outcomeCandles(for: trade).isEmpty, includeLiveAnalysis: false)
+                    guard trade.status == .open else { return }
                     while !Task.isCancelled {
                         do { try await Task.sleep(for: .seconds(30)) }
                         catch { return }
-                        await loadCandles(trade, interval: interval, refreshVerification: trade.status == .open)
+                        await loadCandles(trade, interval: interval, refreshVerification: true, includeLiveAnalysis: focus == .live)
                     }
                 }
             } else {
@@ -278,15 +296,22 @@ struct ForwardTradeChartView: View {
             return
         }
         if let cached = await SignalAnalysisService.cachedFrozen(signalID: tradeID) {
+            guard !Task.isCancelled else { return }
             frozenAnalysis = cached
             return
         }
+        guard !Task.isCancelled else { return }
         if let fromJournal = await store.fetchFrozenAnalysis(signalID: tradeID) {
+            guard !Task.isCancelled else { return }
             await SignalAnalysisService.storeFrozenInMemory(fromJournal, signalID: tradeID)
+            guard !Task.isCancelled else { return }
             frozenAnalysis = fromJournal
             return
         }
-        frozenAnalysis = try? await SignalAnalysisService.loadFrozen(baseURL: baseURL, signalID: tradeID)
+        guard !Task.isCancelled else { return }
+        let loaded = try? await SignalAnalysisService.loadFrozen(baseURL: baseURL, signalID: tradeID)
+        guard !Task.isCancelled else { return }
+        frozenAnalysis = loaded
     }
 
     /// Frozen analysis is used only when it describes this exact trade's market and timeframe.
@@ -314,7 +339,7 @@ struct ForwardTradeChartView: View {
         .font(.caption).foregroundStyle(.secondary)
     }
 
-    private func chart(trade: ConfirmedTrade, interval: String, position: ForwardChartPosition) -> some View {
+    private func chart(trade: ConfirmedTrade, interval: String, position: ForwardChartPosition, outcomeCandles: [Candle]) -> some View {
         let time: TimeInterval? = switch focus {
         case .live: nil
         case .entry: position.entryTime
@@ -323,7 +348,7 @@ struct ForwardTradeChartView: View {
         let verificationInterval = isIranStockTrade(trade) ? "1d" : "5m"
         let chartFeed = interval == "5m" ? verificationFeed : feed
         let hasExitInFeed = position.exitTime.map { position.candleIndex(at: $0, in: chartFeed.candles) != nil } ?? false
-        let resultCandles = focus == .result && interval == verificationInterval && !hasExitInFeed ? outcomeCandles(for: trade) : []
+        let resultCandles = focus == .result && interval == verificationInterval && !hasExitInFeed ? outcomeCandles : []
         let candles = resultCandles.count >= 2 ? resultCandles : chartFeed.candles
 
         return VStack(alignment: .leading, spacing: 8) {
@@ -363,9 +388,10 @@ struct ForwardTradeChartView: View {
                         direction: trade.direction,
                         analysis: geometry
                     ),
-                    latestCandles: resultCandles.count >= 2 ? chartFeed.candles : nil
+                    latestCandles: resultCandles.count >= 2 ? chartFeed.candles : nil,
+                    onInteractionChange: { isChartInteracting = $0 }
                 )
-                .id("\(interval)|\(focus)|\(showWideChart)")
+                .id("\(interval)|\(focus)")
                 .environment(\.layoutDirection, .leftToRight)
                 .clipShape(.rect(cornerRadius: 12))
                 if signal != nil, liveSignal == nil, interval == supportedInterval(trade.timeframe) {
@@ -397,17 +423,18 @@ struct ForwardTradeChartView: View {
         }
     }
 
-    private func isOutcomeVerified(_ trade: ConfirmedTrade) -> Bool {
+    private func isOutcomeVerified(_ trade: ConfirmedTrade, outcomeCandles: [Candle]) -> Bool {
+        let duration: TimeInterval = isIranStockTrade(trade) ? 86400 : 300
         guard trade.status != .open, let time = trade.serverCandleAt?.timeIntervalSince1970,
-              let candle = outcomeCandles(for: trade).first(where: { abs($0.time - time) < 1 }),
-              time >= trade.confirmedAt.timeIntervalSince1970 else { return false }
+              let candle = outcomeCandles.first(where: { abs($0.time - time) < 1 }),
+              time + duration > trade.confirmedAt.timeIntervalSince1970 else { return false }
         let targetHit = trade.direction == "bullish" ? candle.high >= trade.takeProfit : candle.low <= trade.takeProfit
         let stopHit = trade.direction == "bullish" ? candle.low <= trade.stopLoss : candle.high >= trade.stopLoss
         guard targetHit != stopHit else { return false }
         return trade.status == .target ? targetHit : stopHit
     }
 
-    private func outcomeDetails(_ trade: ConfirmedTrade) -> some View {
+    private func outcomeDetails(_ trade: ConfirmedTrade, outcomeVerified: Bool) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("دلیل سیگنال").font(.headline)
             Text(trade.label)
@@ -428,7 +455,7 @@ struct ForwardTradeChartView: View {
             if trade.status != .open {
                 let candleKind = isIranStockTrade(trade) ? "کندل روزانه" : "کندل پنج‌دقیقه‌ای"
                 Text("نتیجه ثبت‌شده توسط سرور").font(.headline)
-                if isOutcomeVerified(trade) {
+                if outcomeVerified {
                     Text(trade.status == .target ? "\(candleKind) به سطح سود رسیده است." : "\(candleKind) به سطح ضرر رسیده است.")
                     Text("زمان دقیق برخورد در اطلاعات سرور ثبت نشده است.")
                         .font(.caption).foregroundStyle(.secondary)
@@ -484,11 +511,10 @@ struct ForwardTradeChartView: View {
         }
     }
 
-    private func tradeResult(_ trade: ConfirmedTrade) -> some View {
+    private func tradeResult(_ trade: ConfirmedTrade, outcomeCandles candles: [Candle]) -> some View {
         let dailyOnly = isIranStockTrade(trade)
         let resultInterval = dailyOnly ? "1d" : "5m"
         let activeResultFeed = dailyOnly ? feed : verificationFeed
-        let candles = outcomeCandles(for: trade)
         let result = trade.status == .target ? trade.rrRatio : -1
         return VStack(alignment: .leading, spacing: 8) {
             LabeledContent {
@@ -513,7 +539,7 @@ struct ForwardTradeChartView: View {
             }
 
             if candles.count >= 2 {
-                let plot = TradeOutcomePlot(candles: candles, position: position(for: trade, interval: resultInterval),
+                let plot = TradeOutcomePlot(candles: candles, position: position(for: trade, interval: resultInterval, outcomeVerified: isOutcomeVerified(trade, outcomeCandles: candles)),
                                             priceReference: trade.priceReference)
                 Button {
                     let renderer = ImageRenderer(content: VStack(spacing: 0) {
@@ -564,7 +590,7 @@ struct ForwardTradeChartView: View {
         return ["5m", "15m", "30m", "4h", "1d"].contains(interval) ? interval : "5m"
     }
 
-    private func position(for trade: ConfirmedTrade, interval: String) -> ForwardChartPosition {
+    private func position(for trade: ConfirmedTrade, interval: String, outcomeVerified: Bool) -> ForwardChartPosition {
         let duration: TimeInterval = switch interval {
         case "15m": 900
         case "30m": 1800
@@ -583,7 +609,7 @@ struct ForwardTradeChartView: View {
             stop: trade.stopLoss,
             target: trade.takeProfit,
             exitTime: trade.serverCandleAt?.timeIntervalSince1970,
-            exitPrice: isOutcomeVerified(trade) ? exitPrice : nil,
+            exitPrice: outcomeVerified ? exitPrice : nil,
             candleDuration: duration,
             reportedExitPrice: exitPrice,
             keepsEntryFrame: focus == .entry
@@ -610,8 +636,8 @@ struct ForwardTradeChartView: View {
         liveAnalysis = analysis
     }
 
-    private func loadCandles(_ trade: ConfirmedTrade, interval: String, refreshVerification: Bool = true) async {
-        async let analysisLoad: Void = loadLiveAnalysis(trade, interval: interval)
+    private func loadCandles(_ trade: ConfirmedTrade, interval: String, refreshVerification: Bool = true, includeLiveAnalysis: Bool = true) async {
+        async let analysisLoad: Void = includeLiveAnalysis ? loadLiveAnalysis(trade, interval: interval) : ()
         if isIranStockTrade(trade) {
             await feed.load(baseURL: baseURL, symbol: trade.symbol, interval: "1d", includeHistory: true)
         } else if interval == "5m" {

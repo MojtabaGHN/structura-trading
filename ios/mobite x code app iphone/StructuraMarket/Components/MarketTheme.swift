@@ -49,13 +49,13 @@ extension Font {
 /// Briefly flashes the background behind a price cell when its value changes.
 ///
 /// The flash color and opacity are driven by the same `token` that changes with
-/// each tick, and the fade uses a keyframe-style delayed reset so the tint is
-/// visible for ~200ms before easing out.
+/// each tick, cancelling any previous fade task so rapid ticks never fight.
 struct MarketPriceFlashModifier: ViewModifier {
     let token: Int
     let direction: Int
     @State private var visibleToken: Int = 0
     @State private var isLit = false
+    @State private var fadeTask: Task<Void, Never>?
 
     func body(content: Content) -> some View {
         content
@@ -66,11 +66,20 @@ struct MarketPriceFlashModifier: ViewModifier {
             .onChange(of: token) { _, newToken in
                 guard direction != 0, newToken != visibleToken else { return }
                 visibleToken = newToken
-                isLit = true
-                Task { @MainActor in
+                fadeTask?.cancel()
+                var instant = Transaction()
+                instant.disablesAnimations = true
+                withTransaction(instant) { isLit = true }
+                fadeTask = Task { @MainActor in
                     try? await Task.sleep(for: .milliseconds(180))
+                    guard !Task.isCancelled else { return }
                     withAnimation(.easeOut(duration: 0.35)) { isLit = false }
                 }
+            }
+            .onDisappear {
+                fadeTask?.cancel()
+                fadeTask = nil
+                isLit = false
             }
     }
 
