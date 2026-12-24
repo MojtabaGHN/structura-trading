@@ -62,7 +62,40 @@ nonisolated func chartIntervalLabel(_ interval: String) -> String {
     }
 }
 
-// MARK: - Live Candle Feed (polls /api/klines)
+// MARK: - Live Candle Feed (polls /api/klines + free direct Iran stock feeds)
+
+private actor MofidGatewayState {
+    static let shared = MofidGatewayState()
+
+    private var clockOffsetMs: Int64 = 0
+    private var tickerToISIN: [String: String] = [:]
+    private var tickersLoadedAt: Date?
+
+    func currentAcceptInfoHeader() -> String {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+        let adjustedMs = UInt64(max(0, nowMs + clockOffsetMs))
+        let scaled = adjustedMs * 4_564_567
+        return "\(scaled).3094776426"
+    }
+
+    func setClockOffset(serverEpochMs: Int64) {
+        let localMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+        clockOffsetMs = serverEpochMs - localMs
+    }
+
+    func cachedISIN(for normalizedSymbol: String) -> String? {
+        guard let loaded = tickersLoadedAt, Date().timeIntervalSince(loaded) < 3600 else {
+            return nil
+        }
+        return tickerToISIN[normalizedSymbol]
+    }
+
+    func storeTickers(_ mapping: [String: String]) {
+        guard !mapping.isEmpty else { return }
+        tickerToISIN = mapping
+        tickersLoadedAt = Date()
+    }
+}
 
 @MainActor
 final class CandleFeed: ObservableObject {
@@ -78,7 +111,7 @@ final class CandleFeed: ObservableObject {
     private static var recentCandles: [String: CachedCandles] = [:]
     private static var inFlightLoads: [String: Task<Result<[Candle], CandleLoadFailure>, Never>] = [:]
     private static var lastPrefetchAttempt: [String: Date] = [:]
-    private static let session: URLSession = {
+    nonisolated private static let session: URLSession = {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 20
         config.timeoutIntervalForResource = 35
@@ -88,13 +121,13 @@ final class CandleFeed: ObservableObject {
         return URLSession(configuration: config)
     }()
 
-    private enum CandleLoadFailure: Error {
+    nonisolated private enum CandleLoadFailure: Error {
         case message(String)
         case staleCrypto
         case cancelled
     }
 
-    private static func intervalSeconds(_ interval: String) -> TimeInterval? {
+    nonisolated private static func intervalSeconds(_ interval: String) -> TimeInterval? {
         guard let unit = interval.last, let value = Double(interval.dropLast()), value > 0 else { return nil }
         switch unit {
         case "m": return value * 60
@@ -166,7 +199,8 @@ final class CandleFeed: ObservableObject {
     }
 
     static func prefetch(baseURL: String, symbol: String, interval: String, requiresFreshCrypto: Bool = false) async {
-        guard !baseURL.isEmpty else { return }
+        let isIran = ChartSymbolCatalog.isIranStock(symbol)
+        guard isIran || !baseURL.isEmpty else { return }
         let cacheKey = "\(baseURL)|\(symbol)|\(interval)|false"
         let now = Date()
         if let lastAttempt = lastPrefetchAttempt[cacheKey], now.timeIntervalSince(lastAttempt) < 25 {
@@ -193,6 +227,412 @@ final class CandleFeed: ObservableObject {
         }
     }
 
+    nonisolated private static func decodeAndValidateCandles(
+        data: Data,
+        statusCode: Int,
+        symbol: String,
+        interval: String,
+        requiresFreshCrypto: Bool
+    ) -> Result<[Candle], CandleLoadFailure> {
+        let decoded = try? JSONDecoder().decode(KlinesResponse.self, from: data)
+        guard (200...299).contains(statusCode) else {
+            if let serverError = decoded?.error, !serverError.isEmpty {
+                let lower = serverError.lowercased()
+                if lower.contains("brsapi") {
+                    return .failure(.message("دریافت دادهٔ بورس ایران از سرور با خطای دسترسی سرویس BrsApi متوقف شد (\(serverError)). اشتراک یا کلید BrsApi در سرور AI Studio باید بررسی شود."))
+                }
+                return .failure(.message("دریافت کندل‌ها ناموفق بود (HTTP \(statusCode)): \(serverError)"))
+            }
+            return .failure(.message("دریافت کندل‌ها ناموفق بود (HTTP \(statusCode))."))
+        }
+        guard let decoded else {
+            return .failure(.message("خطا در خواندن پاسخ کندل‌های سرور."))
+        }
+        if let err = decoded.error {
+            let lower = err.lowercased()
+            if lower.contains("brsapi") {
+                return .failure(.message("دریافت دادهٔ بورس ایران از سرور با خطای دسترسی سرویس BrsApi متوقف شد (\(err)). اشتراک یا کلید BrsApi در سرور AI Studio باید بررسی شود."))
+            }
+            return .failure(.message("سرور کندل‌ها را برنگرداند: \(err)"))
+        }
+        guard (decoded.symbol == nil || decoded.symbol?.uppercased() == symbol.uppercased()),
+              (decoded.interval == nil || decoded.interval == interval) else {
+            return .failure(.message("نماد یا تایم‌فریم دادهٔ سرور با چارت مطابقت ندارد."))
+        }
+        guard let list = decoded.candles, !list.isEmpty else {
+            return .failure(.message("داده‌ای برای این نماد/تایم‌فریم نیست."))
+        }
+        let sorted = zip(list, list.dropFirst()).allSatisfy { $0.time <= $1.time }
+            ? list : list.sorted { $0.time < $1.time }
+        if requiresFreshCrypto, let last = sorted.last,
+           let duration = intervalSeconds(interval),
+           Date().timeIntervalSince1970 - last.time > max(duration * 2, 300) {
+            return .failure(.staleCrypto)
+        }
+        return .success(sorted)
+    }
+
+    nonisolated private static let knownIranStockISINs: [String: String] = [
+        "فولاد": "IRO1FOLD0001",
+        "فملی": "IRO1MSMI0001",
+        "شستا": "IRO1TAMN0001",
+        "فارس": "IRO1PKLJ0001",
+        "شبندر": "IRO1PNBA0001",
+        "شپنا": "IRO1PNES0001",
+        "وبملت": "IRO1BMLT0001",
+        "وتجارت": "IRO1BTEJ0001",
+        "خودرو": "IRO1IKCO0001",
+        "خساپا": "IRO1SIPA0001"
+    ]
+
+    nonisolated private static let browserUserAgent =
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+
+    nonisolated private struct MofidHistoryResponse: Decodable {
+        let s: String?
+        let t: [Double]?
+        let o: [Double]?
+        let h: [Double]?
+        let l: [Double]?
+        let c: [Double]?
+        let v: [Double]?
+    }
+
+    nonisolated private struct MofidTickerRow: Decodable {
+        let i: String?
+        let s: String?
+        let t: String?
+    }
+
+    nonisolated private struct MofidTickersWrapper: Decodable {
+        let data: [MofidTickerRow]?
+    }
+
+    nonisolated private struct TsetmcSearchWrapper: Decodable {
+        let instrumentSearch: [TsetmcSearchRow]?
+    }
+
+    nonisolated private struct TsetmcSearchRow: Decodable {
+        let insCode: String?
+        let lVal18AFC: String?
+
+        enum CodingKeys: String, CodingKey {
+            case insCode, lVal18AFC
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            lVal18AFC = try? c.decode(String.self, forKey: .lVal18AFC)
+            if let s = try? c.decode(String.self, forKey: .insCode) {
+                insCode = s
+            } else if let n = try? c.decode(Int64.self, forKey: .insCode) {
+                insCode = String(n)
+            } else {
+                insCode = nil
+            }
+        }
+    }
+
+    nonisolated private struct TsetmcDailyWrapper: Decodable {
+        let closingPriceDaily: [TsetmcDailyRow]?
+    }
+
+    nonisolated private struct TsetmcDailyRow: Decodable {
+        let dEven: Int?
+        let priceFirst: Double?
+        let priceMax: Double?
+        let priceMin: Double?
+        let pDrCotVal: Double?
+        let pClosing: Double?
+        let qTotTran5J: Double?
+    }
+
+    nonisolated private static func normalizeIranSymbol(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        for prefix in ["TSE:", "IR:", "TSE_", "tse:", "ir:", "tse_"] {
+            if s.hasPrefix(prefix) {
+                s = String(s.dropFirst(prefix.count))
+                break
+            }
+        }
+        return s
+            .replacingOccurrences(of: "ي", with: "ی")
+            .replacingOccurrences(of: "ك", with: "ک")
+            .replacingOccurrences(of: "\u{200C}", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    nonisolated private static func mofidResolution(for interval: String) -> String {
+        switch interval.lowercased() {
+        case "5m": return "5"
+        case "15m": return "15"
+        case "30m": return "30"
+        case "1h": return "60"
+        case "1w": return "1W"
+        default: return "1D"
+        }
+    }
+
+    nonisolated private static func resolveIranISIN(for rawSymbol: String) async -> String? {
+        let clean = normalizeIranSymbol(rawSymbol)
+        guard !clean.isEmpty else { return nil }
+        if clean.hasPrefix("IR"), clean.count >= 10, clean.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) {
+            return clean.uppercased()
+        }
+        if let known = knownIranStockISINs[clean] {
+            return known
+        }
+        if let cached = await MofidGatewayState.shared.cachedISIN(for: clean) {
+            return cached
+        }
+        guard let url = URL(string: "https://bv.emofid.com/gateway/stockTickers") else { return nil }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 12
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        req.setValue(browserUserAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue("https://bv.emofid.com/market", forHTTPHeaderField: "Referer")
+        req.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
+        req.setValue(await MofidGatewayState.shared.currentAcceptInfoHeader(), forHTTPHeaderField: "accept-info")
+
+        guard let (data, resp) = try? await session.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              (200...299).contains(http.statusCode) else {
+            return nil
+        }
+        let rows: [MofidTickerRow]? = await Task.detached(priority: .userInitiated) {
+            if let direct = try? JSONDecoder().decode([MofidTickerRow].self, from: data) {
+                return direct
+            }
+            return (try? JSONDecoder().decode(MofidTickersWrapper.self, from: data))?.data
+        }.value
+        guard let rows, !rows.isEmpty else { return nil }
+
+        let preferredOrder: [String: Int] = [
+            "CommonStock": 0,
+            "IndexOverall": 1,
+            "etfstock": 2,
+            "etfgold": 2,
+            "LeveragedEtf": 2,
+            "etffixedincome": 3,
+            "Right": 4
+        ]
+        var bestBySymbol: [String: (rank: Int, isin: String)] = [:]
+        for row in rows {
+            guard let isin = row.i, !isin.isEmpty,
+                  let sym = row.s else { continue }
+            let key = normalizeIranSymbol(sym)
+            guard !key.isEmpty else { continue }
+            let rank = preferredOrder[row.t ?? ""] ?? 5
+            if let existing = bestBySymbol[key], existing.rank <= rank { continue }
+            bestBySymbol[key] = (rank, isin)
+        }
+        let mapping = bestBySymbol.mapValues(\.isin)
+        await MofidGatewayState.shared.storeTickers(mapping)
+        return mapping[clean]
+    }
+
+    nonisolated private static func fetchIranCandlesFromMofid(
+        symbol: String,
+        interval: String,
+        limitCount: Int
+    ) async -> [Candle]? {
+        guard let isin = await resolveIranISIN(for: symbol) else { return nil }
+        let resolution = mofidResolution(for: interval)
+        let lookbackDays: Int
+        switch resolution {
+        case "1D":
+            lookbackDays = limitCount <= 150 ? 280 : (limitCount <= 550 ? 1050 : 2900)
+        case "1W":
+            lookbackDays = limitCount <= 150 ? 1200 : 3650
+        default:
+            lookbackDays = max(14, min(90, limitCount / 4))
+        }
+        let toSec = Int64(Date().timeIntervalSince1970)
+        let fromSec = toSec - Int64(lookbackDays) * 86_400
+
+        var comps = URLComponents(string: "https://bv.emofid.com/gateway/quotes/history")
+        comps?.queryItems = [
+            URLQueryItem(name: "symbol", value: isin),
+            URLQueryItem(name: "resolution", value: resolution),
+            URLQueryItem(name: "from_time", value: String(fromSec)),
+            URLQueryItem(name: "to_time", value: String(toSec)),
+            URLQueryItem(name: "adjusted", value: "true")
+        ]
+        guard let url = comps?.url else { return nil }
+
+        for attempt in 0..<2 {
+            if Task.isCancelled { return nil }
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 12
+            req.cachePolicy = .reloadIgnoringLocalCacheData
+            req.setValue(browserUserAgent, forHTTPHeaderField: "User-Agent")
+            req.setValue("https://bv.emofid.com/market", forHTTPHeaderField: "Referer")
+            req.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
+            req.setValue(await MofidGatewayState.shared.currentAcceptInfoHeader(), forHTTPHeaderField: "accept-info")
+
+            guard let (data, resp) = try? await session.data(for: req),
+                  let http = resp as? HTTPURLResponse else {
+                return nil
+            }
+            if http.statusCode == 401 && attempt == 0 {
+                if let epochURL = URL(string: "https://bv.emofid.com/gateway/epoch") {
+                    var epochReq = URLRequest(url: epochURL)
+                    epochReq.timeoutInterval = 8
+                    epochReq.setValue(browserUserAgent, forHTTPHeaderField: "User-Agent")
+                    epochReq.setValue("https://bv.emofid.com/market", forHTTPHeaderField: "Referer")
+                    if let (epochData, epochResp) = try? await session.data(for: epochReq),
+                       let epochHTTP = epochResp as? HTTPURLResponse,
+                       (200...299).contains(epochHTTP.statusCode),
+                       let raw = String(data: epochData, encoding: .utf8)?
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                            .replacingOccurrences(of: "\"", with: ""),
+                       let serverMs = Int64(raw) {
+                        await MofidGatewayState.shared.setClockOffset(serverEpochMs: serverMs)
+                        continue
+                    }
+                }
+                return nil
+            }
+            guard (200...299).contains(http.statusCode) else { return nil }
+
+            let parsed: [Candle]? = await Task.detached(priority: .userInitiated) {
+                guard let decoded = try? JSONDecoder().decode(MofidHistoryResponse.self, from: data),
+                      decoded.s == "ok",
+                      let ts = decoded.t, let os = decoded.o, let hs = decoded.h, let ls = decoded.l, let cs = decoded.c else {
+                    return nil
+                }
+                let vs = decoded.v
+                let count = min(ts.count, os.count, hs.count, ls.count, cs.count)
+                var out: [Candle] = []
+                out.reserveCapacity(count)
+                for idx in 0..<count {
+                    let t = ts[idx]
+                    let o = os[idx]
+                    let h = hs[idx]
+                    let l = ls[idx]
+                    let c = cs[idx]
+                    guard t.isFinite, o.isFinite, h.isFinite, l.isFinite, c.isFinite,
+                          o > 0, h > 0, l > 0, c > 0 else { continue }
+                    let vol = (vs != nil && idx < vs!.count && vs![idx].isFinite && vs![idx] >= 0) ? vs![idx] : nil
+                    out.append(Candle(time: t, open: o, high: max(h, o, c), low: min(l, o, c), close: c, volume: vol))
+                }
+                guard !out.isEmpty else { return nil }
+                out.sort { $0.time < $1.time }
+                return out.count > limitCount ? Array(out.suffix(limitCount)) : out
+            }.value
+            if let parsed, !parsed.isEmpty {
+                return parsed
+            }
+            return nil
+        }
+        return nil
+    }
+
+    nonisolated private static func tehranOpenTimestamp(dEven: Int) -> Double? {
+        let year = dEven / 10_000
+        let month = (dEven / 100) % 100
+        let day = dEven % 100
+        guard year >= 1990, (1...12).contains(month), (1...31).contains(day) else { return nil }
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 12_600) ?? .current
+        var comps = DateComponents()
+        comps.year = year
+        comps.month = month
+        comps.day = day
+        comps.hour = 9
+        comps.minute = 0
+        comps.second = 0
+        return cal.date(from: comps)?.timeIntervalSince1970
+    }
+
+    nonisolated private static func fetchIranCandlesFromTSETMC(
+        symbol: String,
+        limitCount: Int
+    ) async -> [Candle]? {
+        let clean = normalizeIranSymbol(symbol)
+        guard !clean.isEmpty,
+              let encoded = clean.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+              let searchURL = URL(string: "https://cdn.tsetmc.com/api/Instrument/GetInstrumentSearch/\(encoded)") else {
+            return nil
+        }
+        var searchReq = URLRequest(url: searchURL)
+        searchReq.timeoutInterval = 8
+        searchReq.cachePolicy = .reloadIgnoringLocalCacheData
+        searchReq.setValue(browserUserAgent, forHTTPHeaderField: "User-Agent")
+        searchReq.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
+
+        guard let (searchData, searchResp) = try? await session.data(for: searchReq),
+              let searchHTTP = searchResp as? HTTPURLResponse,
+              (200...299).contains(searchHTTP.statusCode) else {
+            return nil
+        }
+        let insCode: String? = await Task.detached(priority: .userInitiated) {
+            let rows = (try? JSONDecoder().decode(TsetmcSearchWrapper.self, from: searchData))?.instrumentSearch ?? []
+            if let exact = rows.first(where: {
+                guard let name = $0.lVal18AFC else { return false }
+                return normalizeIranSymbol(name) == clean
+            }) {
+                return exact.insCode
+            }
+            return rows.first?.insCode
+        }.value
+        guard let insCode, !insCode.isEmpty,
+              let histURL = URL(string: "https://cdn.tsetmc.com/api/ClosingPrice/GetClosingPriceDailyList/\(insCode)/0") else {
+            return nil
+        }
+
+        var histReq = URLRequest(url: histURL)
+        histReq.timeoutInterval = 10
+        histReq.cachePolicy = .reloadIgnoringLocalCacheData
+        histReq.setValue(browserUserAgent, forHTTPHeaderField: "User-Agent")
+        histReq.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
+
+        guard let (histData, histResp) = try? await session.data(for: histReq),
+              let histHTTP = histResp as? HTTPURLResponse,
+              (200...299).contains(histHTTP.statusCode) else {
+            return nil
+        }
+        return await Task.detached(priority: .userInitiated) {
+            guard let rows = (try? JSONDecoder().decode(TsetmcDailyWrapper.self, from: histData))?.closingPriceDaily else {
+                return nil
+            }
+            var out: [Candle] = []
+            out.reserveCapacity(rows.count)
+            for row in rows {
+                guard let dEven = row.dEven,
+                      let ts = tehranOpenTimestamp(dEven: dEven),
+                      let rawClose = row.pDrCotVal ?? row.pClosing,
+                      rawClose.isFinite, rawClose > 0 else { continue }
+                let rawOpen = (row.priceFirst ?? rawClose) > 0 ? (row.priceFirst ?? rawClose) : rawClose
+                let rawHigh = max(row.priceMax ?? rawClose, rawOpen, rawClose)
+                let rawLow = min((row.priceMin ?? rawClose) > 0 ? (row.priceMin ?? rawClose) : rawClose, rawOpen, rawClose)
+                let vol = (row.qTotTran5J ?? -1) >= 0 ? row.qTotTran5J : nil
+                out.append(Candle(time: ts, open: rawOpen, high: rawHigh, low: rawLow, close: rawClose, volume: vol))
+            }
+            guard !out.isEmpty else { return nil }
+            out.sort { $0.time < $1.time }
+            return out.count > limitCount ? Array(out.suffix(limitCount)) : out
+        }.value
+    }
+
+    nonisolated private static func fetchIranStockCandlesDirectly(
+        symbol: String,
+        interval: String,
+        limitCount: Int
+    ) async -> [Candle]? {
+        if let mofidCandles = await fetchIranCandlesFromMofid(symbol: symbol, interval: interval, limitCount: limitCount),
+           !mofidCandles.isEmpty {
+            return mofidCandles
+        }
+        if Task.isCancelled { return nil }
+        if interval == "1d",
+           let tsetmcCandles = await fetchIranCandlesFromTSETMC(symbol: symbol, limitCount: limitCount),
+           !tsetmcCandles.isEmpty {
+            return tsetmcCandles
+        }
+        return nil
+    }
+
     private static func fetchSharedCandles(
         baseURL: String,
         symbol: String,
@@ -204,7 +644,22 @@ final class CandleFeed: ObservableObject {
         if let existingTask = inFlightLoads[cacheKey] {
             return await existingTask.value
         }
+        let isIran = ChartSymbolCatalog.isIranStock(symbol)
+        let limitCount = Int(requestLimit) ?? 500
         let task = Task<Result<[Candle], CandleLoadFailure>, Never> {
+            if isIran {
+                if let direct = await Self.fetchIranStockCandlesDirectly(
+                    symbol: symbol,
+                    interval: interval,
+                    limitCount: limitCount
+                ), !direct.isEmpty {
+                    return .success(direct)
+                }
+                if Task.isCancelled { return .failure(.cancelled) }
+                if baseURL.isEmpty {
+                    return .failure(.message("دریافت مستقیم کندل‌های بورس ایران از منبع رایگان (مفید / TSETMC) ناموفق بود."))
+                }
+            }
             guard var comps = URLComponents(string: baseURL + "/api/klines") else {
                 return .failure(.message("آدرس سرور معتبر نیست."))
             }
@@ -238,28 +693,16 @@ final class CandleFeed: ObservableObject {
                         lastError = URLError(.badServerResponse)
                         continue
                     }
-                    guard (200...299).contains(http.statusCode) else {
-                        return .failure(.message("دریافت کندل‌ها ناموفق بود (HTTP \(http.statusCode))."))
-                    }
-                    let decoded = try JSONDecoder().decode(KlinesResponse.self, from: data)
-                    if let err = decoded.error {
-                        return .failure(.message("سرور کندل‌ها را برنگرداند: \(err)"))
-                    }
-                    guard (decoded.symbol == nil || decoded.symbol?.uppercased() == symbol.uppercased()),
-                          (decoded.interval == nil || decoded.interval == interval) else {
-                        return .failure(.message("نماد یا تایم‌فریم دادهٔ سرور با چارت مطابقت ندارد."))
-                    }
-                    guard let list = decoded.candles, !list.isEmpty else {
-                        return .failure(.message("داده‌ای برای این نماد/تایم‌فریم نیست."))
-                    }
-                    let sorted = zip(list, list.dropFirst()).allSatisfy { $0.time <= $1.time }
-                        ? list : list.sorted { $0.time < $1.time }
-                    if requiresFreshCrypto, let last = sorted.last,
-                       let duration = Self.intervalSeconds(interval),
-                       Date().timeIntervalSince1970 - last.time > max(duration * 2, 300) {
-                        return .failure(.staleCrypto)
-                    }
-                    return .success(sorted)
+                    let statusCode = http.statusCode
+                    return await Task.detached(priority: .userInitiated) {
+                        Self.decodeAndValidateCandles(
+                            data: data,
+                            statusCode: statusCode,
+                            symbol: symbol,
+                            interval: interval,
+                            requiresFreshCrypto: requiresFreshCrypto
+                        )
+                    }.value
                 } catch let urlError as URLError where urlError.code == .cancelled {
                     return .failure(.cancelled)
                 } catch let urlError as URLError where attempt == 0 && (
@@ -302,7 +745,7 @@ final class CandleFeed: ObservableObject {
     }
 
     func load(baseURL: String, symbol: String, interval: String, includeHistory: Bool = false, requiresFreshCrypto: Bool = false) async {
-        guard !baseURL.isEmpty else {
+        guard ChartSymbolCatalog.isIranStock(symbol) || !baseURL.isEmpty else {
             errorMessage = "آدرس سرور معتبر نیست."
             return
         }
@@ -350,6 +793,51 @@ final class CandleFeed: ObservableObject {
         case .failure(.cancelled):
             return
         }
+    }
+
+    struct DailyQuoteSnapshot: Codable, Hashable {
+        let price: Double
+        let change: Double
+        let changePct: Double
+        let updatedAt: Date
+    }
+
+    static func fetchDailyQuote(baseURL: String, symbol: String) async -> DailyQuoteSnapshot? {
+        let cacheKey = "\(baseURL)|\(symbol)|1d|false"
+        if let mem = recentCandles[cacheKey],
+           Date().timeIntervalSince(mem.savedAt) < 8,
+           let last = mem.candles.last {
+            let prev = mem.candles.count >= 2 ? mem.candles[mem.candles.count - 2].close : last.open
+            let change = last.close - prev
+            let pct = prev != 0 ? (change / prev) * 100 : 0
+            return DailyQuoteSnapshot(price: last.close, change: change, changePct: pct, updatedAt: mem.savedAt)
+        }
+
+        let isIran = ChartSymbolCatalog.isIranStock(symbol)
+        if isIran, let direct = await fetchIranStockCandlesDirectly(symbol: symbol, interval: "1d", limitCount: 10),
+           let last = direct.last {
+            let prev = direct.count >= 2 ? direct[direct.count - 2].close : last.open
+            let change = last.close - prev
+            let pct = prev != 0 ? (change / prev) * 100 : 0
+            return DailyQuoteSnapshot(price: last.close, change: change, changePct: pct, updatedAt: Date())
+        }
+
+        guard !baseURL.isEmpty else { return nil }
+        let result = await fetchSharedCandles(
+            baseURL: baseURL,
+            symbol: symbol,
+            interval: "1d",
+            requestLimit: "2",
+            cacheKey: "quote|\(baseURL)|\(symbol)",
+            requiresFreshCrypto: false
+        )
+        if case .success(let candles) = result, let last = candles.last {
+            let prev = candles.count >= 2 ? candles[candles.count - 2].close : last.open
+            let change = last.close - prev
+            let pct = prev != 0 ? (change / prev) * 100 : 0
+            return DailyQuoteSnapshot(price: last.close, change: change, changePct: pct, updatedAt: Date())
+        }
+        return nil
     }
 }
 
@@ -500,8 +988,8 @@ private nonisolated struct CandleChartFrame {
             scale = 1
             origin = .zero
             self.size = size
-            axisWidth = 64
-            axisHeight = 20
+            axisWidth = 58
+            axisHeight = 18
         }
     }
 
@@ -525,12 +1013,28 @@ private nonisolated func drawCandleChart(_ ctx: inout GraphicsContext, frame: Ca
     let plot = CGRect(x: 0, y: 0, width: max(1, size.width - axisW), height: max(1, size.height - axisH))
     let span = layout.hi - layout.lo
     guard span > 0 else { return }
-    let mono = serverStyle ? ServerChartFonts.mono(10.5) : Font.system(size: 9, design: .monospaced)
+    let mono = serverStyle ? ServerChartFonts.mono(10.5) : Font.system(size: 7.5, design: .monospaced)
     let axisText = serverStyle ? ServerChartStyle.axis : ChartPalette.text
-    let tickCount = serverStyle ? 7 : 8
+    let tickCount = serverStyle ? 7 : 7
 
     func yPos(_ price: Double) -> CGFloat {
         plot.height * CGFloat(1 - (price - layout.lo) / span)
+    }
+
+    var reservedAxisYs: [CGFloat] = []
+    if !serverStyle {
+        if (serverStyle || layout.position == nil || layout.analysis != nil),
+           layout.lastPrice >= layout.lo, layout.lastPrice <= layout.hi {
+            reservedAxisYs.append(yPos(layout.lastPrice))
+        }
+        if let zone = layout.analysis?.oteZone {
+            for price in [zone.fib618, zone.fib786] where price.isFinite {
+                reservedAxisYs.append(yPos(price))
+            }
+        }
+        if let pos = layout.position {
+            reservedAxisYs.append(contentsOf: [pos.entry, pos.stop, pos.target].map(yPos))
+        }
     }
 
     ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(serverStyle ? .white : ChartPalette.background))
@@ -543,9 +1047,10 @@ private nonisolated func drawCandleChart(_ ctx: inout GraphicsContext, frame: Ca
         line.move(to: CGPoint(x: 0, y: y))
         line.addLine(to: CGPoint(x: plot.width, y: y))
         ctx.stroke(line, with: .color(grid), lineWidth: serverStyle ? 1 : 0.5)
+        if !serverStyle, reservedAxisYs.contains(where: { abs($0 - y) < 11 }) { continue }
         ctx.draw(
             Text(layout.priceText(price)).font(mono).foregroundColor(axisText),
-            at: CGPoint(x: plot.width + 6, y: y),
+            at: CGPoint(x: plot.width + 5, y: y),
             anchor: .leading
         )
     }
@@ -561,16 +1066,17 @@ private nonisolated func drawCandleChart(_ ctx: inout GraphicsContext, frame: Ca
         ctx.stroke(line, with: .color(grid.opacity(0.6)), lineWidth: serverStyle ? 1 : 0.5)
     }
     if layout.analysis == nil, let o = layout.overlay {
+        let overlayFont = serverStyle ? mono : Font.system(size: 7, weight: .semibold, design: .monospaced)
         if let zl = o.zoneLow, let zh = o.zoneHigh, zh >= zl {
             let top = min(max(yPos(zh), 0), plot.height)
             let bottom = min(max(yPos(zl), 0), plot.height)
             if bottom - top > 0.5 {
                 let rect = CGRect(x: 0, y: top, width: plot.width, height: bottom - top)
                 let tint = o.isBuy ? ChartPalette.up : ChartPalette.down
-                ctx.fill(Path(rect), with: .color(tint.opacity(0.16)))
+                ctx.fill(Path(rect), with: .color(tint.opacity(0.14)))
                 ctx.draw(
-                    Text("OTE").font(mono).foregroundColor(tint),
-                    at: CGPoint(x: 6, y: top + 8),
+                    Text("OTE").font(overlayFont).foregroundColor(tint),
+                    at: CGPoint(x: 6, y: top + 7),
                     anchor: .leading
                 )
             }
@@ -585,11 +1091,11 @@ private nonisolated func drawCandleChart(_ ctx: inout GraphicsContext, frame: Ca
             ctx.stroke(
                 line,
                 with: .color(ChartPalette.fib.opacity(0.85)),
-                style: StrokeStyle(lineWidth: 1, dash: [4, 3])
+                style: StrokeStyle(lineWidth: 0.85, dash: [4, 3])
             )
             ctx.draw(
-                Text(name).font(mono).foregroundColor(ChartPalette.fib),
-                at: CGPoint(x: plot.width - 4, y: y - 6),
+                Text(name).font(overlayFont).foregroundColor(ChartPalette.fib),
+                at: CGPoint(x: plot.width - 4, y: y - 5),
                 anchor: .trailing
             )
         }
@@ -649,12 +1155,14 @@ private nonisolated func drawCandleChart(_ ctx: inout GraphicsContext, frame: Ca
         line.move(to: CGPoint(x: 0, y: y))
         line.addLine(to: CGPoint(x: plot.width, y: y))
         ctx.stroke(line, with: .color(tint.opacity(0.8)), style: StrokeStyle(lineWidth: 0.8, dash: [2, 3]))
-        let tagY = serverStyle ? min(max(y, 11), plot.height - 11) : y
-        let tag = CGRect(x: plot.width + (serverStyle ? 1 : 0), y: tagY - (serverStyle ? 11 : 8),
-                         width: axisW - (serverStyle ? 4 : 0), height: serverStyle ? 22 : 16)
-        ctx.fill(Path(roundedRect: tag, cornerRadius: serverStyle ? 3 : 0), with: .color(tint))
+        let tagY = serverStyle ? min(max(y, 11), plot.height - 11) : min(max(y, 7), plot.height - 7)
+        let tagH: CGFloat = serverStyle ? 22 : 13
+        let tag = CGRect(x: plot.width + (serverStyle ? 1 : 0), y: tagY - tagH / 2,
+                         width: axisW - (serverStyle ? 4 : 1), height: tagH)
+        ctx.fill(Path(roundedRect: tag, cornerRadius: serverStyle ? 3 : 2), with: .color(tint))
         ctx.draw(
-            Text(layout.priceText(layout.lastPrice)).font(serverStyle ? ServerChartFonts.mono(10.5, bold: true) : mono.bold())
+            Text(layout.priceText(layout.lastPrice))
+                .font(serverStyle ? ServerChartFonts.mono(10.5, bold: true) : Font.system(size: 7.5, weight: .bold, design: .monospaced))
                 .foregroundColor(.white),
             at: CGPoint(x: serverStyle ? tag.minX + 7 : tag.midX, y: tagY),
             anchor: serverStyle ? .leading : .center
@@ -748,9 +1256,10 @@ private nonisolated func drawForwardPosition(
     }
 
     func drawMarker(x: CGFloat, y: CGFloat, color: Color) {
-        let dot = Path(ellipseIn: CGRect(x: x - 4, y: y - 4, width: 8, height: 8))
+        let r: CGFloat = layout.serverStyle ? 4 : 2.5
+        let dot = Path(ellipseIn: CGRect(x: x - r, y: y - r, width: r * 2, height: r * 2))
         plotContext.fill(dot, with: .color(color))
-        plotContext.stroke(dot, with: .color(ChartPalette.background), lineWidth: 1.5)
+        plotContext.stroke(dot, with: .color(ChartPalette.background), lineWidth: layout.serverStyle ? 1.5 : 1)
     }
 
     if let entryX { drawMarker(x: entryX, y: entryY, color: .blue) }
@@ -760,11 +1269,14 @@ private nonisolated func drawForwardPosition(
 
     // Labels on the lines plus price tags on the axis, so entry, stop and target are identifiable.
     let isLong = position.target > position.entry
-    let font = layout.serverStyle ? ServerChartFonts.mono(11, bold: true) : Font.system(size: 9, weight: .bold, design: .monospaced)
+    let font = layout.serverStyle ? ServerChartFonts.mono(11, bold: true) : Font.system(size: 6.5, weight: .bold, design: .monospaced)
+    let entryName = layout.serverStyle
+        ? (isLong ? "LONG ▲ ENTRY" : "SHORT ▼ ENTRY")
+        : (isLong ? "LONG ▲" : "SHORT ▼")
     let labels: [(price: Double, color: Color, name: String, above: Bool)] = [
         (position.target, ChartPalette.up, "TP", isLong),
         (position.stop, ChartPalette.down, "SL", !isLong),
-        (position.entry, .blue, isLong ? "LONG ▲ ENTRY" : "SHORT ▼ ENTRY", true)
+        (position.entry, .blue, entryName, true)
     ]
     for item in labels {
         let y = priceY(item.price)
@@ -776,25 +1288,26 @@ private nonisolated func drawForwardPosition(
                     .font(layout.serverStyle ? ServerChartFonts.mono(14, bold: true) : font)
                     .foregroundColor(.white))
                 let badgeSize = badgeText.measure(in: CGSize(width: 140, height: 25))
-                let width = badgeSize.width + 12
-                let height = badgeSize.height + 6
+                let width = badgeSize.width + (layout.serverStyle ? 12 : 6)
+                let height = badgeSize.height + (layout.serverStyle ? 6 : 3)
                 let badgeX = max(plot.minX, min(right - width, plot.maxX - width))
                 let badgeY = min(max(y - height / 2, plot.minY), plot.maxY - height)
                 let badge = CGRect(x: badgeX, y: badgeY, width: width, height: height)
-                plotContext.fill(Path(roundedRect: badge, cornerRadius: 4), with: .color(item.color))
+                plotContext.fill(Path(roundedRect: badge, cornerRadius: layout.serverStyle ? 4 : 2.5), with: .color(item.color))
                 plotContext.draw(badgeText, at: CGPoint(x: badge.midX, y: badge.midY))
             } else {
-                let x = min(max(left, plot.minX) + 6, plot.maxX - (layout.serverStyle ? 115 : 75))
+                let x = min(max(left, plot.minX) + (layout.serverStyle ? 6 : 4), plot.maxX - (layout.serverStyle ? 115 : 52))
                 plotContext.draw(Text(item.name).font(font).foregroundColor(item.color),
-                                 at: CGPoint(x: max(plot.minX, x), y: y + (item.above ? -7 : 7)), anchor: .leading)
+                                 at: CGPoint(x: max(plot.minX, x), y: y + (item.above ? (layout.serverStyle ? -7 : -5) : (layout.serverStyle ? 7 : 5))), anchor: .leading)
             }
         }
         // Position labels stay on the plot so the original price tags remain unobstructed.
         if layout.serverStyle { continue }
-        let tag = CGRect(x: plot.maxX, y: y - 8, width: axisWidth, height: 16)
-        context.fill(Path(tag), with: .color(item.color))
-        context.draw(Text(chartFormatPrice(item.price)).font(.system(size: 9, design: .monospaced)).foregroundColor(.white),
-                     at: CGPoint(x: plot.maxX + axisWidth / 2, y: y), anchor: .center)
+        let tagY = min(max(y, 6.5), plot.height - 6.5)
+        let tag = CGRect(x: plot.maxX + 1, y: tagY - 6, width: axisWidth - 2, height: 12)
+        context.fill(Path(roundedRect: tag, cornerRadius: 2), with: .color(item.color))
+        context.draw(Text(chartFormatPrice(item.price)).font(.system(size: 7.2, weight: .semibold, design: .monospaced)).foregroundColor(.white),
+                     at: CGPoint(x: tag.midX, y: tagY), anchor: .center)
     }
 }
 
@@ -861,13 +1374,13 @@ struct CandleChartCanvas: View {
     @State private var selectedTool: DrawingTool = .pan
     @State private var firstAnchor: DrawingAnchor?
     private var trailingSlots: Int {
-        guard serverStyle else { return 15 }
+        guard serverStyle else { return 18 }
         if initialVisibleBars != nil { return 14 }
         if wideServerViewport, analysis?.viewport?.zoom != "out" { return 24 }
         return min(50, max(0, analysis?.viewport?.rightPadBars ?? 14))
     }
 
-    @State private var visibleCount: Double = 70
+    @State private var visibleCount: Double = 100
     @State private var pinchBase: Double?
     @State private var scrollBack: Double = 0
     @State private var dragBase: Double?
@@ -1080,11 +1593,11 @@ struct CandleChartCanvas: View {
                     .padding(6)
                     .allowsHitTesting(false)
                 } else if !serverStyle {
-                    zoomControls.padding(8)
+                    zoomControls.padding(5)
                 }
             }
             .overlay(alignment: .bottomLeading) {
-                if !serverStyle { drawingControls.padding(8) }
+                if !serverStyle { drawingControls.padding(5) }
             }
             .onAppear {
                 loadDrawings()
@@ -1166,7 +1679,7 @@ struct CandleChartCanvas: View {
     }
 
     private var zoomControls: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: serverStyle ? 6 : 4) {
             zoomButton(crosshairEnabled ? "scope" : "plus", title: "نشانگر قیمت (Crosshair)", active: crosshairEnabled) {
                 crosshairEnabled.toggle()
                 if !crosshairEnabled { crosshairLocation = nil }
@@ -1250,8 +1763,11 @@ struct CandleChartCanvas: View {
         isBrowsingTime = false
         viewportAdjusted = false
         let viewport = framesAnalysisViewport ? analysis?.viewport : nil
-        let usualCount = initialVisibleBars ?? viewport?.visibleBarCount ?? (serverStyle ? 105 : 70)
-        let count = wideServerViewport && viewport?.zoom != "out" ? max(220, usualCount * 2) : usualCount
+        let usualCount = initialVisibleBars ?? viewport?.visibleBarCount ?? 105
+        var count = wideServerViewport && viewport?.zoom != "out" ? max(220, usualCount * 2) : usualCount
+        if !serverStyle && analysis != nil {
+            count = max(count, 100)
+        }
         visibleCount = Double(min(1500, max(15, count)))
         priceScale = 1
         priceOffset = 0
@@ -1273,7 +1789,7 @@ struct CandleChartCanvas: View {
     private var futureLimit: Double { min(max(visibleCount, 15), 400) * 0.5 }
 
     private var drawingControls: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: serverStyle ? 8 : 6) {
             Menu {
                 ForEach(DrawingTool.allCases, id: \.self) { tool in
                     Button(String(localized: tool.title)) { selectedTool = tool }
@@ -1292,10 +1808,11 @@ struct CandleChartCanvas: View {
                 .labelStyle(.iconOnly)
             }
         }
-        .font(.caption)
+        .font(serverStyle ? .caption : .caption2)
         .foregroundStyle(.white)
-        .padding(8)
-        .background(.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 8))
+        .padding(.horizontal, serverStyle ? 8 : 6)
+        .padding(.vertical, serverStyle ? 8 : 4)
+        .background(.black.opacity(serverStyle ? 0.75 : 0.65), in: RoundedRectangle(cornerRadius: serverStyle ? 8 : 6))
         .environment(\.layoutDirection, .rightToLeft)
     }
 
@@ -1411,10 +1928,10 @@ struct CandleChartCanvas: View {
     private func zoomButton(_ icon: String, title: LocalizedStringKey, active: Bool = false, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: icon)
-                .font(.system(size: 13, weight: .semibold))
+                .font(.system(size: serverStyle ? 13 : 11, weight: .semibold))
                 .foregroundStyle(active ? Color.white : .primary)
-                .frame(width: 30, height: 28)
-                .background(active ? Color.accentColor : Color.primary.opacity(0.12), in: RoundedRectangle(cornerRadius: 7))
+                .frame(width: serverStyle ? 30 : 26, height: serverStyle ? 28 : 24)
+                .background(active ? Color.accentColor : Color.primary.opacity(0.12), in: RoundedRectangle(cornerRadius: serverStyle ? 7 : 5))
         }
         .buttonStyle(.plain)
         .accessibilityLabel(title)
@@ -1617,7 +2134,7 @@ struct LiveChartPanel: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if signal == nil && customServerHeader == nil { header }
+            if (signal == nil || !usesServerStyle) && customServerHeader == nil { header }
             ZStack {
                 ChartPalette.background
                 if feed.candles.count >= 2 {
@@ -1645,6 +2162,7 @@ struct LiveChartPanel: View {
                         Button("تلاش دوباره") { retryCount += 1 }
                             .buttonStyle(.bordered)
                     }
+                    .environment(\.layoutDirection, .rightToLeft)
                 } else {
                     ProgressView("در حال دریافت چارت...")
                         .tint(.primary)
@@ -1683,7 +2201,8 @@ struct LiveChartPanel: View {
                 let crypto = signal?.category == "crypto" || signal?.category == "crypto_btc"
                     || (signal?.category == nil && (symbol.hasSuffix("USDT") || symbol.hasSuffix("BTC")))
                 await feed.load(baseURL: baseURL, symbol: symbol, interval: interval, requiresFreshCrypto: crypto)
-                try? await Task.sleep(for: .seconds(5))
+                let sleepSeconds: Int = (feed.errorMessage != nil && feed.candles.isEmpty) ? 20 : 5
+                try? await Task.sleep(for: .seconds(sleepSeconds))
             }
         }
     }
@@ -1694,7 +2213,7 @@ struct LiveChartPanel: View {
                 Circle()
                     .fill(feed.errorMessage == nil && !feed.candles.isEmpty ? Color.green : Color.orange)
                     .frame(width: 7, height: 7)
-                Text("\(symbol) · \(chartIntervalLabel(interval))")
+                Text("\(ChartSymbolCatalog.displayTicker(for: symbol)) · \(chartIntervalLabel(interval))")
                     .font(.system(.caption, design: .monospaced).bold())
                 Spacer()
                 if let last = feed.candles.last {
@@ -1796,192 +2315,1487 @@ private struct ServerLiveChart: View {
     }
 }
 
+// MARK: - Chart Symbol Catalog
+
+nonisolated enum ChartMarketCategory: String, CaseIterable, Identifiable, Hashable {
+    case crypto
+    case forex
+    case iranStocks
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .crypto: return "کریپتو"
+        case .forex: return "فارکس و طلا"
+        case .iranStocks: return "بورس ایران"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .crypto: return "bitcoinsign.circle"
+        case .forex: return "globe"
+        case .iranStocks: return "building.columns"
+        }
+    }
+}
+
+nonisolated struct ChartSymbolEntry: Identifiable, Hashable {
+    let id: String
+    let ticker: String
+    let name: String
+    let faName: String
+    let category: ChartMarketCategory
+
+    var isIranStock: Bool { category == .iranStocks }
+
+    func matches(_ query: String) -> Bool {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        let normalizedQuery = trimmed.replacingOccurrences(of: "/", with: "").replacingOccurrences(of: " ", with: "")
+        let normalizedID = id.replacingOccurrences(of: "/", with: "").replacingOccurrences(of: " ", with: "")
+        return id.localizedCaseInsensitiveContains(trimmed)
+            || ticker.localizedCaseInsensitiveContains(trimmed)
+            || normalizedID.localizedCaseInsensitiveContains(normalizedQuery)
+            || name.localizedCaseInsensitiveContains(trimmed)
+            || faName.localizedCaseInsensitiveContains(trimmed)
+    }
+}
+
+nonisolated enum ChartSymbolCatalog {
+    static let cryptoUSDTSymbols: [ChartSymbolEntry] = [
+        ChartSymbolEntry(id: "BTCUSDT", ticker: "BTC/USDT", name: "Bitcoin", faName: "بیت‌کوین", category: .crypto),
+        ChartSymbolEntry(id: "ETHUSDT", ticker: "ETH/USDT", name: "Ethereum", faName: "اتریوم", category: .crypto),
+        ChartSymbolEntry(id: "BNBUSDT", ticker: "BNB/USDT", name: "BNB", faName: "بایننس کوین", category: .crypto),
+        ChartSymbolEntry(id: "XRPUSDT", ticker: "XRP/USDT", name: "XRP", faName: "ریپل", category: .crypto),
+        ChartSymbolEntry(id: "SOLUSDT", ticker: "SOL/USDT", name: "Solana", faName: "سولانا", category: .crypto),
+        ChartSymbolEntry(id: "TRXUSDT", ticker: "TRX/USDT", name: "TRON", faName: "ترون", category: .crypto),
+        ChartSymbolEntry(id: "DOGEUSDT", ticker: "DOGE/USDT", name: "Dogecoin", faName: "دوج‌کوین", category: .crypto),
+        ChartSymbolEntry(id: "ADAUSDT", ticker: "ADA/USDT", name: "Cardano", faName: "کاردانو", category: .crypto),
+        ChartSymbolEntry(id: "BCHUSDT", ticker: "BCH/USDT", name: "Bitcoin Cash", faName: "بیت‌کوین کش", category: .crypto),
+        ChartSymbolEntry(id: "LINKUSDT", ticker: "LINK/USDT", name: "Chainlink", faName: "چین‌لینک", category: .crypto),
+        ChartSymbolEntry(id: "AVAXUSDT", ticker: "AVAX/USDT", name: "Avalanche", faName: "آوالانچ", category: .crypto),
+        ChartSymbolEntry(id: "XLMUSDT", ticker: "XLM/USDT", name: "Stellar", faName: "استلار", category: .crypto),
+        ChartSymbolEntry(id: "SUIUSDT", ticker: "SUI/USDT", name: "Sui", faName: "سویی", category: .crypto),
+        ChartSymbolEntry(id: "HBARUSDT", ticker: "HBAR/USDT", name: "Hedera", faName: "هدرا", category: .crypto),
+        ChartSymbolEntry(id: "LTCUSDT", ticker: "LTC/USDT", name: "Litecoin", faName: "لایت‌کوین", category: .crypto),
+        ChartSymbolEntry(id: "SHIBUSDT", ticker: "SHIB/USDT", name: "Shiba Inu", faName: "شیبا اینو", category: .crypto),
+        ChartSymbolEntry(id: "DOTUSDT", ticker: "DOT/USDT", name: "Polkadot", faName: "پولکادات", category: .crypto),
+        ChartSymbolEntry(id: "UNIUSDT", ticker: "UNI/USDT", name: "Uniswap", faName: "یونی‌سواپ", category: .crypto),
+        ChartSymbolEntry(id: "AAVEUSDT", ticker: "AAVE/USDT", name: "Aave", faName: "آوه", category: .crypto),
+        ChartSymbolEntry(id: "PEPEUSDT", ticker: "PEPE/USDT", name: "Pepe", faName: "پپه", category: .crypto),
+        ChartSymbolEntry(id: "NEARUSDT", ticker: "NEAR/USDT", name: "NEAR Protocol", faName: "نیر پروتکل", category: .crypto),
+        ChartSymbolEntry(id: "APTUSDT", ticker: "APT/USDT", name: "Aptos", faName: "آپتوس", category: .crypto),
+        ChartSymbolEntry(id: "ICPUSDT", ticker: "ICP/USDT", name: "Internet Computer", faName: "اینترنت کامپیوتر", category: .crypto),
+        ChartSymbolEntry(id: "ETCUSDT", ticker: "ETC/USDT", name: "Ethereum Classic", faName: "اتریوم کلاسیک", category: .crypto),
+        ChartSymbolEntry(id: "POLUSDT", ticker: "POL/USDT", name: "Polygon", faName: "پالیگان", category: .crypto),
+        ChartSymbolEntry(id: "RENDERUSDT", ticker: "RENDER/USDT", name: "Render", faName: "رندر", category: .crypto),
+        ChartSymbolEntry(id: "TAOUSDT", ticker: "TAO/USDT", name: "Bittensor", faName: "بیت‌تنسور", category: .crypto),
+        ChartSymbolEntry(id: "FETUSDT", ticker: "FET/USDT", name: "ASI Alliance", faName: "فچ‌ای‌آی", category: .crypto),
+        ChartSymbolEntry(id: "ARBUSDT", ticker: "ARB/USDT", name: "Arbitrum", faName: "آربیتروم", category: .crypto),
+        ChartSymbolEntry(id: "OPUSDT", ticker: "OP/USDT", name: "Optimism", faName: "آپتیمیزم", category: .crypto),
+        ChartSymbolEntry(id: "ATOMUSDT", ticker: "ATOM/USDT", name: "Cosmos", faName: "کازماس", category: .crypto),
+        ChartSymbolEntry(id: "FILUSDT", ticker: "FIL/USDT", name: "Filecoin", faName: "فایل‌کوین", category: .crypto),
+        ChartSymbolEntry(id: "ALGOUSDT", ticker: "ALGO/USDT", name: "Algorand", faName: "الگورند", category: .crypto),
+        ChartSymbolEntry(id: "VETUSDT", ticker: "VET/USDT", name: "VeChain", faName: "وی‌چین", category: .crypto),
+        ChartSymbolEntry(id: "INJUSDT", ticker: "INJ/USDT", name: "Injective", faName: "اینجکتیو", category: .crypto),
+        ChartSymbolEntry(id: "STXUSDT", ticker: "STX/USDT", name: "Stacks", faName: "استکس", category: .crypto),
+        ChartSymbolEntry(id: "IMXUSDT", ticker: "IMX/USDT", name: "Immutable", faName: "ایمیوتبل", category: .crypto),
+        ChartSymbolEntry(id: "WLDUSDT", ticker: "WLD/USDT", name: "Worldcoin", faName: "ورلدکوین", category: .crypto),
+        ChartSymbolEntry(id: "GRTUSDT", ticker: "GRT/USDT", name: "The Graph", faName: "د گراف", category: .crypto),
+        ChartSymbolEntry(id: "TIAUSDT", ticker: "TIA/USDT", name: "Celestia", faName: "سلستیا", category: .crypto),
+        ChartSymbolEntry(id: "SEIUSDT", ticker: "SEI/USDT", name: "Sei", faName: "سی", category: .crypto),
+        ChartSymbolEntry(id: "RUNEUSDT", ticker: "RUNE/USDT", name: "THORChain", faName: "تورچین", category: .crypto),
+        ChartSymbolEntry(id: "THETAUSDT", ticker: "THETA/USDT", name: "Theta Network", faName: "تتا", category: .crypto),
+        ChartSymbolEntry(id: "BONKUSDT", ticker: "BONK/USDT", name: "Bonk", faName: "بونک", category: .crypto),
+        ChartSymbolEntry(id: "FLOKIUSDT", ticker: "FLOKI/USDT", name: "Floki", faName: "فلوکی", category: .crypto),
+        ChartSymbolEntry(id: "WIFUSDT", ticker: "WIF/USDT", name: "dogwifhat", faName: "ویف", category: .crypto),
+        ChartSymbolEntry(id: "LDOUSDT", ticker: "LDO/USDT", name: "Lido DAO", faName: "لیدو دائو", category: .crypto),
+        ChartSymbolEntry(id: "PENDLEUSDT", ticker: "PENDLE/USDT", name: "Pendle", faName: "پندل", category: .crypto),
+        ChartSymbolEntry(id: "MKRUSDT", ticker: "MKR/USDT", name: "Maker", faName: "میکر", category: .crypto)
+    ]
+
+    static let indexSymbols: [ChartSymbolEntry] = [
+        ChartSymbolEntry(id: "BTC.D", ticker: "BTC.D", name: "Bitcoin Dominance", faName: "دامیننس بیت‌کوین", category: .crypto),
+        ChartSymbolEntry(id: "USDT.D", ticker: "USDT.D", name: "Tether Dominance", faName: "دامیننس تتر", category: .crypto),
+        ChartSymbolEntry(id: "TOTAL", ticker: "TOTAL", name: "Total Crypto Cap", faName: "توتال · کل کریپتو", category: .crypto),
+        ChartSymbolEntry(id: "TOTAL1", ticker: "TOTAL1", name: "Total ex-Stables", faName: "توتال ۱ · بدون استیبل", category: .crypto),
+        ChartSymbolEntry(id: "TOTAL2", ticker: "TOTAL2", name: "Total ex-BTC", faName: "توتال ۲ · بدون بیت‌کوین", category: .crypto),
+        ChartSymbolEntry(id: "TOTAL3", ticker: "TOTAL3", name: "Total ex-BTC & ETH", faName: "توتال ۳ · آلت‌ها", category: .crypto),
+        ChartSymbolEntry(id: "OTHERS", ticker: "OTHERS", name: "Market Cap ex-Top 10", faName: "آدرز · بدون ۱۰ برتر", category: .crypto)
+    ]
+
+    static let cryptoBTCSymbols: [ChartSymbolEntry] = cryptoUSDTSymbols
+        .filter { $0.id != "BTCUSDT" }
+        .map { item in
+            let base = String(item.id.dropLast(4))
+            return ChartSymbolEntry(
+                id: "\(base)BTC",
+                ticker: "\(base)/BTC",
+                name: "\(item.name) / BTC",
+                faName: "\(item.faName) (جفت BTC)",
+                category: .crypto
+            )
+        }
+
+    static let forexSymbols: [ChartSymbolEntry] = [
+        ChartSymbolEntry(id: "XAUUSD", ticker: "XAU/USD", name: "Gold / US Dollar", faName: "طلا / دلار", category: .forex),
+        ChartSymbolEntry(id: "GOLD18IRR", ticker: "GOLD18/IRR", name: "Iran 18K Gold Gram", faName: "گرم طلای ۱۸ عیار", category: .forex),
+        ChartSymbolEntry(id: "XAGUSD", ticker: "XAG/USD", name: "Silver / US Dollar", faName: "نقره / دلار", category: .forex),
+        ChartSymbolEntry(id: "DXY", ticker: "DXY", name: "US Dollar Index", faName: "شاخص دلار آمریکا", category: .forex),
+        ChartSymbolEntry(id: "EURUSD", ticker: "EUR/USD", name: "Euro / US Dollar", faName: "یورو / دلار", category: .forex),
+        ChartSymbolEntry(id: "GBPUSD", ticker: "GBP/USD", name: "Pound / US Dollar", faName: "پوند / دلار", category: .forex),
+        ChartSymbolEntry(id: "USDJPY", ticker: "USD/JPY", name: "US Dollar / Yen", faName: "دلار / ین ژاپن", category: .forex),
+        ChartSymbolEntry(id: "USDCHF", ticker: "USD/CHF", name: "US Dollar / Franc", faName: "دلار / فرانک سوئیس", category: .forex),
+        ChartSymbolEntry(id: "USDCAD", ticker: "USD/CAD", name: "US Dollar / CAD", faName: "دلار / دلار کانادا", category: .forex),
+        ChartSymbolEntry(id: "AUDUSD", ticker: "AUD/USD", name: "AUD / US Dollar", faName: "دلار استرالیا / دلار", category: .forex),
+        ChartSymbolEntry(id: "NZDUSD", ticker: "NZD/USD", name: "NZD / US Dollar", faName: "دلار نیوزیلند / دلار", category: .forex),
+        ChartSymbolEntry(id: "EURGBP", ticker: "EUR/GBP", name: "Euro / Pound", faName: "یورو / پوند", category: .forex),
+        ChartSymbolEntry(id: "EURJPY", ticker: "EUR/JPY", name: "Euro / Yen", faName: "یورو / ین ژاپن", category: .forex),
+        ChartSymbolEntry(id: "GBPJPY", ticker: "GBP/JPY", name: "Pound / Yen", faName: "پوند / ین ژاپن", category: .forex),
+        ChartSymbolEntry(id: "EURCHF", ticker: "EUR/CHF", name: "Euro / Franc", faName: "یورو / فرانک سوئیس", category: .forex),
+        ChartSymbolEntry(id: "AUDJPY", ticker: "AUD/JPY", name: "AUD / Yen", faName: "دلار استرالیا / ین", category: .forex),
+        ChartSymbolEntry(id: "CADJPY", ticker: "CAD/JPY", name: "CAD / Yen", faName: "دلار کانادا / ین", category: .forex),
+        ChartSymbolEntry(id: "EURAUD", ticker: "EUR/AUD", name: "Euro / AUD", faName: "یورو / دلار استرالیا", category: .forex)
+    ]
+
+    static let usStockSymbols: [ChartSymbolEntry] = [
+        ChartSymbolEntry(id: "NVDA", ticker: "NVDA", name: "NVIDIA", faName: "سهام انویدیا", category: .forex),
+        ChartSymbolEntry(id: "AAPL", ticker: "AAPL", name: "Apple", faName: "سهام اپل", category: .forex),
+        ChartSymbolEntry(id: "TSLA", ticker: "TSLA", name: "Tesla", faName: "سهام تسلا", category: .forex),
+        ChartSymbolEntry(id: "MSFT", ticker: "MSFT", name: "Microsoft", faName: "سهام مایکروسافت", category: .forex),
+        ChartSymbolEntry(id: "AMZN", ticker: "AMZN", name: "Amazon", faName: "سهام آمازون", category: .forex),
+        ChartSymbolEntry(id: "GOOGL", ticker: "GOOGL", name: "Alphabet", faName: "سهام گوگل", category: .forex),
+        ChartSymbolEntry(id: "META", ticker: "META", name: "Meta Platforms", faName: "سهام متا", category: .forex),
+        ChartSymbolEntry(id: "AMD", ticker: "AMD", name: "AMD", faName: "سهام ای‌ام‌دی", category: .forex),
+        ChartSymbolEntry(id: "SPX", ticker: "S&P 500", name: "S&P 500 Index", faName: "شاخص S&P 500", category: .forex),
+        ChartSymbolEntry(id: "NDX", ticker: "NASDAQ 100", name: "Nasdaq 100 Index", faName: "شاخص نزدک ۱۰۰", category: .forex)
+    ]
+
+    static let iranStockSymbols: [ChartSymbolEntry] = [
+        ChartSymbolEntry(id: "فولاد", ticker: "فولاد", name: "Mobarakeh Steel", faName: "فولاد مبارکه اصفهان", category: .iranStocks),
+        ChartSymbolEntry(id: "فملی", ticker: "فملی", name: "National Copper", faName: "ملی صنایع مس ایران", category: .iranStocks),
+        ChartSymbolEntry(id: "شستا", ticker: "شستا", name: "Shasta", faName: "سرمایه‌گذاری تأمین اجتماعی", category: .iranStocks),
+        ChartSymbolEntry(id: "فارس", ticker: "فارس", name: "Persian Gulf Petro", faName: "هلدینگ خلیج فارس", category: .iranStocks),
+        ChartSymbolEntry(id: "شبندر", ticker: "شبندر", name: "Bandar Abbas Oil", faName: "پالایش نفت بندرعباس", category: .iranStocks),
+        ChartSymbolEntry(id: "شپنا", ticker: "شپنا", name: "Isfahan Oil", faName: "پالایش نفت اصفهان", category: .iranStocks),
+        ChartSymbolEntry(id: "وبملت", ticker: "وبملت", name: "Bank Mellat", faName: "بانک ملت", category: .iranStocks),
+        ChartSymbolEntry(id: "وتجارت", ticker: "وتجارت", name: "Bank Tejarat", faName: "بانک تجارت", category: .iranStocks),
+        ChartSymbolEntry(id: "خودرو", ticker: "خودرو", name: "Iran Khodro", faName: "ایران خودرو", category: .iranStocks),
+        ChartSymbolEntry(id: "خساپا", ticker: "خساپا", name: "SAIPA", faName: "سایپا", category: .iranStocks)
+    ]
+
+    static let cryptoAllSymbols: [ChartSymbolEntry] = cryptoUSDTSymbols + indexSymbols + cryptoBTCSymbols
+    static let forexAllSymbols: [ChartSymbolEntry] = forexSymbols + usStockSymbols
+
+    static let allSymbols: [ChartSymbolEntry] =
+        cryptoAllSymbols + forexAllSymbols + iranStockSymbols
+
+    private static let byID: [String: ChartSymbolEntry] = Dictionary(
+        uniqueKeysWithValues: allSymbols.map { ($0.id.uppercased(), $0) }
+    )
+
+    static func entries(for category: ChartMarketCategory) -> [ChartSymbolEntry] {
+        switch category {
+        case .crypto: return cryptoAllSymbols
+        case .forex: return forexAllSymbols
+        case .iranStocks: return iranStockSymbols
+        }
+    }
+
+    static func entry(for symbol: String) -> ChartSymbolEntry? {
+        let key = symbol.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "/", with: "")
+            .uppercased()
+        return byID[key]
+    }
+
+    static func displayTicker(for symbol: String) -> String {
+        if let known = entry(for: symbol) { return known.ticker }
+        let upper = symbol.uppercased()
+        if upper.hasSuffix("USDT"), upper.count > 4 {
+            return "\(upper.dropLast(4))/USDT"
+        }
+        if upper.hasSuffix("BTC"), upper.count > 3 {
+            return "\(upper.dropLast(3))/BTC"
+        }
+        return symbol
+    }
+
+    static func category(for symbol: String) -> ChartMarketCategory {
+        if let known = entry(for: symbol) { return known.category }
+        if isIranStock(symbol) { return .iranStocks }
+        let upper = symbol.uppercased()
+        if upper.hasSuffix("BTC") || upper.hasSuffix("USDT") || upper.hasSuffix("USDC")
+            || upper.contains("TOTAL") || upper.hasSuffix(".D") || upper == "OTHERS" {
+            return .crypto
+        }
+        if upper.contains("USD") || upper.contains("EUR") || upper.contains("GBP")
+            || upper.contains("JPY") || upper.contains("CHF") || upper.contains("CAD")
+            || upper.contains("AUD") || upper.contains("NZD") || upper.contains("XAU")
+            || upper.contains("XAG") || upper == "DXY" || upper == "SPX" || upper == "NDX" {
+            return .forex
+        }
+        return .crypto
+    }
+
+    static func isIranStock(_ symbol: String) -> Bool {
+        if entry(for: symbol)?.category == .iranStocks { return true }
+        let upper = symbol.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if upper.hasPrefix("TSE:") || upper.hasPrefix("IR:") || upper.hasPrefix("TSE_") { return true }
+        return symbol.unicodeScalars.contains { (0x0600...0x06FF).contains($0.value) }
+    }
+
+    static func pairedSymbol(for symbol: String) -> String? {
+        let upper = symbol.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "/", with: "")
+            .uppercased()
+        if upper == "BTCUSDT" { return "USDT.D" }
+        if upper == "USDT.D" { return "BTCUSDT" }
+        if upper.hasSuffix("USDT"), upper.count > 4 {
+            let base = String(upper.dropLast(4))
+            guard base != "BTC" else { return nil }
+            return "\(base)BTC"
+        }
+        if upper.hasSuffix("BTC"), upper.count > 3 {
+            let base = String(upper.dropLast(3))
+            guard !base.isEmpty else { return nil }
+            return "\(base)USDT"
+        }
+        return nil
+    }
+}
+
 private struct NativeChartsView: View {
     @ObservedObject var vm: SignalsViewModel
     @ObservedObject var tradeStore: TradeStore
     var isActive = true
 
+    @Environment(\.scenePhase) private var scenePhase
     @State private var symbol: String = "BTCUSDT"
     @State private var interval: String = "1d"
-    @State private var customSymbol: String = ""
+    @State private var lastNonIranInterval: String = "1d"
     @State private var selectedSignalID: String?
-    @AppStorage("chart_watchlist") private var watchlistData = "BTCUSDT,ETHUSDT,SOLUSDT,BNBUSDT,XRPUSDT,XAUUSD,EURUSD,GBPUSD,AAPL,NVDA,TSLA"
-    @State private var showWatchlist = true
-    @State private var editingWatchlist = false
-
-    private let intervals: [(id: String, label: String)] = [
-        ("5m", "5m"), ("15m", "15m"), ("30m", "30m"), ("4h", "4H"), ("1d", "1D")
-    ]
-    private let iranStockSymbols: [String] = [
-        "فولاد", "فملی", "شستا", "فارس", "شبندر",
-        "شپنا", "وبملت", "وتجارت", "خودرو", "خساپا"
-    ]
-    private var symbolOptions: [String] {
-        watchlistData.split(separator: ",").map(String.init)
-    }
-
-    private func displayName(_ sym: String) -> String {
-        vm.signals.first(where: { $0.symbol == sym })?.ticker ?? sym
-    }
+    @State private var selectedCategory: ChartMarketCategory = .crypto
+    @State private var hasManualSymbolSelection = false
+    @AppStorage("chart_show_quick_strip") private var showQuickStrip = true
+    @State private var showSymbolPicker = false
 
     @AppStorage("trade_rr_ratio") private var rrRatio = 1.0
     @AppStorage("trade_wave_buffer_pct") private var waveBuffer = 2.0
     @AppStorage("trade_price_buffer_pct") private var priceBuffer = 0.05
+    @State private var cachedPositionSignals: [OteSignal] = []
+
+    @State private var activeAnalysis: AnalysisGeometry?
+    @State private var analysisWitness: AnalysisWitness?
+    @State private var isAnalysisLoaded = false
+    @State private var isAnalysisFailed = false
+    @State private var analysisError: String?
+    @State private var isExpiredOnServer = false
+
+    @State private var confirmError: String?
+    @State private var isPreparingTrade = false
+    @State private var isCancellingConfirmation = false
+    @State private var showCancelConfirmation = false
+    @State private var detailSignalSheetItem: OteSignal?
+
+    private let intervals: [(id: String, label: String)] = [
+        ("5m", "5m"), ("15m", "15m"), ("30m", "30m"), ("4h", "4H"), ("1d", "1D")
+    ]
+
+    private var currentEntry: ChartSymbolEntry? {
+        ChartSymbolCatalog.entry(for: symbol)
+    }
+
+    private var isIranStock: Bool {
+        ChartSymbolCatalog.isIranStock(symbol)
+    }
+
+    private var effectiveInterval: String {
+        isIranStock ? "1d" : interval
+    }
+
+    private var pairedSymbol: String? {
+        ChartSymbolCatalog.pairedSymbol(for: symbol)
+    }
+
+    private func liveSignals(for sym: String) -> [OteSignal] {
+        vm.liveSignals(forSymbol: sym)
+    }
+
+    private var currentSymbolSignals: [OteSignal] {
+        liveSignals(for: symbol)
+    }
+
+    private var activeSignal: OteSignal? {
+        let matches = currentSymbolSignals.filter { $0.timeframe == effectiveInterval }
+        return matches.first { $0.id == selectedSignalID } ?? matches.first
+    }
+
+    private func selectSymbol(_ nextSymbol: String, forcedInterval: String? = nil, signalID: String? = nil) {
+        let wasIran = isIranStock
+        let nextIsIran = ChartSymbolCatalog.isIranStock(nextSymbol)
+        if !wasIran && nextIsIran && interval != "1d" {
+            lastNonIranInterval = interval
+        }
+
+        selectedSignalID = signalID
+        confirmError = nil
+        symbol = nextSymbol
+
+        if nextIsIran {
+            interval = "1d"
+        } else if let forcedInterval {
+            interval = forcedInterval
+            lastNonIranInterval = forcedInterval
+        } else if wasIran {
+            interval = lastNonIranInterval
+        }
+    }
 
     private var positionSignals: [OteSignal] {
-        vm.signals.filter { signal in
+        cachedPositionSignals
+    }
+
+    private func recomputePositionSignals() {
+        let tradeSignalIDs = Set(tradeStore.trades.map(\.signalId))
+        cachedPositionSignals = vm.signals.filter { signal in
             vm.effectiveDecision(for: signal) != "reject" &&
-                (tradeStore.trades.contains { $0.signalId == signal.id } ||
+                (tradeSignalIDs.contains(signal.id) ||
                  (try? TradePlan.make(signal: signal, entry: signal.price, ratio: rrRatio,
                                       waveBuffer: waveBuffer, priceBuffer: priceBuffer)) != nil)
         }
     }
 
-    private var activeSignal: OteSignal? {
-        let matches = vm.signals.filter {
-            ($0.symbol == symbol || $0.ticker == symbol) && $0.timeframe == interval && vm.effectiveDecision(for: $0) != "reject"
+    private func signalCategory(for signal: OteSignal) -> ChartMarketCategory {
+        if signal.isIranStock { return .iranStocks }
+        if let cat = signal.category?.lowercased(),
+           ["forex", "indices", "index", "commodities", "stocks"].contains(cat) {
+            return .forex
         }
-        return matches.first { $0.id == selectedSignalID } ?? matches.first
+        return ChartSymbolCatalog.category(for: signal.symbol)
+    }
+
+    private func preferredActiveSignal(in category: ChartMarketCategory) -> OteSignal? {
+        let candidates = vm.signals.filter { signal in
+            vm.effectiveDecision(for: signal) != "reject" &&
+            signal.hasSlowPullbackPower &&
+            signalCategory(for: signal) == category
+        }
+        return candidates.enumerated().min { left, right in
+            let lGold = vm.isGoldenPairSignal(left.element)
+            let rGold = vm.isGoldenPairSignal(right.element)
+            if lGold != rGold { return lGold }
+            let lStrong = left.element.hasStrongAlignedPair
+            let rStrong = right.element.hasStrongAlignedPair
+            if lStrong != rStrong { return lStrong }
+            let lTime = left.element.arrivedTimestampMs.flatMap { $0.isFinite ? $0 : nil } ?? -.infinity
+            let rTime = right.element.arrivedTimestampMs.flatMap { $0.isFinite ? $0 : nil } ?? -.infinity
+            if lTime != rTime { return lTime > rTime }
+            let lScore = left.element.score ?? 0
+            let rScore = right.element.score ?? 0
+            if lScore != rScore { return lScore > rScore }
+            return left.offset < right.offset
+        }?.element
+    }
+
+    private func syncSmartDefaultSymbol(in category: ChartMarketCategory, force: Bool = false) {
+        guard force || !hasManualSymbolSelection else { return }
+        if let top = preferredActiveSignal(in: category) {
+            let targetTF = top.isIranStock ? "1d" : top.timeframe
+            if symbol.uppercased() != top.symbol.uppercased() || effectiveInterval != targetTF || selectedSignalID != top.id {
+                selectSymbol(top.symbol, forcedInterval: targetTF, signalID: top.id)
+            }
+        } else if force || ChartSymbolCatalog.category(for: symbol) != category {
+            if let fallback = ChartSymbolCatalog.entries(for: category).first {
+                selectSymbol(fallback.id, forcedInterval: nil, signalID: nil)
+            }
+        }
+    }
+
+    private var quickStripEntries: [ChartSymbolEntry] {
+        var entries = ChartSymbolCatalog.entries(for: selectedCategory)
+        var seen = Set(entries.map { $0.id.uppercased() })
+
+        // Include any active live signal symbols in this category even if not in the static catalog.
+        var dynamicSignalEntries: [ChartSymbolEntry] = []
+        for sig in vm.signals where vm.effectiveDecision(for: sig) != "reject" && sig.hasSlowPullbackPower {
+            guard signalCategory(for: sig) == selectedCategory else { continue }
+            let key = sig.symbol.uppercased()
+            guard !seen.contains(key) else { continue }
+            seen.insert(key)
+            dynamicSignalEntries.append(ChartSymbolEntry(
+                id: sig.symbol,
+                ticker: sig.ticker,
+                name: sig.symbol,
+                faName: sig.faName ?? (sig.isIranStock ? "بورس ایران" : sig.ticker),
+                category: selectedCategory
+            ))
+        }
+        entries = dynamicSignalEntries + entries
+
+        // Include custom symbol if user is currently viewing one inside this category.
+        if ChartSymbolCatalog.category(for: symbol) == selectedCategory,
+           !seen.contains(symbol.uppercased()) {
+            let custom = ChartSymbolEntry(
+                id: symbol,
+                ticker: ChartSymbolCatalog.displayTicker(for: symbol),
+                name: symbol,
+                faName: isIranStock ? "بورس ایران" : "نماد انتخابی",
+                category: selectedCategory
+            )
+            entries.insert(custom, at: 0)
+            seen.insert(symbol.uppercased())
+        }
+
+        // Prioritize symbols in this category that currently have active live signals, sorted by signal priority.
+        var withSignals: [ChartSymbolEntry] = []
+        var withoutSignals: [ChartSymbolEntry] = []
+        for entry in entries {
+            if !liveSignals(for: entry.id).isEmpty {
+                withSignals.append(entry)
+            } else {
+                withoutSignals.append(entry)
+            }
+        }
+        withSignals.sort { left, right in
+            let lTop = liveSignals(for: left.id).first
+            let rTop = liveSignals(for: right.id).first
+            let lGold = lTop.map { vm.isGoldenPairSignal($0) } ?? false
+            let rGold = rTop.map { vm.isGoldenPairSignal($0) } ?? false
+            if lGold != rGold { return lGold }
+            let lStrong = lTop?.hasStrongAlignedPair ?? false
+            let rStrong = rTop?.hasStrongAlignedPair ?? false
+            if lStrong != rStrong { return lStrong }
+            let lTime = lTop?.arrivedTimestampMs ?? -.infinity
+            let rTime = rTop?.arrivedTimestampMs ?? -.infinity
+            return lTime > rTime
+        }
+        return withSignals + withoutSignals
     }
 
     var body: some View {
-        VStack(spacing: 6) {
-            HStack {
-                Button(showWatchlist ? "بستن فهرست نمادها" : "باز کردن فهرست نمادها") {
-                    withAnimation { showWatchlist.toggle() }
-                }
-                Spacer()
-                Menu("بورس ایران", systemImage: "building.columns") {
-                    ForEach(iranStockSymbols, id: \.self) { stock in
-                        let liveMatch = vm.signals.first {
-                            ($0.symbol == stock || $0.ticker == stock) && vm.effectiveDecision(for: $0) != "reject"
+        let signal = activeSignal
+        let trade = tradeStore.trades.first { $0.signalId == signal?.id }
+        let previewPlan = signal.map { sig in
+            Result {
+                try TradePlan.make(signal: sig, entry: sig.price, ratio: rrRatio,
+                                   waveBuffer: waveBuffer, priceBuffer: priceBuffer)
+            }
+        }
+        let levels = trade.map { TradePositionLevels(trade: $0) }
+            ?? (try? previewPlan?.get()).map { TradePositionLevels(plan: $0) }
+
+        Group {
+            if let signal {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        controlsHeader
+                        activeSignalSummaryBanner(signal: signal)
+                        if let levels {
+                            TradePositionLevelsView(levels: levels, reference: signal.priceFormatted, compact: true)
                         }
-                        Button {
-                            selectedSignalID = liveMatch?.id
-                            symbol = liveMatch?.symbol ?? stock
-                            interval = "1d"
-                        } label: {
-                            if let liveMatch {
-                                Label("\(stock) · \(liveMatch.isBuy ? "خرید" : "فروش")",
-                                      systemImage: liveMatch.isBuy ? "arrow.up.right" : "arrow.down.right")
-                            } else {
-                                Text(stock)
+                        LiveChartPanel(
+                            baseURL: vm.cleanedBaseURL,
+                            symbol: symbol,
+                            interval: effectiveInterval,
+                            overlay: signal.chartOverlay,
+                            fixedHeight: 430,
+                            isActive: isActive,
+                            analysis: activeAnalysis,
+                            signal: signal,
+                            tradeLevels: levels,
+                            registeredTrade: trade,
+                            usesServerStyle: false
+                        )
+                        if let analysisError {
+                            Text(isExpiredOnServer ? analysisError : "\(analysisError) محدودهٔ OTE ثبت‌شده نمایش داده می‌شود.")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        signalDetailsSection(signal: signal, previewPlan: previewPlan, levels: levels, trade: trade)
+                    }
+                    .padding(.horizontal)
+                    .padding(.bottom, 14)
+                }
+            } else {
+                VStack(spacing: 8) {
+                    controlsHeader
+                    LiveChartPanel(
+                        baseURL: vm.cleanedBaseURL,
+                        symbol: symbol,
+                        interval: effectiveInterval,
+                        overlay: nil,
+                        fixedHeight: nil,
+                        isActive: isActive,
+                        analysis: nil,
+                        signal: nil,
+                        tradeLevels: nil,
+                        registeredTrade: nil,
+                        usesServerStyle: false
+                    )
+                }
+                .padding(.horizontal)
+                .padding(.bottom, 8)
+            }
+        }
+        .sheet(isPresented: $showSymbolPicker) {
+            ChartSymbolPickerSheet(
+                vm: vm,
+                selectedSymbol: symbol,
+                initialCategory: selectedCategory,
+                onSelect: { picked in
+                    let live = liveSignals(for: picked.id).first
+                    selectedCategory = picked.category
+                    hasManualSymbolSelection = true
+                    selectSymbol(picked.id, forcedInterval: live?.timeframe, signalID: live?.id)
+                    showSymbolPicker = false
+                }
+            )
+            .presentationDragIndicator(.visible)
+        }
+        .sheet(item: $detailSignalSheetItem) { target in
+            SignalDetailSheet(
+                signal: target,
+                vm: vm,
+                tradeStore: tradeStore,
+                hasPrevious: false,
+                hasNext: false,
+                previous: {},
+                next: {},
+                onSelectSignal: { nextSignal in
+                    selectedCategory = ChartSymbolCatalog.category(for: nextSignal.symbol)
+                    hasManualSymbolSelection = true
+                    selectSymbol(
+                        nextSignal.symbol,
+                        forcedInterval: nextSignal.isIranStock ? "1d" : nextSignal.timeframe,
+                        signalID: nextSignal.id
+                    )
+                    detailSignalSheetItem = nextSignal
+                }
+            )
+        }
+        .confirmationDialog("لغو تأیید سیگنال؟", isPresented: $showCancelConfirmation, titleVisibility: .visible) {
+            Button("لغو تأیید و حذف معامله", role: .destructive) {
+                if let signal = activeSignal {
+                    Task { await cancelConfirmation(for: signal) }
+                }
+            }
+            Button("انصراف", role: .cancel) {}
+        } message: {
+            Text("معامله مرتبط از فوروارد تست حذف و سیگنال به حالت انتظار برمی‌گردد. پیام تلگرام حذف نمی‌شود.")
+        }
+        .onChange(of: vm.chartNavigationRequest, initial: true) { _, request in
+            guard let request else { return }
+            selectedCategory = ChartSymbolCatalog.category(for: request.symbol)
+            hasManualSymbolSelection = true
+            selectSymbol(
+                request.symbol,
+                forcedInterval: request.timeframe,
+                signalID: request.signalID
+            )
+            vm.chartNavigationRequest = nil
+        }
+        .onChange(of: "\(vm.signals.count)|\(vm.lastUpdated?.timeIntervalSince1970 ?? 0)|\(tradeStore.trades.count)|\(rrRatio)|\(waveBuffer)|\(priceBuffer)", initial: true) { _, _ in
+            recomputePositionSignals()
+            syncSmartDefaultSymbol(in: selectedCategory)
+        }
+        .onChange(of: isActive) { _, active in
+            if active {
+                syncSmartDefaultSymbol(in: selectedCategory)
+            }
+        }
+        .task(id: "\(vm.cleanedBaseURL)|\(activeSignal?.id ?? "")|\(isActive)|\(scenePhase == .active)") {
+            guard let target = activeSignal else {
+                activeAnalysis = nil
+                analysisWitness = nil
+                isAnalysisLoaded = false
+                isAnalysisFailed = false
+                analysisError = nil
+                isExpiredOnServer = false
+                return
+            }
+            guard isActive && scenePhase == .active else { return }
+
+            if let cached = await SignalAnalysisService.cachedLive(baseURL: vm.cleanedBaseURL, signalID: target.id, wide: false) {
+                activeAnalysis = cached.signal.geometry
+                analysisWitness = cached.witness
+                isAnalysisLoaded = true
+                isAnalysisFailed = false
+                analysisError = nil
+                isExpiredOnServer = false
+            } else if let known = await SignalAnalysisService.lastKnownLive(baseURL: vm.cleanedBaseURL, signalID: target.id, wide: false) {
+                activeAnalysis = known.signal.geometry
+                analysisWitness = known.witness
+                isAnalysisLoaded = false
+                isAnalysisFailed = false
+                analysisError = nil
+                isExpiredOnServer = false
+            } else {
+                activeAnalysis = nil
+                analysisWitness = nil
+                isAnalysisLoaded = false
+                isAnalysisFailed = false
+                analysisError = nil
+                isExpiredOnServer = false
+            }
+
+            var pollCount = 0
+            while !Task.isCancelled {
+                do {
+                    let response = try await SignalAnalysisService.loadLive(
+                        baseURL: vm.cleanedBaseURL,
+                        signalID: target.id,
+                        symbol: target.symbol,
+                        timeframe: target.timeframe,
+                        wide: false,
+                        bypassCache: pollCount > 0
+                    )
+                    pollCount += 1
+                    guard !Task.isCancelled else { return }
+                    activeAnalysis = response.signal.geometry
+                    analysisWitness = response.witness
+                    vm.recordWitnessPower(for: target.id, signalDirection: target.direction, witness: response.witness)
+                    isAnalysisLoaded = true
+                    isAnalysisFailed = false
+                    analysisError = nil
+                    isExpiredOnServer = false
+                } catch {
+                    pollCount += 1
+                    guard !Task.isCancelled else { return }
+                    if activeAnalysis == nil,
+                       let known = await SignalAnalysisService.lastKnownLive(baseURL: vm.cleanedBaseURL, signalID: target.id, wide: false) {
+                        activeAnalysis = known.signal.geometry
+                        analysisWitness = known.witness
+                    }
+                    isAnalysisLoaded = false
+                    isAnalysisFailed = true
+                    let typedError = error as? SignalAnalysisService.AnalysisError
+                    isExpiredOnServer = (typedError == .expiredOnServer)
+                    if isExpiredOnServer && activeAnalysis != nil {
+                        analysisError = "این سیگنال هم‌اکنون از لیست فعال OTE سرور خارج شده است؛ آخرین ساختار تحلیل سرور روی کندل‌های زنده نمایش داده می‌شود."
+                    } else {
+                        analysisError = typedError?.errorDescription
+                            ?? "ارتباط با سرویس تحلیل برقرار نشد."
+                    }
+                    if isExpiredOnServer { return }
+                }
+                do { try await Task.sleep(for: .seconds(analysisError == nil ? 10 : 12)) }
+                catch { return }
+            }
+        }
+    }
+
+    private var marketCategoryPickerBinding: Binding<ChartMarketCategory> {
+        Binding(
+            get: { selectedCategory },
+            set: { newCategory in
+                guard newCategory != selectedCategory else { return }
+                selectedCategory = newCategory
+                hasManualSymbolSelection = false
+                syncSmartDefaultSymbol(in: newCategory, force: true)
+            }
+        )
+    }
+
+    @ViewBuilder
+    private var controlsHeader: some View {
+        VStack(spacing: 8) {
+            // Top Compact Symbol & Actions Bar
+            HStack(spacing: 8) {
+                Button {
+                    showSymbolPicker = true
+                } label: {
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            HStack(spacing: 5) {
+                                Text(ChartSymbolCatalog.displayTicker(for: symbol))
+                                    .font(isIranStock ? .subheadline.bold() : .system(.subheadline, design: .monospaced).bold())
+                                    .environment(\.layoutDirection, isIranStock ? .rightToLeft : .leftToRight)
+                                if !currentSymbolSignals.isEmpty {
+                                    Circle()
+                                        .fill(Color.green)
+                                        .frame(width: 7, height: 7)
+                                }
+                            }
+                            Text(currentEntry?.faName ?? (isIranStock ? "بورس ایران · روزانه" : "نماد انتخابی"))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 4)
+                        Image(systemName: "magnifyingglass")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Image(systemName: "chevron.down")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color.secondary.opacity(0.11), in: RoundedRectangle(cornerRadius: 12))
+                }
+                .buttonStyle(.plain)
+
+                if let pair = pairedSymbol {
+                    let pairLive = liveSignals(for: pair).first(where: { $0.timeframe == effectiveInterval }) ?? liveSignals(for: pair).first
+                    Button {
+                        hasManualSymbolSelection = true
+                        selectSymbol(
+                            pair,
+                            forcedInterval: pairLive?.timeframe,
+                            signalID: pairLive?.id
+                        )
+                        selectedCategory = ChartSymbolCatalog.category(for: pair)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.left.arrow.right")
+                            Text(ChartSymbolCatalog.displayTicker(for: pair))
+                                .lineLimit(1)
+                            if pairLive != nil {
+                                Circle()
+                                    .fill(Color.green)
+                                    .frame(width: 6, height: 6)
                             }
                         }
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 10)
+                        .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+                        .foregroundStyle(Color.accentColor)
                     }
+                    .buttonStyle(.plain)
                 }
+
                 if !positionSignals.isEmpty {
-                    Menu("پوزیشن سیگنال‌ها", systemImage: "chart.line.uptrend.xyaxis") {
+                    Menu {
                         ForEach(positionSignals) { signal in
                             Button {
-                                selectedSignalID = signal.id
-                                symbol = signal.symbol
-                                interval = signal.timeframe
+                                selectSymbol(
+                                    signal.symbol,
+                                    forcedInterval: signal.isIranStock ? "1d" : signal.timeframe,
+                                    signalID: signal.id
+                                )
+                                selectedCategory = ChartSymbolCatalog.category(for: signal.symbol)
                             } label: {
-                                Label("\(signal.ticker) · \(signal.tfLabel)", systemImage: signal.isBuy ? "arrow.up.right" : "arrow.down.right")
+                                Label(
+                                    "\(signal.ticker) · \(signal.tfLabel) · \(signal.isBuy ? "خرید" : "فروش")",
+                                    systemImage: signal.isBuy ? "arrow.up.right" : "arrow.down.right"
+                                )
                             }
                         }
-                    }
-                }
-                if showWatchlist {
-                    Button(editingWatchlist ? "پایان" : "ویرایش") { editingWatchlist.toggle() }
-                }
-            }
-            .font(.caption)
-
-            if showWatchlist {
-            if editingWatchlist {
-            HStack(spacing: 8) {
-                TextField("نماد دلخواه (مثلاً SOLUSDT یا AAPL)", text: $customSymbol)
-                    .textInputAutocapitalization(.characters)
-                    .autocorrectionDisabled()
-                    .textFieldStyle(.roundedBorder)
-                    .environment(\.layoutDirection, .leftToRight)
-                    .onSubmit(applyCustomSymbol)
-                Button("افزودن", action: applyCustomSymbol)
-                    .buttonStyle(.borderedProminent)
-                    .disabled(customSymbol.trimmingCharacters(in: .whitespaces).isEmpty)
-            }
-            }
-
-            // Symbol chips
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(symbolOptions, id: \.self) { sym in
-                        Button {
-                            if editingWatchlist {
-                                watchlistData = symbolOptions.filter { $0 != sym }.joined(separator: ",")
-                            } else {
-                                symbol = sym
-                            }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Text(displayName(sym))
-                                if editingWatchlist { Image(systemName: "minus.circle.fill") }
-                            }
-                                .font(.system(.caption, design: .monospaced).bold())
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(symbol == sym ? Color.accentColor : Color.secondary.opacity(0.15))
-                                .foregroundStyle(symbol == sym ? Color.white : Color.primary)
-                                .clipShape(Capsule())
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "waveform.path.ecg")
+                            Text("\(positionSignals.count)")
+                                .font(.caption2.bold().monospacedDigit())
                         }
-                        .buttonStyle(.plain)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 10)
+                        .background(Color.green.opacity(0.14), in: RoundedRectangle(cornerRadius: 12))
+                        .foregroundStyle(.green)
                     }
                 }
+
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        showQuickStrip.toggle()
+                    }
+                } label: {
+                    Image(systemName: showQuickStrip ? "rectangle.compress.vertical" : "square.grid.2x2")
+                        .font(.subheadline.weight(.semibold))
+                        .padding(10)
+                        .background(Color.secondary.opacity(0.11), in: RoundedRectangle(cornerRadius: 12))
+                        .foregroundStyle(.primary)
+                }
+                .buttonStyle(.plain)
             }
 
-            }
-
-            // Timeframe picker
-            Picker("تایم‌فریم", selection: $interval) {
-                ForEach(intervals, id: \.id) { item in
-                    Text(item.label).tag(item.id)
+            // Always-Visible 3-Tab Category Picker (Zero Horizontal Scroll) + Collapsible Quick Symbol Strip
+            Picker("بازار", selection: marketCategoryPickerBinding) {
+                ForEach(ChartMarketCategory.allCases) { category in
+                    Text(category.title).tag(category)
                 }
             }
             .pickerStyle(.segmented)
 
-            let signal = activeSignal
-            let trade = tradeStore.trades.first { $0.signalId == signal?.id }
-            let plan = signal.flatMap {
-                try? TradePlan.make(signal: $0, entry: $0.price, ratio: rrRatio, waveBuffer: waveBuffer, priceBuffer: priceBuffer)
+            if showQuickStrip {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(quickStripEntries) { entry in
+                            let isSelected = entry.id.uppercased() == symbol.uppercased()
+                            let hasLive = !liveSignals(for: entry.id).isEmpty
+                            Button {
+                                let live = liveSignals(for: entry.id).first
+                                hasManualSymbolSelection = true
+                                selectSymbol(entry.id, forcedInterval: live?.timeframe, signalID: live?.id)
+                            } label: {
+                                HStack(spacing: 5) {
+                                    if hasLive {
+                                        Circle()
+                                            .fill(isSelected ? Color.white : Color.green)
+                                            .frame(width: 6, height: 6)
+                                    }
+                                    Text(entry.ticker)
+                                        .font(entry.isIranStock ? .caption.bold() : .system(.caption, design: .monospaced).bold())
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(isSelected ? Color.accentColor : Color.secondary.opacity(0.12), in: Capsule())
+                                .foregroundStyle(isSelected ? Color.white : Color.primary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
             }
-            let levels = trade.map { TradePositionLevels(trade: $0) } ?? plan.map { TradePositionLevels(plan: $0) }
 
-            if let levels {
-                TradePositionLevelsView(levels: levels, reference: signal?.priceFormatted)
+            // Timeframe Bar (5m, 15m, 30m, 4H grayed out & disabled for Iran Stocks; 1D selected by default)
+            HStack(spacing: 3) {
+                ForEach(intervals, id: \.id) { item in
+                    let isSelected = effectiveInterval == item.id
+                    let isEnabled = !isIranStock || item.id == "1d"
+                    let hasSignal = currentSymbolSignals.contains { $0.timeframe == item.id }
+                    Button {
+                        guard isEnabled else { return }
+                        interval = item.id
+                        lastNonIranInterval = item.id
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(item.label)
+                                .font(.system(size: 13.5, weight: isSelected ? .bold : .semibold, design: .monospaced))
+                            if hasSignal {
+                                Circle()
+                                    .fill(isSelected ? Color.accentColor : Color.green)
+                                    .frame(width: 5, height: 5)
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 7)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7)
+                                .fill(isSelected ? Color(.systemBackground) : Color.clear)
+                                .shadow(color: isSelected ? .black.opacity(0.08) : .clear, radius: 1, y: 1)
+                        )
+                        .foregroundStyle(
+                            isEnabled
+                                ? (isSelected ? Color.primary : Color.secondary)
+                                : Color.secondary.opacity(0.35)
+                        )
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!isEnabled)
+                }
             }
-            LiveChartPanel(
-                baseURL: vm.cleanedBaseURL,
-                symbol: symbol,
-                interval: interval,
-                overlay: signal?.chartOverlay,
-                fixedHeight: nil,
-                isActive: isActive,
-                signal: signal,
-                tradeLevels: levels,
-                registeredTrade: trade,
-                usesServerStyle: false
-            )
+            .padding(3)
+            .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 9))
+            .environment(\.layoutDirection, .leftToRight)
 
+            // Quick switch pills when this symbol has active signal(s) on any timeframe
+            if !currentSymbolSignals.isEmpty {
+                let hasOtherTimeframeSignal = currentSymbolSignals.contains { $0.timeframe != effectiveInterval } || currentSymbolSignals.count > 1
+                if hasOtherTimeframeSignal {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            Text("سیگنال‌های فعال این نماد:")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            ForEach(currentSymbolSignals) { sig in
+                                let isCurrent = activeSignal?.id == sig.id
+                                Button {
+                                    selectSymbol(sig.symbol, forcedInterval: sig.isIranStock ? "1d" : sig.timeframe, signalID: sig.id)
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Circle()
+                                            .fill(sig.isBuy ? Color.green : Color.red)
+                                            .frame(width: 6, height: 6)
+                                        Text("\(sig.tfLabel) · \(sig.isBuy ? "لانگ" : "شورت")")
+                                    }
+                                    .font(.caption2.bold())
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(isCurrent ? Color.accentColor : Color.secondary.opacity(0.12), in: Capsule())
+                                    .foregroundStyle(isCurrent ? Color.white : Color.primary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+            }
         }
-        .padding(.horizontal)
-        .padding(.bottom, 8)
     }
 
-    private func applyCustomSymbol() {
-        let cleaned = customSymbol
-            .uppercased()
-            .replacingOccurrences(of: "/", with: "")
-            .replacingOccurrences(of: " ", with: "")
-        guard !cleaned.isEmpty, cleaned.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "." || $0 == "-" || $0 == "=" || $0 == ":" || $0 == "_" }) else { return }
-        if !symbolOptions.contains(cleaned) {
-            watchlistData = (symbolOptions + [cleaned]).joined(separator: ",")
+    @ViewBuilder
+    private func activeSignalSummaryBanner(signal: OteSignal) -> some View {
+        HStack(spacing: 6) {
+            if vm.isGoldenPairSignal(signal) {
+                GoldenStarIcon(size: 16)
+            }
+            Label(
+                signal.isBuy ? "لانگ (خرید)" : "شورت (فروش)",
+                systemImage: signal.isBuy ? "arrow.up.right" : "arrow.down.right"
+            )
+            .font(.caption.bold())
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background((signal.isBuy ? Color.green : Color.red).opacity(0.15), in: Capsule())
+            .foregroundStyle(signal.isBuy ? .green : .red)
+
+            if let classification = signal.strategy {
+                let strategyText = classification.family == "BOS" ? "OTE BOS" :
+                    classification.family == "CHoCH" ? "OTE CHoCH" :
+                    (classification.nameFa ?? classification.name)
+                Text(strategyText)
+                    .font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 4)
+                    .background(Color.accentColor.opacity(0.12), in: Capsule())
+                    .foregroundStyle(Color.accentColor)
+                    .environment(\.layoutDirection, .leftToRight)
+            } else {
+                Text(signal.label)
+                    .font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 4)
+                    .background(Color.accentColor.opacity(0.12), in: Capsule())
+                    .foregroundStyle(Color.accentColor)
+                    .environment(\.layoutDirection, .leftToRight)
+            }
+
+            if let grade = signal.grade {
+                Text("رتبه \(grade)")
+                    .font(.caption2.bold())
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 4)
+                    .background(Color.blue.opacity(0.12), in: Capsule())
+                    .foregroundStyle(.blue)
+            }
+
+            Spacer(minLength: 4)
+
+            DecisionBadge(decision: vm.effectiveDecision(for: signal))
         }
-        symbol = cleaned
-        if cleaned.unicodeScalars.contains(where: { (0x0600...0x06FF).contains($0.value) }) || cleaned.hasPrefix("TSE:") {
-            interval = "1d"
+    }
+
+    @ViewBuilder
+    private func signalDetailsSection(
+        signal: OteSignal,
+        previewPlan: Result<TradePlan, Error>?,
+        levels: TradePositionLevels?,
+        trade: ConfirmedTrade?
+    ) -> some View {
+        let decision = vm.effectiveDecision(for: signal)
+        let isDecisionReady = isAnalysisLoaded
+        let canReject = isDecisionReady || isAnalysisFailed || vm.chartURL(for: signal) == nil
+        let isConfirmDisabled = !isDecisionReady || isPreparingTrade || vm.isSubmitting || signal.decision == "reject" || vm.hasConfirmation(for: signal) || !tradeStore.canRegister(signalID: signal.id)
+
+        VStack(alignment: .leading, spacing: 10) {
+            if CryptoWeekendReminder.isWeekend(),
+               (signal.category == "crypto" || signal.category == "crypto_btc" ||
+                (signal.category == nil && (signal.symbol.hasSuffix("USDT") || signal.ticker.hasSuffix("/BTC")))) {
+                CryptoWeekendReminder()
+            }
+
+            if ["BTCUSDT", "BTCUSD", "BTCUSDC"].contains(signal.symbol.uppercased()) {
+                Label {
+                    Text("دامیننس تتر (USDT.D) را هم بررسی کن؛ معمولاً خلاف جهت بیت‌کوین است.")
+                } icon: {
+                    Image(systemName: "bell.badge")
+                }
+                .font(.caption)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
+            }
+
+            if let confluence = signal.confluence {
+                WitnessCompactBar(confluence: confluence)
+            }
+
+            // Full Signal Specifications Card
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("مشخصات کامل سیگنال")
+                        .font(.subheadline.bold())
+                    Spacer()
+                    if let relative = signal.relativeArrivalText {
+                        Text(relative)
+                            .font(.caption2.bold())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                if let priceStr = signal.displayPriceText {
+                    detailInfoRow("قیمت لحظهٔ سیگنال", priceStr, monospaced: true)
+                }
+                if let dateText = signal.arrivalDateText {
+                    detailInfoRow("زمان تشخیص", dateText)
+                }
+                if let f618 = signal.fib618, let f786 = signal.fib786 {
+                    let lowText = PriceFormatterHelper.format(min(f618, f786), reference: signal.priceFormatted)
+                    let highText = PriceFormatterHelper.format(max(f618, f786), reference: signal.priceFormatted)
+                    detailInfoRow("ناحیه OTE (61.8% - 78.6%)", "\(lowText) – \(highText)", monospaced: true)
+                }
+                if let pct = signal.retracementPct {
+                    detailInfoRow("درصد اصلاح (Retracement)", "\(Int(pct.rounded()))٪")
+                }
+                if let touchLabel = signal.touchLevelLabel, !touchLabel.isEmpty {
+                    detailInfoRow("سطح برخورد", touchLabel)
+                }
+                if let imp = signal.impulsePower, let pb = signal.pullbackPower {
+                    let ratioText = signal.powerRatio.map { String(format: " (نسبت %.2fx)", $0) } ?? ""
+                    detailInfoRow("قدرت موج ایمپالس / اصلاح", String(format: "%.1f > %.1f%@", imp, pb, ratioText))
+                }
+                if let score = signal.score {
+                    detailInfoRow("امتیاز سیگنال", "\(score)")
+                }
+                if let reason = signal.signalReason?.summary, !reason.isEmpty {
+                    detailInfoRow("توضیح ساختار", reason)
+                }
+                if let marketSummary = signal.confluence?.marketSummaryFa, !marketSummary.isEmpty {
+                    detailInfoRow("همسویی بازار", marketSummary)
+                }
+                if let noteFa = signal.confluence?.noteFa, !noteFa.isEmpty {
+                    detailInfoRow("گزارش جفت", noteFa)
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+
+            // Trade Plan & Journal Card
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text(trade != nil ? "معاملهٔ ثبت‌شده در ژورنال" : "جزئیات پوزیشن و مدیریت ریسک")
+                        .font(.subheadline.bold())
+                    Spacer()
+                    if let trade {
+                        let statusInfo: (String, Color) = {
+                            if trade.serverStatus == "unresolved" {
+                                return ("نیاز به بررسی", .orange)
+                            }
+                            switch trade.status {
+                            case .open: return ("در جریان", .blue)
+                            case .target: return ("تارگت خورد", .green)
+                            case .stop: return ("حد ضرر خورد", .red)
+                            }
+                        }()
+                        Text(statusInfo.0)
+                            .font(.caption2.bold())
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(statusInfo.1.opacity(0.15), in: Capsule())
+                            .foregroundStyle(statusInfo.1)
+                    }
+                }
+
+                if let trade {
+                    detailInfoRow("پیوت مبدأ", PriceFormatterHelper.format(trade.originPivotPrice, reference: trade.priceReference), monospaced: true)
+                    detailInfoRow("نقطه ورود", PriceFormatterHelper.format(trade.entryPrice, reference: trade.priceReference), monospaced: true)
+                    detailInfoRow("حد ضرر", PriceFormatterHelper.format(trade.stopLoss, reference: trade.priceReference), valueColor: ChartPalette.down, monospaced: true)
+                    detailInfoRow("تارگت", PriceFormatterHelper.format(trade.takeProfit, reference: trade.priceReference), valueColor: ChartPalette.up, monospaced: true)
+                    detailInfoRow("نسبت سود به ریسک", "1 : \(trade.rrRatio.formatted(.number.precision(.fractionLength(0...2))))", monospaced: true)
+                    if trade.serverStatus == "unresolved" {
+                        Text(trade.unresolvedExplanation)
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                    }
+                } else if case .success(let plan) = previewPlan {
+                    detailInfoRow("پیوت مبدأ", PriceFormatterHelper.format(plan.originPivotPrice, reference: signal.priceFormatted), monospaced: true)
+                    detailInfoRow("ریسک / سود احتمالی", "−\(plan.riskPercent.formatted(.number.precision(.fractionLength(2...2))))٪ / +\(plan.rewardPercent.formatted(.number.precision(.fractionLength(2...2))))٪", monospaced: true)
+                    detailInfoRow("نسبت سود به ریسک", "1 : \(plan.rrRatio.formatted(.number.precision(.fractionLength(0...2))))", monospaced: true)
+                } else if case .failure(let error) = previewPlan {
+                    Text(error.localizedDescription)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+
+            // Secondary Signal Navigation & Full Sheet Actions
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    Button {
+                        detailSignalSheetItem = signal
+                    } label: {
+                        Label("جزئیات کامل و مقایسه", systemImage: "rectangle.expand.vertical")
+                    }
+
+                    if let pairedLive = vm.pairedLiveSignal(for: signal) {
+                        Button {
+                            selectedCategory = ChartSymbolCatalog.category(for: pairedLive.symbol)
+                            selectSymbol(
+                                pairedLive.symbol,
+                                forcedInterval: pairedLive.isIranStock ? "1d" : pairedLive.timeframe,
+                                signalID: pairedLive.id
+                            )
+                        } label: {
+                            Label("سیگنال \(pairedLive.ticker)", systemImage: "arrow.left.arrow.right.circle.fill")
+                        }
+                        .tint(.green)
+                    }
+
+                    if decision == "reject" && tradeStore.lastServerSync != nil &&
+                        !tradeStore.trades.contains(where: { $0.signalId == signal.id }) {
+                        Button {
+                            Task { await vm.submitDecision(for: signal, decision: "pending") }
+                        } label: {
+                            Label("بازگشت به انتظار", systemImage: "arrow.uturn.backward")
+                        }
+                        .disabled(isPreparingTrade || vm.isSubmitting || !isDecisionReady)
+                    }
+                }
+                .buttonStyle(.bordered)
+                .font(.caption.weight(.semibold))
+            }
+
+            if tradeStore.lastServerSync == nil {
+                Text("برای ثبت یا بررسی سابقهٔ معامله، اتصال ژورنال لازم است.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+
+            if let confirmError {
+                Text(confirmError)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+
+            if decision == "confirm" {
+                HStack(spacing: 8) {
+                    Button {
+                        Task { await vm.resendToTelegram(for: signal) }
+                    } label: {
+                        Label("ارسال مجدد تلگرام", systemImage: "paperplane.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: 40)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.blue)
+                    .disabled(vm.isSubmitting || !isDecisionReady)
+
+                    Button(role: .destructive) {
+                        showCancelConfirmation = true
+                    } label: {
+                        Label("لغو تأیید", systemImage: "arrow.uturn.backward.circle")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: 40)
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(isCancellingConfirmation || isPreparingTrade || vm.isSubmitting || tradeStore.lastServerSync == nil)
+                }
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    Task { await confirmTrade(for: signal) }
+                } label: {
+                    let confirmLabel = decision == "confirm"
+                        ? "قبلاً تأیید شده"
+                        : (signal.decision == "reject" ? "قبلاً رد شده" : "تأیید و تلگرام")
+                    Label(confirmLabel, systemImage: "checkmark.circle.fill")
+                        .font(.subheadline.bold())
+                        .frame(maxWidth: .infinity, minHeight: 42)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.green)
+                .disabled(isConfirmDisabled || levels == nil)
+
+                Button {
+                    Task {
+                        guard canReject else { return }
+                        confirmError = nil
+                        if !(await vm.submitDecision(for: signal, decision: "reject")) {
+                            confirmError = vm.errorMessage ?? "ثبت رد سیگنال ناموفق بود."
+                        }
+                    }
+                } label: {
+                    Label("رد (Reject)", systemImage: "xmark.circle.fill")
+                        .font(.subheadline.bold())
+                        .frame(maxWidth: .infinity, minHeight: 42)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+                .disabled(vm.isSubmitting || isPreparingTrade || !canReject || tradeStore.lastServerSync == nil || decision != "pending")
+            }
         }
-        customSymbol = ""
+    }
+
+    @ViewBuilder
+    private func detailInfoRow(_ title: String, _ value: String, valueColor: Color = .primary, monospaced: Bool = false) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(title)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 8)
+            if monospaced {
+                Text(value)
+                    .font(.system(.caption, design: .monospaced).weight(.semibold))
+                    .foregroundStyle(valueColor)
+                    .environment(\.layoutDirection, .leftToRight)
+                    .multilineTextAlignment(.trailing)
+            } else {
+                Text(value)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(valueColor)
+                    .multilineTextAlignment(.trailing)
+            }
+        }
+    }
+
+    private func confirmTrade(for signal: OteSignal) async {
+        guard !isPreparingTrade, !vm.isSubmitting,
+              signal.decision != "reject", !vm.hasConfirmation(for: signal),
+              tradeStore.canRegister(signalID: signal.id) else { return }
+        isPreparingTrade = true
+        defer { isPreparingTrade = false }
+        confirmError = nil
+        do {
+            let price = try await TradePriceService.latestPrice(
+                baseURL: vm.cleanedBaseURL,
+                symbol: signal.symbol,
+                isIranStock: signal.isIranStock
+            )
+            let freshPlan = try TradePlan.make(
+                signal: signal,
+                entry: price,
+                ratio: rrRatio,
+                waveBuffer: waveBuffer,
+                priceBuffer: priceBuffer
+            )
+            let format: (Double) -> String = { PriceFormatterHelper.format($0, reference: signal.priceFormatted) }
+            let risk = freshPlan.riskPercent.formatted(.number.precision(.fractionLength(2)))
+            let reward = freshPlan.rewardPercent.formatted(.number.precision(.fractionLength(2)))
+            let summary = "Entry: \(format(freshPlan.entryPrice)) | SL: \(format(freshPlan.stopLoss)) (-\(risk)%) | TP: \(format(freshPlan.takeProfit)) (+\(reward)%) | R:R 1:\(freshPlan.rrRatio)"
+            let frozenAnalysis = await SignalAnalysisService.cachedLive(baseURL: vm.cleanedBaseURL, signalID: signal.id, wide: false)
+            if !(await vm.submitDecision(for: signal, decision: "confirm", note: summary, plan: freshPlan, frozenAnalysis: frozenAnalysis)) {
+                confirmError = vm.errorMessage ?? "ثبت معامله ناموفق بود."
+            }
+        } catch {
+            confirmError = error.localizedDescription
+        }
+    }
+
+    private func cancelConfirmation(for signal: OteSignal) async {
+        guard !isCancellingConfirmation, tradeStore.lastServerSync != nil else { return }
+        isCancellingConfirmation = true
+        defer { isCancellingConfirmation = false }
+        confirmError = nil
+        guard await tradeStore.refresh() else {
+            confirmError = "دریافت وضعیت ژورنال ناموفق بود؛ دوباره تلاش کنید."
+            return
+        }
+        if let trade = tradeStore.trades.first(where: { $0.signalId == signal.id }),
+           let error = await tradeStore.delete(trade) {
+            confirmError = "حذف معامله از فوروارد تست انجام نشد: \(error)"
+            return
+        }
+        if let error = await vm.resetDeletedTradeSignal(signal.id) {
+            confirmError = error
+        }
+    }
+}
+
+private struct ChartSymbolPickerSheet: View {
+    @ObservedObject var vm: SignalsViewModel
+    let selectedSymbol: String
+    let initialCategory: ChartMarketCategory
+    let onSelect: (ChartSymbolEntry) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var selectedCategory: ChartMarketCategory
+    @State private var searchText = ""
+
+    init(
+        vm: SignalsViewModel,
+        selectedSymbol: String,
+        initialCategory: ChartMarketCategory,
+        onSelect: @escaping (ChartSymbolEntry) -> Void
+    ) {
+        self.vm = vm
+        self.selectedSymbol = selectedSymbol
+        self.initialCategory = initialCategory
+        self.onSelect = onSelect
+        _selectedCategory = State(initialValue: initialCategory)
+    }
+
+    private var searchPrompt: String {
+        switch selectedCategory {
+        case .crypto: return "جست‌وجوی کریپتو (مثلاً BTC، DOGEBTC، USDT.D)"
+        case .forex: return "جست‌وجوی فارکس، طلا و سهام (مثلاً XAUUSD، AAPL)"
+        case .iranStocks: return "جست‌وجوی نماد بورس ایران (مثلاً فولاد، فارس)"
+        }
+    }
+
+    private func filtered(_ entries: [ChartSymbolEntry]) -> [ChartSymbolEntry] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return entries }
+        return entries.filter { $0.matches(query) }
+    }
+
+    private var groupedSections: [(title: String, entries: [ChartSymbolEntry])] {
+        switch selectedCategory {
+        case .crypto:
+            return [
+                ("جفت‌های دلاری (USDT)", filtered(ChartSymbolCatalog.cryptoUSDTSymbols)),
+                ("شاخص‌های کریپتو", filtered(ChartSymbolCatalog.indexSymbols)),
+                ("جفت‌های بیت‌کوینی (BTC)", filtered(ChartSymbolCatalog.cryptoBTCSymbols))
+            ].filter { !$0.entries.isEmpty }
+        case .forex:
+            return [
+                ("فارکس، طلا و کالاها", filtered(ChartSymbolCatalog.forexSymbols)),
+                ("سهام و شاخص‌های جهانی", filtered(ChartSymbolCatalog.usStockSymbols))
+            ].filter { !$0.entries.isEmpty }
+        case .iranStocks:
+            let items = filtered(ChartSymbolCatalog.iranStockSymbols)
+            return items.isEmpty ? [] : [("سهام بورس ایران (روزانه 1D)", items)]
+        }
+    }
+
+    private var customSymbolEntry: ChartSymbolEntry? {
+        let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let isPersian = ChartSymbolCatalog.isIranStock(trimmed)
+        let cleaned = isPersian
+            ? trimmed
+            : trimmed.uppercased().replacingOccurrences(of: "/", with: "").replacingOccurrences(of: " ", with: "")
+        guard !cleaned.isEmpty else { return nil }
+        if !isPersian {
+            let valid = cleaned.allSatisfy { $0.isLetter || $0.isNumber || $0 == "." || $0 == "-" || $0 == "=" || $0 == ":" || $0 == "_" }
+            guard valid else { return nil }
+        }
+        if ChartSymbolCatalog.entry(for: cleaned) != nil { return nil }
+        let targetCategory: ChartMarketCategory = isPersian ? .iranStocks : (selectedCategory == .iranStocks ? ChartSymbolCatalog.category(for: cleaned) : selectedCategory)
+        return ChartSymbolEntry(
+            id: cleaned,
+            ticker: ChartSymbolCatalog.displayTicker(for: cleaned),
+            name: cleaned,
+            faName: isPersian ? "نماد بورس ایران (روزانه)" : "نماد دلخواه",
+            category: targetCategory
+        )
+    }
+
+    private func liveSignals(for symbol: String) -> [OteSignal] {
+        vm.liveSignals(forSymbol: symbol)
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                Picker("بازار", selection: $selectedCategory) {
+                    ForEach(ChartMarketCategory.allCases) { cat in
+                        Text(cat.title).tag(cat)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal)
+                .padding(.vertical, 8)
+
+                List {
+                    if let custom = customSymbolEntry {
+                        Section("افزودن نماد دلخواه") {
+                            Button {
+                                onSelect(custom)
+                            } label: {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(custom.ticker)
+                                            .font(custom.isIranStock ? .headline : .system(.headline, design: .monospaced))
+                                        Text(custom.faName)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Label("باز کردن چارت", systemImage: "plus.circle.fill")
+                                        .font(.caption.bold())
+                                        .foregroundStyle(Color.accentColor)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    if groupedSections.isEmpty {
+                        Section(selectedCategory.title) {
+                            ContentUnavailableView(
+                                "نمادی پیدا نشد",
+                                systemImage: "magnifyingglass",
+                                description: Text("عبارت دیگری جست‌وجو کنید یا نماد را بدون فاصله وارد کنید (مثل DOGEBTC یا فولاد).")
+                            )
+                        }
+                    } else {
+                        ForEach(groupedSections, id: \.title) { section in
+                            Section(section.title) {
+                                ForEach(section.entries) { entry in
+                                    let live = liveSignals(for: entry.id).first
+                                    let selected = entry.id.uppercased() == selectedSymbol.uppercased()
+                                    Button {
+                                        onSelect(entry)
+                                    } label: {
+                                        HStack(spacing: 8) {
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                HStack(spacing: 6) {
+                                                    Text(entry.ticker)
+                                                        .font(entry.isIranStock ? .subheadline.bold() : .system(.subheadline, design: .monospaced).bold())
+                                                        .environment(\.layoutDirection, entry.isIranStock ? .rightToLeft : .leftToRight)
+                                                    if entry.isIranStock {
+                                                        Text("1D")
+                                                            .font(.caption2.bold())
+                                                            .padding(.horizontal, 5)
+                                                            .padding(.vertical, 1)
+                                                            .background(Color.teal.opacity(0.15), in: RoundedRectangle(cornerRadius: 4))
+                                                            .foregroundStyle(.teal)
+                                                    }
+                                                    if selected {
+                                                        Image(systemName: "checkmark.circle.fill")
+                                                            .font(.caption)
+                                                            .foregroundStyle(Color.accentColor)
+                                                    }
+                                                }
+                                                Text(entry.faName)
+                                                    .font(.caption)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                            Spacer()
+                                            if let live {
+                                                HStack(spacing: 4) {
+                                                    Circle()
+                                                        .fill(Color.green)
+                                                        .frame(width: 6, height: 6)
+                                                    Text("\(live.isBuy ? "خرید" : "فروش") · \(live.tfLabel)")
+                                                }
+                                                .font(.caption2.bold())
+                                                .padding(.horizontal, 7)
+                                                .padding(.vertical, 3)
+                                                .background(Color.green.opacity(0.14), in: Capsule())
+                                                .foregroundStyle(.green)
+                                            }
+                                        }
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+                }
+                .listStyle(.insetGrouped)
+            }
+            .searchable(text: $searchText, prompt: searchPrompt)
+            .navigationTitle("انتخاب نماد چارت")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("بستن") { dismiss() }
+                }
+            }
+        }
+        .environment(\.layoutDirection, .rightToLeft)
     }
 }

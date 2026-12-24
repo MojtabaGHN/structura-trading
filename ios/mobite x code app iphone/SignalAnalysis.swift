@@ -24,6 +24,9 @@ nonisolated struct SignalAnalysisResponse: Codable {
                 stableZoneId: $0.stableZoneId,
                 reasonFa: $0.reasonFa,
                 pendingOte: nil,
+                conflictingOte: nil,
+                alternativeZones: nil,
+                candidateZones: nil,
                 geometry: nil
             )
         }
@@ -71,14 +74,92 @@ nonisolated struct AnalysisWitness: Codable {
     let stableZoneId: String?
     let reasonFa: String?
     let pendingOte: PendingOteAnalysis?
+    let conflictingOte: WitnessZoneSummary?
+    let alternativeZones: [WitnessZoneSummary]?
+    let candidateZones: [WitnessZoneSummary]?
     let geometry: AnalysisGeometry?
 }
 
 nonisolated struct PendingOteAnalysis: Codable {
+    let kind: String?
     let label: String?
     let direction: String?
     let fib618: Double?
     let fib786: Double?
+    let distancePct: Double?
+
+    var chartOverlay: ChartOverlay? {
+        guard let first = fib618, let second = fib786,
+              first.isFinite, second.isFinite, first > 0, second > 0, first != second,
+              let direction, ["bullish", "bearish"].contains(direction) else { return nil }
+        return ChartOverlay(zoneLow: min(first, second), zoneHigh: max(first, second),
+                            fib618: first, fib786: second, isBuy: direction == "bullish")
+    }
+}
+
+nonisolated struct WitnessZoneSummary: Codable {
+    let stableZoneId: String?
+    let kind: String?
+    let scope: String?
+    let label: String?
+    let direction: String?
+    let startTime: Double?
+    let endTime: Double?
+    let startPrice: Double?
+    let endPrice: Double?
+    let fib618: Double?
+    let fib705: Double?
+    let fib786: Double?
+    let retracementPct: Double?
+
+    var chartOverlay: ChartOverlay? {
+        guard let first = fib618, let second = fib786,
+              first.isFinite, second.isFinite, first > 0, second > 0, first != second,
+              let direction, ["bullish", "bearish"].contains(direction) else { return nil }
+        return ChartOverlay(zoneLow: min(first, second), zoneHigh: max(first, second),
+                            fib618: first, fib786: second, isBuy: direction == "bullish")
+    }
+
+    func toFallbackGeometry() -> AnalysisGeometry? {
+        guard let f618 = fib618, let f786 = fib786,
+              f618.isFinite, f786.isFinite, f618 > 0, f786 > 0, f618 != f786,
+              let st = startTime, let et = endTime, st.isFinite, et.isFinite, et >= st,
+              let sp = startPrice, let ep = endPrice, sp.isFinite, ep.isFinite else {
+            return nil
+        }
+        let wave = AnalysisWave(
+            origin: AnalysisAnchor(time: st, price: sp, badgeText: "ORIGIN"),
+            extreme: AnalysisAnchor(time: et, price: ep, badgeText: nil),
+            impulseGuideStyle: AnalysisGuideStyle(dashed: true, colorHex: "#9333EA")
+        )
+        let zone = AnalysisZone(
+            stableZoneId: stableZoneId,
+            label: label ?? "OTE",
+            direction: direction,
+            boxStartTime: et,
+            boxEndTime: et,
+            extendRightBars: 24,
+            fib618: f618,
+            fib705: fib705 ?? (f618 + f786) / 2,
+            fib786: f786,
+            borderStyle: "dashed",
+            levels: nil,
+            colors: nil
+        )
+        return AnalysisGeometry(
+            viewport: nil,
+            wave: wave,
+            oteZone: zone,
+            triggerBreak: nil,
+            breaks: nil,
+            pivots: nil,
+            waveLegs: nil,
+            powerCallouts: nil,
+            renderRules: nil,
+            liveCandle: nil,
+            powerComparison: nil
+        )
+    }
 }
 
 nonisolated struct AnalysisGeometry: Codable {
@@ -224,19 +305,71 @@ enum SignalAnalysisService {
         private var inFlight: [String: Task<SignalAnalysisResponse, Error>] = [:]
         private var lastPrefetch: [String: Date] = [:]
 
+        private static var snapshotDirectory: URL {
+            URL.cachesDirectory
+                .appending(path: "StructuraCache", directoryHint: .isDirectory)
+                .appending(path: "SignalAnalysisSnapshot", directoryHint: .isDirectory)
+        }
+
+        private static func snapshotFileURL(for key: String) -> URL {
+            let safe = Data(key.utf8).base64EncodedString()
+                .replacingOccurrences(of: "/", with: "_")
+                .replacingOccurrences(of: "+", with: "-")
+                .replacingOccurrences(of: "=", with: "")
+            return snapshotDirectory.appending(path: "\(safe).json")
+        }
+
         func get(_ key: String) -> SignalAnalysisResponse? {
             guard let entry = entries[key], Date().timeIntervalSince(entry.savedAt) < 30 else {
-                entries.removeValue(forKey: key)
                 return nil
             }
             return entry.response
         }
 
+        func getLastKnown(_ key: String) -> SignalAnalysisResponse? {
+            if let entry = entries[key] {
+                return entry.response
+            }
+            let url = Self.snapshotFileURL(for: key)
+            guard let data = try? Data(contentsOf: url),
+                  let decoded = try? JSONDecoder().decode(SignalAnalysisResponse.self, from: data) else {
+                return nil
+            }
+            entries[key] = Entry(response: decoded, savedAt: Date.distantPast)
+            return decoded
+        }
+
         func set(_ key: String, response: SignalAnalysisResponse) {
             entries[key] = Entry(response: response, savedAt: Date())
-            if entries.count > 40,
+            if entries.count > 48,
                let oldest = entries.min(by: { $0.value.savedAt < $1.value.savedAt })?.key {
                 entries.removeValue(forKey: oldest)
+            }
+            persistSnapshot(key: key, response: response)
+        }
+
+        private func persistSnapshot(key: String, response: SignalAnalysisResponse) {
+            let dir = Self.snapshotDirectory
+            let fileURL = Self.snapshotFileURL(for: key)
+            Task.detached(priority: .utility) {
+                guard let data = try? JSONEncoder().encode(response) else { return }
+                let fm = FileManager.default
+                try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                try? data.write(to: fileURL, options: .atomic)
+                if let files = try? fm.contentsOfDirectory(
+                    at: dir,
+                    includingPropertiesForKeys: [.contentModificationDateKey],
+                    options: .skipsHiddenFiles
+                ), files.count > 40 {
+                    let sorted = files.sorted { lhs, rhs in
+                        let lDate = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                        let rDate = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                        return lDate < rDate
+                    }
+                    for obsolete in sorted.prefix(files.count - 40) {
+                        try? fm.removeItem(at: obsolete)
+                    }
+                }
             }
         }
 
@@ -285,6 +418,16 @@ enum SignalAnalysisService {
 
     static func cachedLive(baseURL: String, signalID: String, wide: Bool = false) async -> SignalAnalysisResponse? {
         await cache.get("\(baseURL)|\(signalID)|\(wide)")
+    }
+
+    static func lastKnownLive(baseURL: String, signalID: String, wide: Bool = false) async -> SignalAnalysisResponse? {
+        if let hit = await cache.getLastKnown("\(baseURL)|\(signalID)|\(wide)") {
+            return hit
+        }
+        if wide {
+            return await cache.getLastKnown("\(baseURL)|\(signalID)|false")
+        }
+        return nil
     }
 
     static func prefetchLive(baseURL: String, signalID: String, symbol: String, timeframe: String) async {
@@ -480,23 +623,27 @@ nonisolated func analysisColor(_ hex: String?, fallback: Color) -> Color {
 /// Rounded label in the server chart style (white pill with a coloured border, or a solid badge).
 private nonisolated func drawPill(_ context: inout GraphicsContext, _ text: String, at point: CGPoint,
                                   anchor: UnitPoint = .center, textColor: Color, fill: Color, border: Color?,
-                                  size fontSize: CGFloat = 9, within bounds: CGRect? = nil,
+                                  size fontSize: CGFloat = 9, compact: Bool = false, within bounds: CGRect? = nil,
                                   avoiding occupied: inout [CGRect]) {
     let resolved = context.resolve(Text(verbatim: text).font(ServerChartFonts.mono(fontSize, bold: true))
         .foregroundColor(textColor))
     let measured = resolved.measure(in: CGSize(width: 400, height: 40))
-    let size = CGSize(width: measured.width + 10, height: measured.height + 4)
+    let size = CGSize(
+        width: measured.width + (compact ? 5 : 10),
+        height: measured.height + (compact ? 2 : 4)
+    )
     var origin = CGPoint(x: point.x - size.width * anchor.x, y: point.y - size.height * anchor.y)
     if let bounds {
         if bounds.width > size.width { origin.x = min(max(origin.x, bounds.minX), bounds.maxX - size.width) }
         if bounds.height > size.height { origin.y = min(max(origin.y, bounds.minY), bounds.maxY - size.height) }
     }
     let rect = CGRect(origin: origin, size: size)
-    if occupied.contains(where: { $0.intersects(rect.insetBy(dx: -2, dy: -2)) }) { return }
+    let spacing: CGFloat = compact ? -1 : -2
+    if occupied.contains(where: { $0.intersects(rect.insetBy(dx: spacing, dy: spacing)) }) { return }
     occupied.append(rect)
-    let path = Path(roundedRect: rect, cornerRadius: 4)
+    let path = Path(roundedRect: rect, cornerRadius: compact ? 2.5 : 4)
     context.fill(path, with: .color(fill))
-    if let border { context.stroke(path, with: .color(border), lineWidth: 1) }
+    if let border { context.stroke(path, with: .color(border), lineWidth: compact ? 0.6 : 1) }
     context.draw(resolved, at: CGPoint(x: rect.midX, y: rect.midY), anchor: .center)
 }
 
@@ -518,6 +665,10 @@ nonisolated func drawSignalAnalysis(_ context: inout GraphicsContext, geometry: 
     var clipped = context
     clipped.clip(to: Path(plot))
     let serverStyle = layout.serverStyle
+    let compact = !serverStyle
+    let pillSize: CGFloat = serverStyle ? 9 : 6
+    let legPillSize: CGFloat = serverStyle ? 9 : 5.5
+    let otePillSize: CGFloat = serverStyle ? 10 : 6.2
     var occupiedLabels: [CGRect] = []
 
     let palette = geometry.renderRules?.palette
@@ -545,9 +696,13 @@ nonisolated func drawSignalAnalysis(_ context: inout GraphicsContext, geometry: 
     func zoneBox(_ zone: AnalysisZone) -> ZoneBox? {
         let left: CGFloat? = x(zone.boxStartTime) ?? (zone.boxStartTime < candles[0].time ? plot.minX : nil)
         guard let left, zone.boxStartTime <= candles[candles.count - 1].time else { return nil }
-        let latest = geometry.liveCandle?.time ?? zone.boxEndTime
-        let right = min(plot.maxX - (serverStyle ? 20 : 0),
-                        (x(latest) ?? plot.maxX) + CGFloat(max(0, zone.extendRightBars ?? 0)) * step)
+        let snapshotEnd = max(zone.boxEndTime, geometry.liveCandle?.time ?? 0)
+        let liveTail = candles[candles.count - 1].time
+        let latest = (liveTail > snapshotEnd && liveTail - snapshotEnd <= intervalSeconds * 40) ? liveTail : snapshotEnd
+        let anchorX = x(latest) ?? (latest > candles[candles.count - 1].time ? plot.maxX : nil)
+        guard let anchorX else { return nil }
+        let right = min(plot.maxX - (serverStyle ? 20 : 4),
+                        anchorX + CGFloat(max(0, zone.extendRightBars ?? 0)) * step)
         guard right > left else { return nil }
         return ZoneBox(left: left, right: right,
                        upper: priceY(max(zone.fib618, zone.fib786)), lower: priceY(min(zone.fib618, zone.fib786)))
@@ -573,18 +728,19 @@ nonisolated func drawSignalAnalysis(_ context: inout GraphicsContext, geometry: 
         line.move(to: CGPoint(x: start, y: y))
         line.addLine(to: CGPoint(x: end, y: y))
         if item.isTrigger == true {
-            clipped.fill(Path(CGRect(x: start, y: y - 3, width: end - start, height: 6)), with: .color(color.opacity(0.14)))
-            clipped.stroke(line, with: .color(color), style: StrokeStyle(lineWidth: 2.5, dash: [5, 3]))
+            let glowHalf: CGFloat = serverStyle ? 3 : 1.5
+            clipped.fill(Path(CGRect(x: start, y: y - glowHalf, width: end - start, height: glowHalf * 2)), with: .color(color.opacity(0.14)))
+            clipped.stroke(line, with: .color(color), style: StrokeStyle(lineWidth: serverStyle ? 2.5 : 1.4, dash: serverStyle ? [5, 3] : [4, 2.5]))
         } else {
-            clipped.stroke(line, with: .color(color), style: StrokeStyle(lineWidth: 1, dash: analysisDash(item.lineStyle ?? "dotted")))
+            clipped.stroke(line, with: .color(color), style: StrokeStyle(lineWidth: serverStyle ? 1 : 0.75, dash: analysisDash(item.lineStyle ?? "dotted")))
         }
     }
 
     if !aboveCandles {
         if let zone = geometry.oteZone, let box = zoneBox(zone) {
             let rect = CGRect(x: box.left, y: box.upper, width: box.right - box.left, height: box.lower - box.upper)
-            clipped.fill(Path(rect), with: .color(tint.opacity(0.12)))
-            clipped.stroke(Path(rect), with: .color(tint), style: StrokeStyle(lineWidth: 1.5, dash: zone.borderStyle == "dashed" ? [4, 3] : []))
+            clipped.fill(Path(rect), with: .color(tint.opacity(0.10)))
+            clipped.stroke(Path(rect), with: .color(tint), style: StrokeStyle(lineWidth: serverStyle ? 1.5 : 0.9, dash: zone.borderStyle == "dashed" ? [4, 3] : []))
         }
         for item in breaks where item.isTrigger != true && item.drawLayer != "above_candles" { drawBreakLine(item) }
         return
@@ -592,82 +748,17 @@ nonisolated func drawSignalAnalysis(_ context: inout GraphicsContext, geometry: 
 
     for item in breaks where item.isTrigger == true || item.drawLayer == "above_candles" { drawBreakLine(item) }
 
-    // Break labels: white pills on the line, a solid badge below the trigger break.
-    for item in breaks {
-        guard item.level.isFinite, let (start, end) = visibleBreakSpan(item),
-              let label = item.badgeText ?? item.shortLabel else { continue }
-        let color = analysisColor(item.colorHex, fallback: .green)
-        let y = priceY(item.level)
-        let mid = (start + end) / 2
-        if item.isTrigger == true {
-            drawPill(&clipped, label, at: CGPoint(x: mid, y: y + (serverStyle ? -15 : 16)), textColor: .white, fill: color, border: nil, within: plot, avoiding: &occupiedLabels)
-            for cx in [x(item.startTime), x(item.endTime)].compactMap({ $0 }) {
-                let ring = Path(ellipseIn: CGRect(x: cx - 4, y: y - 4, width: 8, height: 8))
-                clipped.fill(ring, with: .color(.white))
-                clipped.stroke(ring, with: .color(color), lineWidth: 2)
-            }
-        } else {
-            drawPill(&clipped, label, at: CGPoint(x: mid, y: y - 11), textColor: color, fill: pillFill,
-                     border: color.opacity(0.5), within: plot, avoiding: &occupiedLabels)
-        }
-    }
-
-    // Wave power on each leg, hidden when the impulse/pullback callouts already show it.
-    let hasCallouts = geometry.powerCallouts?.impulse != nil || geometry.powerCallouts?.pullback != nil
-    let hidesSignalLegs = geometry.renderRules?.hideWaveLegPowerWhenCalloutPresent == true && hasCallouts
-    for leg in geometry.waveLegs ?? [] {
-        guard let power = leg.power, leg.startPrice.isFinite, leg.endPrice.isFinite else { continue }
-        if hidesSignalLegs, leg.isSignalImpulse == true || leg.isSignalPullback == true { continue }
-        // Legs whose middle is outside the visible candles are skipped instead of piling up at the edge.
-        guard let midX = x((leg.startTime + leg.endTime) / 2) else { continue }
-        let color = analysisColor(leg.colorHex, fallback: .secondary)
-        drawPill(&clipped, power.formatted(.number.locale(Locale(identifier: "en_US_POSIX")).precision(.fractionLength(1))),
-                 at: CGPoint(x: midX, y: priceY((leg.startPrice + leg.endPrice) / 2)),
-                 textColor: color, fill: pillFill, border: color.opacity(0.35), within: plot, avoiding: &occupiedLabels)
-    }
-
     // Pivot dots sit just outside the swing extreme.
     for pivot in geometry.pivots ?? [] {
         guard pivot.price.isFinite, let px = x(pivot.time) else { continue }
         let isHigh = pivot.type == "high" || (pivot.type == nil && (pivot.label?.contains("H") ?? false))
-        let cy = priceY(pivot.price) + (isHigh ? -7 : 7)
+        let cy = priceY(pivot.price) + (isHigh ? (serverStyle ? -7 : -4.5) : (serverStyle ? 7 : 4.5))
+        let dotR: CGFloat = serverStyle ? 2.5 : 1.75
         let color = analysisColor(pivot.colorHex, fallback: isHigh ? .red : .green)
-        clipped.fill(Path(ellipseIn: CGRect(x: px - 2.5, y: cy - 2.5, width: 5, height: 5)), with: .color(color))
+        clipped.fill(Path(ellipseIn: CGRect(x: px - dotR, y: cy - dotR, width: dotR * 2, height: dotR * 2)), with: .color(color))
     }
 
-    // Impulse guide with ring anchors and the origin badge.
-    if let wave = geometry.wave, let start = x(wave.origin.time), let end = x(wave.extreme.time) {
-        let color = analysisColor(wave.impulseGuideStyle?.colorHex, fallback: purple)
-        var line = Path()
-        line.move(to: CGPoint(x: start, y: priceY(wave.origin.price)))
-        line.addLine(to: CGPoint(x: end, y: priceY(wave.extreme.price)))
-        clipped.stroke(line, with: .color(color), style: StrokeStyle(lineWidth: 1.5, dash: wave.impulseGuideStyle?.dashed == false ? [] : [5, 4]))
-        let originIsHigh = wave.origin.price > wave.extreme.price
-        for (anchor, isOrigin) in [(wave.origin, true), (wave.extreme, false)] {
-            guard let cx = x(anchor.time) else { continue }
-            let cy = priceY(anchor.price)
-            let ring = Path(ellipseIn: CGRect(x: cx - 5, y: cy - 5, width: 10, height: 10))
-            clipped.fill(ring, with: .color(.white))
-            clipped.stroke(ring, with: .color(color), lineWidth: 2)
-            if let label = anchor.badgeText {
-                let above = isOrigin ? originIsHigh : !originIsHigh
-                drawPill(&clipped, label, at: CGPoint(x: cx, y: cy + (above ? -16 : 16)), textColor: .white,
-                         fill: color, border: nil, within: plot, avoiding: &occupiedLabels)
-            }
-        }
-    }
-
-    // Impulse / pullback power callouts, coloured by the server.
-    for callout in [geometry.powerCallouts?.impulse, geometry.powerCallouts?.pullback].compactMap({ $0 }) {
-        guard let start = x(callout.startTime), let end = x(callout.endTime) else { continue }
-        let border = analysisColor(callout.borderHex, fallback: .secondary)
-        drawPill(&clipped, callout.label,
-                 at: CGPoint(x: (start + end) / 2, y: (priceY(callout.startPrice) + priceY(callout.endPrice)) / 2),
-                 textColor: analysisColor(callout.textHex, fallback: .primary),
-                 fill: analysisColor(callout.bgHex, fallback: pillFill), border: border, within: plot, avoiding: &occupiedLabels)
-    }
-
-    // OTE levels, their pills, the zone label and the axis price tags.
+    // OTE levels, their pills, the zone label and the axis price tags (highest label priority).
     if let zone = geometry.oteZone, let box = zoneBox(zone) {
         var fallbackLevels = [AnalysisLevel(tag: "0.618", price: zone.fib618, isHitLevel: false, lineStyle: "solid")]
         if let middle = zone.fib705 {
@@ -683,40 +774,127 @@ nonisolated func drawSignalAnalysis(_ context: inout GraphicsContext, geometry: 
             line.move(to: CGPoint(x: box.left, y: y))
             line.addLine(to: CGPoint(x: box.right, y: y))
             clipped.stroke(line, with: .color(isHit ? tint : tint.opacity(0.75)),
-                           style: StrokeStyle(lineWidth: isHit ? 2 : 1, dash: analysisDash(level.lineStyle == "dashed" ? "dashed" : nil)))
+                           style: StrokeStyle(lineWidth: isHit ? (serverStyle ? 2 : 1.2) : (serverStyle ? 1 : 0.75),
+                                              dash: analysisDash(level.lineStyle == "dashed" ? "dashed" : nil)))
             drawPill(&clipped, level.tag, at: CGPoint(x: box.right - 3, y: y), anchor: UnitPoint(x: 1, y: 0.5),
                      textColor: isHit ? .white : purpleText, fill: isHit ? tint : pillFill, border: tint.opacity(0.7),
-                     avoiding: &occupiedLabels)
+                     size: pillSize, compact: compact, avoiding: &occupiedLabels)
         }
 
         let arrow = zone.direction == "bearish" ? "\u{2198}" : "\u{2197}"
         let liveX = geometry.liveCandle.flatMap { x($0.time) }
-        let labelBounds = CGRect(x: box.left + 2, y: plot.minY, width: max(0, box.right - box.left - 52), height: plot.height)
+        let rightReserve: CGFloat = serverStyle ? 54 : 36
+        let labelBounds = CGRect(x: box.left + 2, y: plot.minY, width: max(0, box.right - box.left - rightReserve), height: plot.height)
         drawPill(&clipped, arrow + " " + (zone.label ?? "OTE"),
-                 at: CGPoint(x: (liveX ?? box.left) + 12, y: (box.upper + box.lower) / 2),
-                 anchor: UnitPoint(x: 0, y: 0.5), textColor: purpleText, fill: pillFill, border: tint, size: 10, within: labelBounds, avoiding: &occupiedLabels)
+                 at: CGPoint(x: (liveX ?? box.left) + (serverStyle ? 12 : 8), y: (box.upper + box.lower) / 2),
+                 anchor: UnitPoint(x: 0, y: 0.5), textColor: purpleText, fill: pillFill, border: tint,
+                 size: otePillSize, compact: compact, within: labelBounds, avoiding: &occupiedLabels)
 
         // Axis price tags for the 0.618 and 0.786 levels, drawn over the price axis.
+        let lastY = priceY(layout.lastPrice)
+        let tagHeight: CGFloat = serverStyle ? 16 : 12
+        let tagWidth: CGFloat = serverStyle ? 108 : 55
+        var drawnTagYs: [CGFloat] = []
         for price in [zone.fib618, zone.fib786] where price.isFinite {
             let y = priceY(price)
-            guard y >= 9, y <= plot.height - 9 else { continue }
-            if serverStyle, abs(y - priceY(layout.lastPrice)) < 18 { continue }
+            guard y >= tagHeight / 2 + 1, y <= plot.height - tagHeight / 2 - 1 else { continue }
+            if abs(y - lastY) < (serverStyle ? 18 : 13) { continue }
+            if !serverStyle, drawnTagYs.contains(where: { abs($0 - y) < tagHeight + 1 }) { continue }
+            drawnTagYs.append(y)
             let isHit = levels.contains { $0.isHitLevel == true && abs($0.price - price) < abs(price) * 1e-9 + 1e-15 }
-            let tag = Path(roundedRect: CGRect(x: plot.maxX + 1, y: y - 8, width: serverStyle ? 108 : 62, height: 16), cornerRadius: 3)
-            context.fill(tag, with: .color(isHit ? tint : tint.opacity(0.1)))
-            context.stroke(tag, with: .color(tint.opacity(0.6)), lineWidth: 1)
-            context.draw(Text(layout.priceText(price)).font(ServerChartFonts.mono(9, bold: true))
+            let tagRect = CGRect(x: plot.maxX + 1, y: y - tagHeight / 2, width: tagWidth, height: tagHeight)
+            let tag = Path(roundedRect: tagRect, cornerRadius: serverStyle ? 3 : 2.5)
+            if !isHit && !serverStyle {
+                context.fill(tag, with: .color(ChartPalette.background))
+            }
+            context.fill(tag, with: .color(isHit ? tint : tint.opacity(serverStyle ? 0.1 : 0.14)))
+            context.stroke(tag, with: .color(tint.opacity(0.6)), lineWidth: serverStyle ? 1 : 0.7)
+            context.draw(Text(layout.priceText(price)).font(ServerChartFonts.mono(serverStyle ? 9 : 7, bold: true))
                             .foregroundColor(isHit ? .white : purpleText),
-                         at: CGPoint(x: plot.maxX + (serverStyle ? 7 : 32), y: y),
+                         at: CGPoint(x: serverStyle ? plot.maxX + 7 : tagRect.midX, y: y),
                          anchor: serverStyle ? .leading : .center)
         }
     }
 
+    // Impulse guide with ring anchors and the origin badge.
+    if let wave = geometry.wave, let start = x(wave.origin.time), let end = x(wave.extreme.time) {
+        let color = analysisColor(wave.impulseGuideStyle?.colorHex, fallback: purple)
+        var line = Path()
+        line.move(to: CGPoint(x: start, y: priceY(wave.origin.price)))
+        line.addLine(to: CGPoint(x: end, y: priceY(wave.extreme.price)))
+        clipped.stroke(line, with: .color(color), style: StrokeStyle(lineWidth: serverStyle ? 1.5 : 1.0, dash: wave.impulseGuideStyle?.dashed == false ? [] : [5, 4]))
+        let originIsHigh = wave.origin.price > wave.extreme.price
+        let anchorRadius: CGFloat = serverStyle ? 5 : 3
+        let anchorOffset: CGFloat = serverStyle ? 16 : 10
+        for (anchor, isOrigin) in [(wave.origin, true), (wave.extreme, false)] {
+            guard let cx = x(anchor.time) else { continue }
+            let cy = priceY(anchor.price)
+            let ring = Path(ellipseIn: CGRect(x: cx - anchorRadius, y: cy - anchorRadius, width: anchorRadius * 2, height: anchorRadius * 2))
+            clipped.fill(ring, with: .color(.white))
+            clipped.stroke(ring, with: .color(color), lineWidth: serverStyle ? 2 : 1.2)
+            if let label = anchor.badgeText {
+                let above = isOrigin ? originIsHigh : !originIsHigh
+                drawPill(&clipped, label, at: CGPoint(x: cx, y: cy + (above ? -anchorOffset : anchorOffset)), textColor: .white,
+                         fill: color, border: nil, size: pillSize, compact: compact, within: plot, avoiding: &occupiedLabels)
+            }
+        }
+    }
+
+    // Impulse / pullback power callouts, coloured by the server.
+    for callout in [geometry.powerCallouts?.impulse, geometry.powerCallouts?.pullback].compactMap({ $0 }) {
+        guard let start = x(callout.startTime), let end = x(callout.endTime) else { continue }
+        let border = analysisColor(callout.borderHex, fallback: .secondary)
+        drawPill(&clipped, callout.label,
+                 at: CGPoint(x: (start + end) / 2, y: (priceY(callout.startPrice) + priceY(callout.endPrice)) / 2),
+                 textColor: analysisColor(callout.textHex, fallback: .primary),
+                 fill: analysisColor(callout.bgHex, fallback: pillFill), border: border,
+                 size: pillSize, compact: compact, within: plot, avoiding: &occupiedLabels)
+    }
+
+    // Break labels: trigger break badge first, then supporting structural breaks.
+    let orderedBreaks = breaks.filter { $0.isTrigger == true } + breaks.filter { $0.isTrigger != true }
+    for item in orderedBreaks {
+        guard item.level.isFinite, let (start, end) = visibleBreakSpan(item),
+              let label = item.badgeText ?? item.shortLabel else { continue }
+        let color = analysisColor(item.colorHex, fallback: .green)
+        let y = priceY(item.level)
+        let mid = (start + end) / 2
+        if item.isTrigger == true {
+            drawPill(&clipped, label, at: CGPoint(x: mid, y: y + (serverStyle ? -15 : 10)), textColor: .white, fill: color, border: nil,
+                     size: pillSize, compact: compact, within: plot, avoiding: &occupiedLabels)
+            let ringRadius: CGFloat = serverStyle ? 4 : 2.5
+            for cx in [x(item.startTime), x(item.endTime)].compactMap({ $0 }) {
+                let ring = Path(ellipseIn: CGRect(x: cx - ringRadius, y: y - ringRadius, width: ringRadius * 2, height: ringRadius * 2))
+                clipped.fill(ring, with: .color(.white))
+                clipped.stroke(ring, with: .color(color), lineWidth: serverStyle ? 2 : 1.2)
+            }
+        } else {
+            drawPill(&clipped, label, at: CGPoint(x: mid, y: y - (serverStyle ? 11 : 8)), textColor: color, fill: pillFill,
+                     border: color.opacity(0.5), size: pillSize, compact: compact, within: plot, avoiding: &occupiedLabels)
+        }
+    }
+
+    // Wave power on each leg, hidden when the impulse/pullback callouts already show it.
+    let hasCallouts = geometry.powerCallouts?.impulse != nil || geometry.powerCallouts?.pullback != nil
+    let hidesSignalLegs = geometry.renderRules?.hideWaveLegPowerWhenCalloutPresent == true && hasCallouts
+    for leg in geometry.waveLegs ?? [] {
+        guard let power = leg.power, leg.startPrice.isFinite, leg.endPrice.isFinite else { continue }
+        if hidesSignalLegs, leg.isSignalImpulse == true || leg.isSignalPullback == true { continue }
+        // Legs whose middle is outside the visible candles are skipped instead of piling up at the edge.
+        guard let midX = x((leg.startTime + leg.endTime) / 2) else { continue }
+        let color = analysisColor(leg.colorHex, fallback: .secondary)
+        drawPill(&clipped, power.formatted(.number.locale(Locale(identifier: "en_US_POSIX")).precision(.fractionLength(1))),
+                 at: CGPoint(x: midX, y: priceY((leg.startPrice + leg.endPrice) / 2)),
+                 textColor: color, fill: pillFill, border: color.opacity(0.35),
+                 size: legPillSize, compact: compact, within: plot, avoiding: &occupiedLabels)
+    }
+
     // Orange ring on the live (signal) candle.
     if let live = geometry.liveCandle, let close = live.close, close.isFinite, let lx = x(live.time) {
-        let ring = Path(ellipseIn: CGRect(x: lx - 7, y: priceY(close) - 7, width: 14, height: 14))
+        let liveR: CGFloat = serverStyle ? 7 : 4.5
+        let ring = Path(ellipseIn: CGRect(x: lx - liveR, y: priceY(close) - liveR, width: liveR * 2, height: liveR * 2))
         clipped.stroke(ring, with: .color(analysisColor(geometry.renderRules?.liveCandleHighlightColorHex,
-                                                        fallback: Color(red: 0.96, green: 0.62, blue: 0.04))), lineWidth: 2)
+                                                        fallback: Color(red: 0.96, green: 0.62, blue: 0.04))), lineWidth: serverStyle ? 2 : 1.3)
     }
 }
 

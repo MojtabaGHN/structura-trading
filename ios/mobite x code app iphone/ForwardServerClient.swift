@@ -115,7 +115,7 @@ struct ForwardServerTrade: Decodable {
     let updatedAt: Int64
 }
 
-struct TelegramSignalAlert: Codable, Identifiable, Hashable {
+nonisolated struct TelegramSignalAlert: Codable, Identifiable, Hashable {
     let stableZoneId: String
     let initialScanMs: Double
     let promotedScanMs: Double?
@@ -178,14 +178,14 @@ private struct ForwardResponse: Decodable {
     let error: String?
 }
 
-private struct LossyTelegramAlert: Decodable {
+private nonisolated struct LossyTelegramAlert: Decodable {
     let value: TelegramSignalAlert?
     init(from decoder: Decoder) {
         self.value = try? TelegramSignalAlert(from: decoder)
     }
 }
 
-private struct ForwardAlertsResponse: Decodable {
+private nonisolated struct ForwardAlertsResponse: Decodable {
     let ok: Bool
     let alerts: [LossyTelegramAlert]?
     let error: String?

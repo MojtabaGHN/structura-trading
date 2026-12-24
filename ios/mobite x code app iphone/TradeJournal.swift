@@ -273,9 +273,10 @@ struct TradePositionLevels {
 struct TradePositionLevelsView: View {
     let levels: TradePositionLevels
     let reference: String?
+    var compact: Bool = false
 
     var body: some View {
-        VStack(spacing: 6) {
+        VStack(spacing: compact ? 3 : 6) {
             HStack {
                 if levels.isLong {
                     Label("لانگ", systemImage: "arrow.up.right").foregroundStyle(ChartPalette.up)
@@ -286,7 +287,7 @@ struct TradePositionLevelsView: View {
                 Text("R:R 1 : \(levels.ratio, format: .number.precision(.fractionLength(0...2)))")
                     .environment(\.layoutDirection, .leftToRight)
             }
-            .fontWeight(.semibold)
+            .font(compact ? .caption2.weight(.semibold) : .caption.weight(.semibold))
 
             HStack(spacing: 8) {
                 level("ورود", price: levels.entry, color: .primary)
@@ -294,9 +295,10 @@ struct TradePositionLevelsView: View {
                 level("تارگت", price: levels.target, color: ChartPalette.up)
             }
         }
-        .font(.caption)
+        .font(compact ? .caption2 : .caption)
         .monospacedDigit()
-        .padding(10)
+        .padding(.horizontal, 10)
+        .padding(.vertical, compact ? 6 : 10)
         .background(.secondary.opacity(0.08), in: .rect(cornerRadius: 10))
     }
 
@@ -475,6 +477,14 @@ struct TradesJournalView: View {
             }
             .refreshable { await store.refresh() }
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    NavigationLink {
+                        StrategySettingsView()
+                    } label: {
+                        Image(systemName: "slider.horizontal.3")
+                    }
+                    .accessibilityLabel("قوانین معامله")
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("خروجی CSV", systemImage: "square.and.arrow.up") {
                         Task {
