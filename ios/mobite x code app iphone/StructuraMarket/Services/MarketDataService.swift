@@ -824,6 +824,10 @@ final class MarketDataService: ObservableObject {
     private var hydratingSymbols: Set<String> = []
     private var hydrationBatchTasks: [UUID: Task<Void, Never>] = [:]
     private let maxConcurrentHydrations = 4
+    /// Last REST quote hydration per symbol in this process. Persisted quotes are
+    /// re-validated once per launch so a stale `previousClose` can't stick forever.
+    private var lastQuoteHydrationAt: [String: Date] = [:]
+    private let quoteHydrationTTL: TimeInterval = 60
     private var hasLoadedCache = false
     private var loadCacheTask: Task<Void, Never>?
     private var persistTask: Task<Void, Never>?
@@ -932,10 +936,23 @@ final class MarketDataService: ObservableObject {
         }
     }
 
-    /// Fetch a quote once (no tick) for a symbol that has no value yet.
+    /// Whether a symbol should be hydrated/refreshed from REST now.
+    ///
+    /// Cached quotes paint instantly, but their `previousClose` may come from an
+    /// older session (or a stale server response). Live ticks only update the
+    /// price, so a bad `previousClose` would otherwise corrupt the daily change
+    /// percentage forever. Re-fetch on first use per process and at most once
+    /// per `quoteHydrationTTL`.
+    private func needsQuoteHydration(for key: String) -> Bool {
+        guard let last = lastQuoteHydrationAt[key] else { return true }
+        return Date().timeIntervalSince(last) >= quoteHydrationTTL
+    }
+
+    /// Fetch a quote once (no tick) for a symbol that has no fresh value yet.
     func hydrateQuoteIfNeeded(symbol: String) async {
         let key = Self.normalize(symbol)
-        if cells[key]?.quote != nil { return }
+        guard needsQuoteHydration(for: key) else { return }
+        lastQuoteHydrationAt[key] = Date()
         if let quote = try? await provider.fetchQuote(symbol: symbol) {
             seedHydratedQuote(quote)
             persistQuotes()
@@ -952,13 +969,16 @@ final class MarketDataService: ObservableObject {
             let key = Self.normalize(raw)
             guard !key.isEmpty,
                   seen.insert(key).inserted,
-                  cells[key]?.quote == nil,
-                  !hydratingSymbols.contains(key) else { continue }
+                  !hydratingSymbols.contains(key),
+                  needsQuoteHydration(for: key) else { continue }
             pending.append(key)
         }
         guard !pending.isEmpty else { return }
         let batchID = UUID()
-        for key in pending { hydratingSymbols.insert(key) }
+        for key in pending {
+            hydratingSymbols.insert(key)
+            lastQuoteHydrationAt[key] = Date()
+        }
         hydrationBatchTasks[batchID] = Task { [weak self] in
             guard let self else { return }
             defer {

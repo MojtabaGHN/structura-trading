@@ -65,10 +65,12 @@ struct MarketCandleChartView: View {
         ZStack {
             if isLoading {
                 MarketChartSkeleton()
+                    .transition(.opacity)
             } else if candles.isEmpty {
                 Color.clear
             } else {
                 chartCanvas
+                    .transition(.opacity)
             }
 
             if let onExpand {
@@ -93,6 +95,7 @@ struct MarketCandleChartView: View {
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: 8))
+        .animation(.easeInOut(duration: 0.18), value: isLoading)
         .onAppear {
             if !hasInitializedWindow {
                 visibleCount = defaultVisibleCount(for: candles.count)
@@ -261,7 +264,10 @@ struct MarketCandleChartView: View {
                 .font(.system(size: 9.5))
                 .monospacedDigit()
                 .foregroundColor(MarketTheme.tertiaryText)
-            context.draw(label, at: CGPoint(x: plotRect.maxX + 6, y: gy), anchor: .leading)
+            // Keep the top/bottom axis labels fully inside the canvas instead of
+            // centering them on the edge gridline where they get clipped in half.
+            let labelY = min(max(gy, 6), plotRect.maxY - 6)
+            context.draw(label, at: CGPoint(x: plotRect.maxX + 6, y: labelY), anchor: .leading)
         }
         context.stroke(gridPath, with: .color(MarketTheme.gridLine), lineWidth: 1)
 

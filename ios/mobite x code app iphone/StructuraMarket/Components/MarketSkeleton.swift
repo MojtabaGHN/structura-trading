@@ -63,53 +63,101 @@ struct MarketSkeletonBar: View {
     }
 }
 
-/// Candlestick chart skeleton: axis column + scattered candle silhouettes.
+/// Candlestick chart skeleton: grid, right price axis, time axis and a
+/// deterministic wave of soft candle silhouettes (wick + body) that read as
+/// "chart loading" rather than a volume histogram.
 struct MarketChartSkeleton: View {
+    /// Matches `MarketCandleChartView` layout so the skeleton → chart swap is seamless.
+    private let axisWidth: CGFloat = 62
+    private let timeAxisHeight: CGFloat = 24
+
     var body: some View {
         GeometryReader { proxy in
-            let w = max(proxy.size.width, 0)
-            let h = max(proxy.size.height, 0)
-            let axisWidth: CGFloat = 56
-            let plotW = max(w - axisWidth, 0)
-            let bars = 28
-            let spacing = max(2, (plotW - CGFloat(bars) * 6) / CGFloat(max(bars - 1, 1)))
+            let size = proxy.size
+            let plotW = max(size.width - axisWidth, 0)
+            let plotH = max(size.height - timeAxisHeight, 0)
 
-            ZStack(alignment: .topLeading) {
-                // Horizontal grid placeholders
-                ForEach(0..<5, id: \.self) { row in
-                    let y = h * CGFloat(row + 1) / 6.0
-                    Rectangle()
-                        .fill(MarketTheme.hairline)
-                        .frame(width: plotW, height: 1)
-                        .offset(x: 0, y: y)
+            Canvas { context, _ in
+                guard plotW > 12, plotH > 12 else { return }
+
+                // Horizontal gridlines + right price-axis placeholder pills.
+                let gridRows = 5
+                var gridPath = Path()
+                for row in 0...gridRows {
+                    let y = plotH * CGFloat(row) / CGFloat(gridRows)
+                    gridPath.move(to: CGPoint(x: 0, y: y))
+                    gridPath.addLine(to: CGPoint(x: plotW, y: y))
+                    let pillY = min(max(y - 4, 2), plotH - 8)
+                    let pill = CGRect(x: plotW + 8, y: pillY, width: 36, height: 8)
+                    context.fill(Path(roundedRect: pill, cornerRadius: 4), with: .color(MarketTheme.chip))
+                }
+                context.stroke(gridPath, with: .color(MarketTheme.gridLine), lineWidth: 1)
+
+                // Axis divider lines.
+                var divider = Path()
+                divider.move(to: CGPoint(x: plotW, y: 0))
+                divider.addLine(to: CGPoint(x: plotW, y: plotH))
+                divider.move(to: CGPoint(x: 0, y: plotH))
+                divider.addLine(to: CGPoint(x: plotW, y: plotH))
+                context.stroke(divider, with: .color(MarketTheme.hairline), lineWidth: 0.75)
+
+                // Candle silhouettes with wicks, arranged along a gentle wave.
+                let candleCount = 26
+                let slot = plotW / CGFloat(candleCount)
+                let bodyWidth = max(min(slot * 0.62, 9), 2.5)
+                let corner = min(bodyWidth / 4, 1.2)
+
+                for i in 0..<candleCount {
+                    let t = Double(i)
+                    let wave = 0.5
+                        + 0.21 * sin(t * 0.42 + 0.6)
+                        + 0.10 * sin(t * 1.37 + 2.1)
+                        + (t / Double(max(candleCount - 1, 1)) - 0.5) * 0.20
+                    let centerFrac = min(max(wave, 0.20), 0.80)
+                    let bodyFrac = 0.05 + abs(sin(t * 1.9 + 0.3)) * 0.09
+                    let bodyHeight = max(bodyFrac * plotH, 5)
+                    let centerX = (CGFloat(i) + 0.5) * slot
+                    let centerY = plotH * (1 - CGFloat(centerFrac))
+                    let wickReach = bodyHeight * (0.30 + 0.28 * abs(cos(t * 2.4)))
+
+                    let wickTop = max(centerY - bodyHeight / 2 - wickReach, 2)
+                    let wickBottom = min(centerY + bodyHeight / 2 + wickReach, plotH - 2)
+                    var wick = Path()
+                    wick.move(to: CGPoint(x: centerX, y: wickTop))
+                    wick.addLine(to: CGPoint(x: centerX, y: wickBottom))
+
+                    let bullish = sin(t * 2.3 + 0.8) > 0
+                    let tint = (bullish ? MarketTheme.bullish : MarketTheme.bearish).opacity(0.28)
+                    context.stroke(wick, with: .color(tint), lineWidth: 1)
+
+                    let bodyRect = CGRect(
+                        x: centerX - bodyWidth / 2,
+                        y: centerY - bodyHeight / 2,
+                        width: bodyWidth,
+                        height: bodyHeight
+                    )
+                    context.fill(Path(roundedRect: bodyRect, cornerRadius: corner), with: .color(tint))
                 }
 
-                // Candle silhouettes with deterministic pseudo-height
-                HStack(alignment: .bottom, spacing: spacing) {
-                    ForEach(0..<bars, id: \.self) { i in
-                        let seed = sin(Double(i) * 1.7) * 0.5 + 0.5
-                        let bodyH = 14 + seed * (h * 0.42)
-                        VStack(spacing: 0) {
-                            Spacer(minLength: 0)
-                            RoundedRectangle(cornerRadius: 1.5)
-                                .fill(MarketTheme.chip)
-                                .frame(width: 6, height: bodyH)
-                                .padding(.bottom, 18 + CGFloat(i % 3) * 10)
-                        }
-                    }
+                // Time-axis placeholder pills below the plot.
+                let timePillCount = 4
+                for i in 0..<timePillCount {
+                    let progress = CGFloat(i) / CGFloat(max(timePillCount - 1, 1))
+                    let pillX = min(max(progress * (plotW - 28), 2), max(plotW - 28, 2))
+                    let pill = CGRect(x: pillX, y: plotH + 9, width: 26, height: 6)
+                    context.fill(Path(roundedRect: pill, cornerRadius: 3), with: .color(MarketTheme.chip))
                 }
-                .frame(width: plotW, height: h, alignment: .bottomLeading)
-
-                // Right price axis placeholders
-                VStack(alignment: .leading, spacing: max(8, h / 7.0)) {
-                    ForEach(0..<5, id: \.self) { _ in
-                        MarketSkeletonBar(width: 40, height: 8, radius: 4, shimmer: false)
-                    }
-                }
-                .offset(x: plotW + 10, y: 12)
             }
-            .frame(width: w, height: h, alignment: .topLeading)
+            .frame(width: size.width, height: size.height)
             .marketShimmer()
         }
     }
+}
+
+#Preview("Chart Skeleton") {
+    MarketChartSkeleton()
+        .frame(width: 390, height: 300)
+        .padding(4)
+        .background(MarketTheme.canvas)
+        .preferredColorScheme(.dark)
 }

@@ -12,3 +12,7 @@ coverage/
 .ote_confirmed_snapshots.json
 .ote_signal_decisions.json
 .telegram_config.json
+
+# Xcode user-specific state
+xcuserdata/
+*.xcuserstate

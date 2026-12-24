@@ -149,3 +149,9 @@
   - **WidgetKit:** نیازمند افزودن Target از نوع Widget Extension و فعال‌سازی App Group در `Signing & Capabilities` داخل رابط Xcode با تیم `P8S7F97828`.
   - **Supabase `forward-journal`:** ابزار `supabase` CLI روی این مک نصب نیست؛ استقرار دستی با `npx supabase functions deploy forward-journal --project-ref mjrubxmysidzcmbvawys --no-verify-jwt` یا از داشبورد Supabase (و خطای سرور `BrsApi HTTP 402`).
 - **وضعیت:** بیلد روی `iPhone 13 Pro Max` با **۰ خطا و ۰ هشدار** موفق شد.
+
+## ۹. رفع درصد روزانهٔ چسبنده، بازطراحی اسکلت بارگذاری چارت و برچسب محور قیمت
+- **به‌روزرسانی کوتیشن‌های کش‌شده (`StructuraMarket/Services/MarketDataService.swift`):** کوتیشن‌های ذخیره‌شده روی دیسک دیگر بی‌پایان معتبر فرض نمی‌شوند؛ هر نماد در اولین استفاده در هر اجرا (و حداکثر هر ۶۰ ثانیه) از REST دوباره hydrate می‌شود تا `previousClose` قدیمی درصد تغییر «امروز» را خراب نکند؛ قیمت زندهٔ جدیدتر در `seedHydratedQuote` حفظ می‌شود.
+- **اسکلت جدید چارت (`StructuraMarket/Components/MarketSkeleton.swift`):** جایگزینی میله‌های خاکستری شبیه هیستوگرام حجم با کندل‌های سایه‌دار سبز/قرمز کم‌رنگ روی موج ملایم، گریدلاین، محور قیمت و زمان هم‌راستا با چارت واقعی. افزودن transition محو در `MarketCandleChartView.swift`.
+- **برچسب محور قیمت (`MarketCandleChartView.swift`):** clamp شدن `labelY` تا برچسب‌های بالای محور قیمت نصفه بریده نشوند.
+- **وضعیت:** `BuildProject` با موفقیت و پیش‌نمایش اسکلت با RenderPreview بررسی شد.
