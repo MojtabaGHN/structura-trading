@@ -633,6 +633,12 @@ final class CandleFeed: ObservableObject {
         return nil
     }
 
+    /// Internal bridge for the StructuraMarket layer so it reuses the same direct
+    /// Iran-stock candle source (Mofid / TSETMC) as the rest of the app.
+    nonisolated static func fetchIranCandlesDirectly(symbol: String, interval: String, limit: Int) async -> [Candle]? {
+        await fetchIranStockCandlesDirectly(symbol: symbol, interval: interval, limitCount: limit)
+    }
+
     private static func fetchSharedCandles(
         baseURL: String,
         symbol: String,
@@ -918,7 +924,9 @@ nonisolated struct ForwardChartPosition {
 
 nonisolated struct ChartLayout {
     var slice: [Candle]
-    var pad: Int
+    /// Fractional slot offset before the first candle: enables continuous,
+    /// 1:1 panning without re-slicing or rescaling the candles.
+    var pad: Double
     var slots: Int
     var lo: Double
     var hi: Double
@@ -1058,7 +1066,7 @@ private nonisolated func drawCandleChart(_ ctx: inout GraphicsContext, frame: Ca
     // OTE zone + Fibonacci levels
     let gridStep = plot.width / CGFloat(max(layout.slots, 1))
     for label in layout.timeLabels {
-        let gx = (CGFloat(label.index + layout.pad) + 0.5) * gridStep
+        let gx = (CGFloat(Double(label.index) + layout.pad) + 0.5) * gridStep
         guard gx > 0, gx < plot.width else { continue }
         var line = Path()
         line.move(to: CGPoint(x: gx, y: 0))
@@ -1115,7 +1123,7 @@ private nonisolated func drawCandleChart(_ ctx: inout GraphicsContext, frame: Ca
     var upBodies = Path()
     var downBodies = Path()
     for (i, c) in layout.slice.enumerated() {
-        let x = (CGFloat(i + layout.pad) + 0.5) * step
+        let x = (CGFloat(Double(i) + layout.pad) + 0.5) * step
         let yOpen = yPos(c.open)
         let yClose = yPos(c.close)
         let body = CGRect(
@@ -1171,7 +1179,7 @@ private nonisolated func drawCandleChart(_ ctx: inout GraphicsContext, frame: Ca
 
     // Time axis
     for label in layout.timeLabels {
-        let x = (CGFloat(label.index + layout.pad) + 0.5) * step
+        let x = (CGFloat(Double(label.index) + layout.pad) + 0.5) * step
         guard x >= 24, x <= plot.width - 24 else { continue }
         ctx.draw(
             Text(label.text).font(mono).foregroundColor(axisText),
@@ -1205,17 +1213,17 @@ private nonisolated func drawForwardPosition(
         guard let index = position.candleIndex(at: time, in: candles) else { return nil }
         let candle = candles[index]
         let fraction = (time - candle.time) / position.candleDuration
-        return (CGFloat(index + layout.pad) + CGFloat(fraction)) * step
+        return (CGFloat(Double(index) + layout.pad + Double(fraction))) * step
     }
 
     let entryX = x(for: position.entryTime)
     let exitX = position.exitTime.flatMap { position.candleIndex(at: $0, in: candles) }
-        .map { (CGFloat($0 + layout.pad) + 0.5) * step }
+        .map { (CGFloat(Double($0) + layout.pad) + 0.5) * step }
     // The entry candle can be missing from the feed; anchor to the next available candle instead of hiding the tool.
     let anchoredX: CGFloat? = entryX ?? (position.entryTime >= firstCandle.time
-        ? candles.firstIndex(where: { $0.time >= position.entryTime }).map { CGFloat($0 + layout.pad) * step }
+        ? candles.firstIndex(where: { $0.time >= position.entryTime }).map { CGFloat(Double($0) + layout.pad) * step }
         : nil)
-    let lastVisibleEdge = min(plot.maxX, CGFloat(layout.pad + candles.count) * step)
+    let lastVisibleEdge = min(plot.maxX, CGFloat(layout.pad + Double(candles.count)) * step)
     // A confirmation can follow the final candle in its frozen analysis.
     let entryNearSnapshotEnd = position.keepsEntryFrame && position.entryTime >= lastCandle.time
         && position.entryTime < lastCandle.time + 2 * position.candleDuration
@@ -1359,6 +1367,9 @@ struct CandleChartCanvas: View {
     var latestCandles: [Candle]? = nil
     var initialVisibleBars: Int? = nil
     var synchronizedVisibleBars: Binding<Double>? = nil
+    /// Notifies the host (e.g. a ScrollView) while a chart pan/pinch is active so
+    /// vertical scrolling can be paused and never hijack the gesture.
+    var onInteractionChange: ((Bool) -> Void)? = nil
 
     private var serverStyle: Bool { serverHeader != nil }
 
@@ -1417,10 +1428,10 @@ struct CandleChartCanvas: View {
         let clampedX = min(max(loc.x, 0), plot.width)
         let clampedY = min(max(loc.y, 0), plot.height)
         let step = plot.width / CGFloat(max(layout.slots, 1))
-        let rawIndex = Int((clampedX / step - CGFloat(layout.pad)).rounded(.down))
+        let rawIndex = Int((Double(clampedX / step) - layout.pad).rounded(.down))
         let index = min(max(rawIndex, 0), layout.slice.count - 1)
         let candle = layout.slice[index]
-        let snappedX = (CGFloat(index + layout.pad) + 0.5) * step
+        let snappedX = (CGFloat(Double(index) + layout.pad) + 0.5) * step
         let span = max(layout.hi - layout.lo, 1e-12)
         let price = layout.hi - Double(clampedY / plot.height) * span
         return (candle, min(max(snappedX, 0), plot.width), clampedY, price, timeText(candle.time))
@@ -1504,6 +1515,9 @@ struct CandleChartCanvas: View {
                             : (activeDrag ?? dragMode(at: value.startLocation, frame: frame))
                         if activeDrag == nil && !longPressCrosshairActive {
                             activeDrag = mode
+                            if mode != .ignored {
+                                onInteractionChange?(true)
+                            }
                         }
                         switch mode {
                         case .crosshair:
@@ -1516,20 +1530,32 @@ struct CandleChartCanvas: View {
                             viewportAdjusted = true
                             let base = priceScaleBase ?? priceScale
                             priceScaleBase = base
-                            priceScale = min(max(base * exp(Double(value.translation.height) / 180), 0.2), 5)
+                            // Dragging the price axis DOWN expands the price range (zoom out).
+                            let factor = exp(Double(-value.translation.height) / 180)
+                            let updated = min(max(base * factor, 0.2), 5)
+                            if priceScale != updated { priceScale = updated }
                         case .timeAxis:
+                            // Horizontal drag on the time axis scales the candle count.
+                            // Dragging RIGHT (positive translation) widens the window =>
+                            // zoom OUT to show more candles, matching every trading app.
                             viewportAdjusted = true
                             let base = timeScaleBase ?? visibleCount
                             timeScaleBase = base
-                            let updated = min(max(base * exp(Double(value.translation.width) / 180), 15), 1500).rounded()
+                            let factor = exp(Double(value.translation.width) / 180)
+                            let updated = min(max(base * factor, 15), visibleLimit)
                             if visibleCount != updated { visibleCount = updated }
                         case .pan:
                             viewportAdjusted = true
                             let base = dragBase ?? scrollBack
                             dragBase = base
-                            let slots = Double(layout?.slots ?? (Int(visibleCount.rounded()) + trailingSlots))
-                            let step = max(0.1, frame.plotSize.width * frame.scale / CGFloat(slots))
-                            let proposed = base + Double(value.translation.width / step)
+                            // Use the ACTUAL candle slot width on screen so the chart follows
+                            // the finger 1:1 with no stretch/rubber-band. `slots` is the total
+                            // slot count rendered across the plot width.
+                            let slots = Double(max(layout?.slots ?? 1, 1))
+                            let plotScreenWidth = max(1.0, Double(frame.plotSize.width * frame.scale))
+                            let step = max(0.5, plotScreenWidth / slots)
+                            // Dragging content to the right => reveal earlier history.
+                            let proposed = base + Double(value.translation.width) / step
                             moveViewport(to: proposed)
 
                             let span = dragSpanBase ?? max((layout?.hi ?? 1) - (layout?.lo ?? 0), 1e-12)
@@ -1538,7 +1564,8 @@ struct CandleChartCanvas: View {
                             let baseY = priceOffsetBase ?? priceOffset
                             priceOffsetBase = baseY
                             let deltaPrice = Double(value.translation.height) / plotScreenHeight * span
-                            priceOffset = min(max(baseY + deltaPrice, -span * 4), span * 4)
+                            let clampedOffset = min(max(baseY + deltaPrice, -span * 4), span * 4)
+                            if priceOffset != clampedOffset { priceOffset = clampedOffset }
                         case .drawing, .ignored:
                             break
                         }
@@ -1550,6 +1577,9 @@ struct CandleChartCanvas: View {
                         if mode == .drawing, let layout {
                             addAnchor(at: frame.local(value.location), plot: frame.plotSize, layout: layout)
                         }
+                        if mode != .ignored {
+                            onInteractionChange?(false)
+                        }
                         activeDrag = nil
                         dragBase = nil
                         priceOffsetBase = nil
@@ -1560,18 +1590,32 @@ struct CandleChartCanvas: View {
                             longPressCrosshairActive = false
                             if !crosshairEnabled { crosshairLocation = nil }
                         }
+                        if mode == .timeAxis {
+                            // Snap once after the axis drag ends; mid-drag stays continuous.
+                            visibleCount = min(max(visibleCount.rounded(), 15), visibleLimit)
+                        }
                     }
             )
             .simultaneousGesture(
                 MagnifyGesture()
                     .onChanged { value in
+                        guard !longPressCrosshairActive else { return }
                         viewportAdjusted = true
+                        if pinchBase == nil { onInteractionChange?(true) }
                         let base = pinchBase ?? visibleCount
                         pinchBase = base
-                        let updated = min(max(base / Double(value.magnification), 15), 1500).rounded()
+                        // Magnification > 1 (fingers spread) => zoom OUT => MORE candles.
+                        // Magnification < 1 (fingers pinch)  => zoom IN  => FEWER candles.
+                        let updated = min(max(base * Double(value.magnification), 15), visibleLimit)
                         if visibleCount != updated { visibleCount = updated }
                     }
-                    .onEnded { _ in pinchBase = nil }
+                    .onEnded { _ in
+                        // Snap to a whole bar count once, after the gesture ends, so the
+                        // chart never visibly flips or jumps mid-pinch.
+                        visibleCount = min(max(visibleCount.rounded(), 15), visibleLimit)
+                        pinchBase = nil
+                        onInteractionChange?(false)
+                    }
             )
             .overlay(alignment: .topLeading) {
                 if let snap, let layout {
@@ -1742,13 +1786,23 @@ struct CandleChartCanvas: View {
         .font(.caption)
     }
 
+    /// Never allow the window to shrink below the visible slot count: scrolling past
+    /// the oldest data used to produce a shorter slice, which changed `slots`/`step`
+    /// mid-drag and stretched the candles (rubber-band look). With this clamp the
+    /// slice keeps a constant width, so `step` never changes while panning.
     private var maximumScrollBack: Double {
-        Double(max(0, chartCandles.count - (serverStyle ? 2 : 10)))
+        let visibleSlots = Int(min(max(visibleCount, 15), 1500).rounded())
+        return Double(max(0, chartCandles.count - min(visibleSlots, chartCandles.count)))
     }
 
+    /// Upper bound for how many candles can be visible at once.
+    private var visibleLimit: Double { 1500 }
+
     private func moveViewport(to barsBack: Double) {
-        let updated = min(max(barsBack, -futureLimit), maximumScrollBack).rounded()
-        guard scrollBack != updated else { return }
+        // Continuous (no rounding) so panning follows the finger smoothly; the
+        // renderer rounds the slice boundaries and the chart never jumps.
+        let updated = min(max(barsBack, -futureLimit), maximumScrollBack)
+        guard abs(scrollBack - updated) > 0.0001 else { return }
         scrollBack = updated
         if drawingContext != nil {
             viewportAdjusted = true
@@ -1773,10 +1827,10 @@ struct CandleChartCanvas: View {
         priceOffset = 0
         scrollBack = 0
         if let snapshotEndTime, let index = chartCandles.lastIndex(where: { $0.time <= snapshotEndTime }) {
-            scrollBack = Double(chartCandles.count - index - 1)
+            scrollBack = min(maximumScrollBack, Double(chartCandles.count - index - 1))
         } else if let focusTime, let index = chartCandles.lastIndex(where: { $0.time <= focusTime }) {
             let afterFocus = serverStyle ? max(8, Int(visibleCount * 0.24)) : 35
-            scrollBack = Double(max(0, chartCandles.count - min(chartCandles.count, index + afterFocus)))
+            scrollBack = min(maximumScrollBack, Double(max(0, chartCandles.count - min(chartCandles.count, index + afterFocus))))
         }
     }
 
@@ -1837,7 +1891,7 @@ struct CandleChartCanvas: View {
         guard plotWidth > 0, plotHeight > 0, point.x >= 0, point.x <= plotWidth,
               point.y >= 0, point.y <= plotHeight else { return }
         let step = plotWidth / CGFloat(layout.slots)
-        let index = Int((point.x / step - CGFloat(layout.pad)).rounded(.down))
+        let index = Int((Double(point.x / step) - layout.pad).rounded(.down))
         guard layout.slice.indices.contains(index) else { return }
         let price = layout.hi - Double(point.y / plotHeight) * (layout.hi - layout.lo)
         let anchor = DrawingAnchor(time: layout.slice[index].time, price: price)
@@ -1940,14 +1994,29 @@ struct CandleChartCanvas: View {
     private func makeLayout() -> ChartLayout? {
         guard chartCandles.count >= 2 else { return nil }
         let visibleSlots = Int(min(max(visibleCount, 15), 1500).rounded())
-        let back = Int(min(max(scrollBack, -futureLimit), maximumScrollBack).rounded())
-        // Negative `back` drags the chart past the latest candle: the candles shift left, leaving empty space.
-        let future = max(0, -back)
-        let end = chartCandles.count - max(back, 0)
+        // Continuous (fractional) scroll position, clamped to bounds.
+        // `scrollBack > 0` = looking back in history (dragging content RIGHT);
+        // `scrollBack < 0` = dragging past the latest candle into empty future space.
+        let backC = min(max(scrollBack, -futureLimit), maximumScrollBack)
+        let futureC = max(0, -backC)
+        // Positive scroll-back splits into whole bars (re-slices the window) plus a
+        // fractional pad so the whole plot slides 1:1 with the finger. When the fraction
+        // wraps 1 → 0 the slice advances exactly one bar and the pad resets with no jump.
+        let wholeBack: Int
+        let fracShift: Double
+        if backC >= 0 {
+            let floored = floor(backC)
+            wholeBack = Int(floored)
+            fracShift = backC - floored       // [0, 1) – shifts content right
+        } else {
+            wholeBack = 0
+            fracShift = 0                     // negative shift handled by -futureC below
+        }
+        let end = chartCandles.count - wholeBack
         let start = max(0, end - visibleSlots)
         let slice = Array(chartCandles[start..<end])
         guard slice.count >= 2 else { return nil }
-        let hiddenLeft = min(future, slice.count - 2)
+        let hiddenLeft = min(Int(floor(futureC)), slice.count - 2)
         let visiblePosition = position.flatMap { trade -> ForwardChartPosition? in
             guard isBrowsingTime else { return trade }
             let first = slice[hiddenLeft].time
@@ -1999,7 +2068,7 @@ struct CandleChartCanvas: View {
             range = max(hi - lo, 1e-12)
         }
         let viewport = analysis?.viewport
-        if serverStyle, !viewportAdjusted, position == nil, future == 0,
+        if serverStyle, !viewportAdjusted, position == nil, futureC == 0,
            !wideServerViewport || viewport?.zoom == "out",
            viewport?.fromTime == slice.first?.time, viewport?.toTime == slice.last?.time,
            let low = viewport?.paddedMinPrice, let high = viewport?.paddedMaxPrice,
@@ -2032,7 +2101,7 @@ struct CandleChartCanvas: View {
         let latest = serverStyle ? slice[slice.count - 1] : chartCandles[chartCandles.count - 1]
         return ChartLayout(
             slice: slice,
-            pad: (serverStyle ? 0 : max(0, visibleSlots - slice.count)) - future,
+            pad: Double(serverStyle ? 0 : max(0, visibleSlots - slice.count)) - futureC + fracShift,
             slots: (serverStyle ? slice.count : visibleSlots) + trailingSlots,
             lo: lo,
             hi: hi,
@@ -2108,6 +2177,7 @@ struct LiveChartPanel: View {
     var customServerHeader: ServerTradeChartHeader? = nil
     var comparisonVisibleBars: Int? = nil
     var synchronizedVisibleBars: Binding<Double>? = nil
+    var onChartInteractionChange: ((Bool) -> Void)? = nil
 
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var feed = CandleFeed()
@@ -2146,7 +2216,8 @@ struct LiveChartPanel: View {
                                                    label: $0.label, direction: $0.direction, analysis: analysis)
                         },
                         initialVisibleBars: comparisonVisibleBars,
-                        synchronizedVisibleBars: synchronizedVisibleBars
+                        synchronizedVisibleBars: synchronizedVisibleBars,
+                        onInteractionChange: onChartInteractionChange
                     )
                     .id("\(symbol)|\(interval)")
                 } else if let err = feed.errorMessage {

@@ -403,7 +403,7 @@ final class SignalsViewModel: ObservableObject {
     static let syncIntervalSeconds = 5
     static let backgroundTabSyncIntervalSeconds = 20
     private static let alertsRefreshIntervalSeconds: TimeInterval = 30
-    private static let defaultBaseURL = "https://remix-remix-structura-6724.ai.studio"
+    static let defaultBaseURL = "https://remix-remix-structura-6724.ai.studio"
 
     @AppStorage("structura_base_url") var baseURL: String = SignalsViewModel.defaultBaseURL
 
@@ -1895,7 +1895,7 @@ struct ContentView: View {
 
     var body: some View {
         TabView(selection: $selectedTab) {
-            WatchlistView(vm: vm, store: watchlistStore, isActive: selectedTab == 0)
+            MarketWatchlistTab(vm: vm, isActive: selectedTab == 0)
                 .tabItem { Label("واچ‌لیست", systemImage: "list.bullet.rectangle.portrait") }
                 .tag(0)
 
@@ -2795,6 +2795,7 @@ struct SignalDetailSheet: View {
     @State private var showFullscreenChart = false
     @State private var showChartComparison = false
     @State private var comparisonVisibleBars = 180.0
+    @State private var isChartInteracting = false
     @State private var pairedAnalysis: AnalysisWitness?
     @State private var loadedAnalysis: AnalysisGeometry?
     @State private var isAnalysisLoaded = false
@@ -2873,6 +2874,9 @@ struct SignalDetailSheet: View {
                         witness: $pairedAnalysis,
                         isComparing: showChartComparison,
                         synchronizedVisibleBars: showChartComparison ? $comparisonVisibleBars : nil,
+                        onChartInteractionChange: { active in
+                            if isChartInteracting != active { isChartInteracting = active }
+                        },
                         onAnalysisState: { ready, failed in
                             isAnalysisLoaded = ready
                             isAnalysisFailed = failed
@@ -2922,6 +2926,7 @@ struct SignalDetailSheet: View {
                 .padding(.top, 6)
                 .padding(.bottom, 12)
             }
+            .scrollDisabled(isChartInteracting)
             .safeAreaInset(edge: .bottom) {
                 bottomDecisionBar
             }
@@ -3648,6 +3653,7 @@ private struct SignalPositionChart: View {
     @Binding var witness: AnalysisWitness?
     var isComparing = false
     var synchronizedVisibleBars: Binding<Double>? = nil
+    var onChartInteractionChange: ((Bool) -> Void)? = nil
     var onAnalysisState: ((_ ready: Bool, _ failed: Bool) -> Void)? = nil
     var onAnalysisLoaded: ((AnalysisGeometry?) -> Void)? = nil
     var onWitnessLoaded: ((AnalysisWitness?) -> Void)? = nil
@@ -3674,7 +3680,8 @@ private struct SignalPositionChart: View {
                 overlay: fallbackOverlay, fixedHeight: isComparing ? 240 : 270, analysis: analysis,
                 signal: signal, tradeLevels: levels, registeredTrade: trade,
                 comparisonVisibleBars: isComparing ? 180 : nil,
-                synchronizedVisibleBars: synchronizedVisibleBars
+                synchronizedVisibleBars: synchronizedVisibleBars,
+                onChartInteractionChange: onChartInteractionChange
             )
             if let analysisError {
                 Text(isExpiredOnServer ? analysisError : "\(analysisError) محدودهٔ OTE ثبت‌شده به‌صورت زنده روی چارت نمایش داده می‌شود.")

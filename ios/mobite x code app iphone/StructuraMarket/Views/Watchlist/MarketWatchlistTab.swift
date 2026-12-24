@@ -1,0 +1,74 @@
+import SwiftUI
+
+// MARK: - Watchlist Tab Host
+//
+// Bridges the TradingView-style watchlist layer into the app's TabView:
+//  - Owns `WatchlistViewModel` (single source of truth for this tab).
+//  - Pushes `MarketSymbolDetailScreen` on row / floating-ticker tap.
+//  - Keeps the tab strictly LTR while the rest of the app stays RTL.
+//  - Exposes the live OTE signals (from `SignalsViewModel`) to drive the `BUY` section.
+
+struct MarketWatchlistTab: View {
+    @ObservedObject var vm: SignalsViewModel
+    let isActive: Bool
+    @StateObject private var watchlistVM = WatchlistViewModel()
+    @State private var selectedSymbol: MarketSymbol?
+    @State private var showSettings = false
+    /// Only updated when the set of symbols with live signals actually changes,
+    /// so periodic signal polling does not re-render the whole watchlist.
+    @State private var signalSymbols: Set<String> = []
+
+    private func deriveSignalSymbols() -> Set<String> {
+        Set(
+            vm.signals
+                .filter { vm.effectiveDecision(for: $0) != "reject" }
+                .map { $0.symbol.uppercased().replacingOccurrences(of: "/", with: "") }
+        )
+    }
+
+    var body: some View {
+        NavigationStack {
+            MarketWatchlistScreen(
+                vm: watchlistVM,
+                signalSymbols: signalSymbols,
+                onOpenSymbol: { symbol in selectedSymbol = symbol },
+                onOpenSettings: { showSettings = true }
+            )
+            .toolbar(.hidden, for: .navigationBar)
+            .navigationDestination(item: $selectedSymbol) { symbol in
+                MarketSymbolDetailScreen(
+                    symbol: symbol,
+                    service: watchlistVM.service,
+                    switcherSymbols: watchlistVM.symbols,
+                    onSwitchSymbol: { next in selectedSymbol = next },
+                    onOpenFullscreenChart: nil,
+                    onTrade: { target in
+                        vm.openChart(
+                            symbol: target.id,
+                            timeframe: target.isIranStock ? "1d" : "1d"
+                        )
+                    }
+                )
+                .id(symbol.id)
+            }
+        }
+        .environment(\.layoutDirection, .leftToRight)
+        .preferredColorScheme(.light)
+        .sheet(isPresented: $showSettings) {
+            SettingsSheet(vm: vm)
+        }
+        .task(id: isActive) {
+            guard isActive else { return }
+            watchlistVM.service.configure(baseURL: vm.cleanedBaseURL)
+            watchlistVM.start()
+        }
+        .onReceive(vm.$signals) { _ in
+            let updated = deriveSignalSymbols()
+            if updated != signalSymbols { signalSymbols = updated }
+        }
+        .onAppear {
+            let initial = deriveSignalSymbols()
+            if initial != signalSymbols { signalSymbols = initial }
+        }
+    }
+}

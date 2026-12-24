@@ -32,6 +32,16 @@
   - اجرای دستور دیپلوی روی مک دارای دسترسی Supabase CLI (یا از داشبورد Supabase):
     `supabase functions deploy forward-journal --project-ref mjrubxmysidzcmbvawys --no-verify-jwt`
 
+- **بازطراحی واچ‌لیست با ماژول `StructuraMarket/` (سبک TradingView):**
+  - تب واچ‌لیست حالا `MarketWatchlistTab` (در `StructuraMarket/Views/Watchlist/`) را نمایش می‌دهد؛ ماژول جدید شامل مدل‌ها، `MarketDataService` (ادغام تیک‌ها با نرخ ~۱۲ فریم بر ثانیه و سلول‌های قیمت مستقل برای هر نماد)، `RESTMarketDataProvider` روی `/api/klines`، `BinanceWebSocketProvider` (اتصال مجدد خودکار) و `MockReplayMarketProvider` برای تست آفلاین است.
+  - چارت تعاملی `MarketCandleChartView` با پن/پینچ/کراس‌هیر، اسکلت‌بارگذاری، نوار بازهٔ زمانی (1D…All)، دکمهٔ «معامله» و تب‌های فارسی «نمای کلی/اخبار/دیدگاه‌ها/ایده‌ها».
+  - بنر تبلیغاتی و دکمهٔ Upgrade حذف شدند؛ جابه‌جایی با نگه‌داشتن (Drag & Drop) درون بخش‌های MARKET/BUY/NOBITEX با ذخیرهٔ ترتیب در `UserDefaults` فعال است؛ شیت افزودن نماد تب «تمام» و نماد دلخواه دارد.
+  - صفحهٔ جزئیات/چارت راست‌به‌چپ و فارسی است (تیکر و قیمت‌ها LTR باقی مانده‌اند).
+  - تاریخچهٔ کندل‌ها برای YTD/1Y/5Y/All کامل دریافت می‌شود (حذف `limit` در درخواست `/api/klines`).
+- **رفع ژست‌های چارت در `CandleChartCanvas` (LiveChartView.swift):**
+  - پن افقی پیوسته و ۱:۱ (پد کسری `Double` در `ChartLayout.pad`)، سقف اسکرول بدون کش‌آمدگی، زوم پینچ/محور زمان با جهت درست (باز کردن انگشت = زوم‌اوت)، و قفل شدن اسکرول بیرونی صفحهٔ جزئیات سیگنال هنگام تعامل با چارت (`onInteractionChange` → `scrollDisabled`).
+- **جزئیات کامل این تغییرات در بخش ۴ فایل `ios/CHAT_SUMMARY.md` ثبت شده است.**
+
 ## سرویس‌ها و بررسی قبل از ادامه
 
 - **آدرس عمومی Structura (AI Studio):** https://remix-remix-structura-6724.ai.studio — **توجه:** AI Studio روی کد `server.ts` داخل فضای ابری خودش اجرا می‌شود و به فایل `server.ts` محلی مک متصل نیست؛ تغییرات AI Studio فقط پس از **Publish** روی سرور عمومی فعال می‌شوند.

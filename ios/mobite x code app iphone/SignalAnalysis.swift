@@ -689,7 +689,7 @@ nonisolated func drawSignalAnalysis(_ context: inout GraphicsContext, geometry: 
         let candidates = [low - 1, low].filter { candles.indices.contains($0) }
         guard let index = candidates.min(by: { abs(candles[$0].time - time) < abs(candles[$1].time - time) }),
               abs(candles[index].time - time) <= intervalSeconds / 2 else { return nil }
-        return (CGFloat(index + layout.pad) + 0.5) * step
+        return (CGFloat(Double(index) + layout.pad) + 0.5) * step
     }
 
     struct ZoneBox { let left: CGFloat; let right: CGFloat; let upper: CGFloat; let lower: CGFloat }

@@ -1,0 +1,68 @@
+import SwiftUI
+
+// MARK: - Floating Mini Ticker
+//
+// Docked above the tab bar. Shows the pinned symbol, live price, today's % and a
+// mini sparkline. Subscribes only to the pinned symbol's quote cell.
+
+struct MarketFloatingTickerView: View {
+    let symbol: MarketSymbol
+    @ObservedObject var cell: MarketDataService.SymbolQuoteCell
+    let onTap: () -> Void
+
+    var body: some View {
+        Button(action: onTap) {
+            HStack(spacing: 10) {
+                WatchlistAssetLogoView(symbolID: symbol.id, category: category, size: 28)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(symbol.id)
+                        .font(.marketText(13, weight: .semibold))
+                        .foregroundStyle(MarketTheme.text)
+                        .lineLimit(1)
+                    if let quote = cell.quote {
+                        Text(MarketFormat.percent(quote.changePercent))
+                            .font(.marketPrice(11, weight: .medium))
+                            .monospacedDigit()
+                            .foregroundStyle(quote.isPositive ? MarketTheme.bullish : MarketTheme.bearish)
+                    } else {
+                        Text("—")
+                            .font(.marketPrice(11))
+                            .foregroundStyle(MarketTheme.tertiaryText)
+                    }
+                }
+                Spacer(minLength: 4)
+                if let quote = cell.quote {
+                    MarketSparkline(
+                        values: quote.sparkline,
+                        color: quote.isPositive ? MarketTheme.bullish : MarketTheme.bearish,
+                        lineWidth: 1.5
+                    )
+                    .frame(width: 54, height: 22)
+                    .accessibilityHidden(true)
+
+                    Text(MarketFormat.price(quote.price, symbol: symbol))
+                        .font(.marketPrice(14, weight: .semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(MarketTheme.text)
+                        .lineLimit(1)
+                        .marketPriceFlash(token: cell.flashToken, direction: cell.lastTickDirection)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(MarketTheme.canvas, in: RoundedRectangle(cornerRadius: 14))
+            .overlay(RoundedRectangle(cornerRadius: 14).stroke(MarketTheme.hairline, lineWidth: 0.8))
+            .shadow(color: .black.opacity(0.08), radius: 10, y: 3)
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 12)
+    }
+
+    private var category: ChartMarketCategory {
+        switch symbol.assetClass {
+        case .crypto, .index: return .crypto
+        case .metals, .forex: return .forex
+        case .iranStock: return .iranStocks
+        }
+    }
+}
