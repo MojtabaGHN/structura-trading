@@ -836,6 +836,24 @@ final class CandleFeed: ObservableObject {
         )
     }
 
+    /// Apply a live Binance `@kline` snapshot: updates the forming bar in place or appends a new bar on rollover.
+    func applyLiveKline(_ kline: Candle) {
+        guard kline.open.isFinite, kline.high.isFinite, kline.low.isFinite, kline.close.isFinite,
+              kline.open > 0, kline.high > 0, kline.low > 0, kline.close > 0,
+              !candles.isEmpty else { return }
+        let idx = candles.count - 1
+        let last = candles[idx]
+        if kline.time == last.time {
+            guard last != kline else { return }
+            candles[idx] = kline
+        } else if kline.time > last.time {
+            candles.append(kline)
+            if candles.count > 2500 {
+                candles.removeFirst(candles.count - 2500)
+            }
+        }
+    }
+
     func hydrateFromCache(baseURL: String, symbol: String, interval: String, includeHistory: Bool = false, requiresFreshCrypto: Bool = false) {
         let cacheKey = "\(baseURL)|\(symbol)|\(interval)|\(includeHistory)"
         errorMessage = nil
@@ -2531,6 +2549,8 @@ struct LiveChartPanel: View {
     @State private var retryCount = 0
     @State private var needsFullHistory = false
     @State private var didAttemptFullHistory = false
+    @State private var isKlineLive = false
+    @State private var lastKlineAt: Date? = nil
 
     private var position: ForwardChartPosition? {
         guard let tradeLevels, let last = feed.candles.last else { return nil }
@@ -2643,9 +2663,12 @@ struct LiveChartPanel: View {
                     didAttemptFullHistory = true
                 }
                 let sleepSeconds: Int
+                let hasFreshKline = isKlineLive && lastKlineAt.map { Date().timeIntervalSince($0) < 25 } == true
                 if feed.errorMessage != nil && feed.candles.isEmpty {
                     sleepSeconds = 20
                 } else if isIran {
+                    sleepSeconds = 60
+                } else if hasFreshKline {
                     sleepSeconds = 60
                 } else if MarketDataService.isBinanceStreamable(symbol) && MarketDataService.shared.connection.isWebSocketLive {
                     sleepSeconds = 15
@@ -2656,12 +2679,31 @@ struct LiveChartPanel: View {
                 catch { return }
             }
         }
+        .task(id: "kline|\(symbol)|\(interval)|\(isActive)|\(scenePhase == .active)") {
+            isKlineLive = false
+            lastKlineAt = nil
+            guard isActive && scenePhase == .active,
+                  BinanceKlineWebSocket.canStream(symbol: symbol, interval: interval) else { return }
+            let socket = BinanceKlineWebSocket()
+            defer {
+                socket.onStateChange = nil
+                isKlineLive = false
+                lastKlineAt = nil
+            }
+            for await kline in socket.klineStream(symbol: symbol, interval: interval) {
+                if Task.isCancelled { return }
+                lastKlineAt = Date()
+                if !isKlineLive { isKlineLive = true }
+                feed.applyLiveKline(kline)
+            }
+        }
         .task(id: "\(symbol)|\(isActive)|\(scenePhase == .active)") {
             guard isActive && scenePhase == .active,
                   MarketDataService.isBinanceStreamable(symbol) else { return }
             let cell = MarketDataService.shared.cell(for: symbol)
             for await quote in cell.$quote.values {
                 if Task.isCancelled { return }
+                if isKlineLive && lastKlineAt.map({ Date().timeIntervalSince($0) < 25 }) == true { continue }
                 guard let quote,
                       Date().timeIntervalSince(quote.updatedAt) < 15 else { continue }
                 feed.applyLivePrice(quote.price)

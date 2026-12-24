@@ -16,6 +16,8 @@ struct MarketSymbolDetailScreen: View {
 
     @State private var isFullscreen = false
     @State private var isChartInteracting = false
+    @ObservedObject private var alertStore = PriceAlertStore.shared
+    @State private var showAlertsSheet = false
 
     init(symbol: MarketSymbol,
          service: MarketDataService? = nil,
@@ -101,6 +103,11 @@ struct MarketSymbolDetailScreen: View {
         .fullScreenCover(isPresented: $isFullscreen) {
             MarketFullscreenChartScreen(symbol: vm.symbol, range: vm.range, chart: vm.chart, onRetry: { vm.retry() })
         }
+        .sheet(isPresented: $showAlertsSheet) {
+            SymbolPriceAlertsSheet(symbol: vm.symbol, currentPrice: vm.quoteCell.quote?.price)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
     }
 
     // MARK: Header
@@ -148,6 +155,17 @@ struct MarketSymbolDetailScreen: View {
             }
 
             Spacer()
+
+            let hasActiveAlerts = !alertStore.activeAlerts(for: vm.symbol.id).isEmpty
+            Button {
+                showAlertsSheet = true
+            } label: {
+                Image(systemName: hasActiveAlerts ? "bell.badge.fill" : "bell")
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(hasActiveAlerts ? MarketTheme.accent : MarketTheme.text)
+                    .frame(width: 34, height: 34)
+            }
+            .accessibilityLabel("هشدار قیمت")
 
             ShareMenuButton(symbol: vm.symbol, cell: vm.quoteCell)
         }

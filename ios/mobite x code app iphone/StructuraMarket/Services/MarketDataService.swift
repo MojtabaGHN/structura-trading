@@ -455,6 +455,193 @@ nonisolated final class BinanceWebSocketProvider: NSObject, @unchecked Sendable 
     }
 }
 
+// MARK: - Binance Live Kline WebSocket (`@kline_<interval>`)
+
+/// Streams real-time forming OHLCV candles from Binance directly for an active chart.
+/// Emits complete `Candle` snapshots so the chart updates open/high/low/close/volume
+/// and rolls over to a new bar immediately when `k.t` advances.
+nonisolated final class BinanceKlineWebSocket: NSObject, @unchecked Sendable {
+    static let supportedIntervals: Set<String> = ["1m", "5m", "15m", "30m", "1h", "4h", "1d"]
+
+    private let lock = NSLock()
+    private let session: URLSession
+    private let queue = DispatchQueue(label: "market.binance.kline.ws")
+    private let decoder = JSONDecoder()
+    private var task: URLSessionWebSocketTask?
+    private var streamPath: String = ""
+    private var continuation: AsyncStream<Candle>.Continuation?
+    private var reconnectAttempt = 0
+    private var isCancelled = false
+    private var lastReportedLive: Bool?
+
+    private struct KlineEnvelope: Decodable {
+        struct Event: Decodable {
+            struct Kline: Decodable {
+                let t: Int64
+                let o: String
+                let h: String
+                let l: String
+                let c: String
+                let v: String
+            }
+            let k: Kline
+        }
+        let data: Event
+    }
+
+    /// Called on the main queue when the kline socket transitions between live and down.
+    var onStateChange: ((Bool) -> Void)?
+
+    override init() {
+        let opQueue = OperationQueue()
+        opQueue.maxConcurrentOperationCount = 1
+        opQueue.underlyingQueue = queue
+        self.session = URLSession(configuration: .default, delegate: nil, delegateQueue: opQueue)
+        super.init()
+    }
+
+    deinit {
+        session.invalidateAndCancel()
+    }
+
+    static func canStream(symbol: String, interval: String) -> Bool {
+        MarketDataService.isBinanceStreamable(symbol) && supportedIntervals.contains(interval.lowercased())
+    }
+
+    func klineStream(symbol: String, interval: String) -> AsyncStream<Candle> {
+        let normalizedSym = MarketDataService.normalize(symbol).lowercased()
+        let normalizedTF = interval.lowercased()
+        let nextStream = Self.canStream(symbol: symbol, interval: interval)
+            ? "\(normalizedSym)@kline_\(normalizedTF)"
+            : ""
+
+        return AsyncStream { continuation in
+            let oldContinuation: AsyncStream<Candle>.Continuation? = lock.withLock {
+                let prev = self.continuation
+                self.streamPath = nextStream
+                self.continuation = continuation
+                self.isCancelled = false
+                self.reconnectAttempt = 0
+                return prev
+            }
+            oldContinuation?.finish()
+            guard !nextStream.isEmpty else {
+                continuation.finish()
+                return
+            }
+            self.connect()
+            continuation.onTermination = { [weak self] _ in
+                guard let self else { return }
+                self.queue.async { self.disconnect() }
+            }
+        }
+    }
+
+    private func connect() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            let snapshot: (cancelled: Bool, stream: String) = self.lock.withLock {
+                (self.isCancelled, self.streamPath)
+            }
+            guard !snapshot.cancelled, !snapshot.stream.isEmpty,
+                  let url = URL(string: "wss://stream.binance.com:9443/stream?streams=\(snapshot.stream)") else { return }
+            let previousTask = self.lock.withLock { self.task }
+            previousTask?.cancel(with: .goingAway, reason: nil)
+            let socket = self.session.webSocketTask(with: url)
+            self.lock.withLock { self.task = socket }
+            socket.resume()
+            self.receiveLoop(for: socket)
+        }
+    }
+
+    private func receiveLoop(for socket: URLSessionWebSocketTask) {
+        socket.receive { [weak self] result in
+            guard let self else { return }
+            let active = self.lock.withLock { !self.isCancelled && self.task === socket }
+            guard active else { return }
+            switch result {
+            case .success(let message):
+                switch message {
+                case .string(let text): self.handle(text)
+                case .data(let data):
+                    if let text = String(data: data, encoding: .utf8) { self.handle(text) }
+                @unknown default: break
+                }
+                let shouldNotifyLive: Bool = self.lock.withLock {
+                    self.reconnectAttempt = 0
+                    if self.lastReportedLive == true { return false }
+                    self.lastReportedLive = true
+                    return true
+                }
+                if shouldNotifyLive {
+                    let callback = self.onStateChange
+                    DispatchQueue.main.async { callback?(true) }
+                }
+                self.receiveLoop(for: socket)
+            case .failure:
+                let shouldNotifyDown: Bool = self.lock.withLock {
+                    if self.lastReportedLive == false { return false }
+                    self.lastReportedLive = false
+                    return true
+                }
+                if shouldNotifyDown {
+                    let callback = self.onStateChange
+                    DispatchQueue.main.async { callback?(false) }
+                }
+                self.scheduleReconnect()
+            }
+        }
+    }
+
+    private func handle(_ text: String) {
+        guard let data = text.data(using: .utf8),
+              let env = try? decoder.decode(KlineEnvelope.self, from: data) else { return }
+        let k = env.data.k
+        guard let open = Double(k.o),
+              let high = Double(k.h),
+              let low = Double(k.l),
+              let close = Double(k.c),
+              open.isFinite, high.isFinite, low.isFinite, close.isFinite,
+              open > 0, high > 0, low > 0, close > 0 else { return }
+        let volume = Double(k.v).flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
+        let candle = Candle(
+            time: Double(k.t) / 1000.0,
+            open: open,
+            high: high,
+            low: low,
+            close: close,
+            volume: volume
+        )
+        let cont = lock.withLock { continuation }
+        cont?.yield(candle)
+    }
+
+    private func scheduleReconnect() {
+        let state: (cancelled: Bool, attempt: Int) = lock.withLock {
+            guard !isCancelled else { return (true, 0) }
+            reconnectAttempt += 1
+            return (false, reconnectAttempt)
+        }
+        guard !state.cancelled else { return }
+        let delay = min(pow(2, Double(max(0, state.attempt - 1))), 30)
+        queue.asyncAfter(deadline: .now() + delay) { [weak self] in self?.connect() }
+    }
+
+    private func disconnect() {
+        let (oldTask, oldCont): (URLSessionWebSocketTask?, AsyncStream<Candle>.Continuation?) = lock.withLock {
+            isCancelled = true
+            lastReportedLive = false
+            let t = task
+            let c = continuation
+            task = nil
+            continuation = nil
+            return (t, c)
+        }
+        oldTask?.cancel(with: .goingAway, reason: nil)
+        oldCont?.finish()
+    }
+}
+
 // MARK: - Mock / Replay Provider (offline testing & previews)
 
 /// Deterministic in-memory provider with a seeded random walk. No network at all.
@@ -953,6 +1140,7 @@ final class MarketDataService: ObservableObject {
                 next = MarketQuote(symbol: key, price: tick.price, updatedAt: tick.timestamp)
             }
             cell.apply(next)
+            PriceAlertStore.shared.evaluate(symbol: key, price: tick.price)
         }
     }
 

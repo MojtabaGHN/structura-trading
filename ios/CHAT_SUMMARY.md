@@ -126,3 +126,26 @@
 - **WebSocket زنده در `MarketDataService.swift`:** اتصال `BinanceWebSocketProvider` به `MarketDataService` (در حالت زنده `RESTMarketDataProvider`) با پشتیبانی از جفت‌های `USDT` و `BTC` و مدیریت توقف/شروع با `isPollingActive` و `deinit` (REST به‌عنوان پشتیبان باقی ماند).
 - **دریافت موازی بورس ایران در `LiveChartView.swift`:** اجرای هم‌زمان `Mofid` و `TSETMC` با `withTaskGroup` در `fetchIranStockCandlesDirectly` برای تایم‌فریم `1d` (انتخاب سریع‌ترین پاسخ معتبر و لغو دیگری).
 - **وضعیت:** بیلد روی `iPhone 13 Pro Max` با ۰ خطا و ۰ هشدار (`25.26s`).
+
+## ۷. بهینه‌سازی راه‌اندازی، لایت/دارک مد، آمار ژورنال و تنظیمات کش (کامیت `0560d1a`)
+- **بهینه‌سازی WebSocket و لود اولیه (`MarketDataService.swift`, `ContentView.swift`):** استفادهٔ مجدد از `JSONDecoder` و حذف اعلان تکراری `onStateChange` در `BinanceWebSocketProvider`، توقف پولینگ تکراری REST برای جفت‌ارزهای بایننس در زمان اتصال زندهٔ WS (با بازگشت خودکار هنگام قطع)، لود موازی کش دیسکی سیگنال/هشدار با `async let`، حذف `verifyWitnesses` روی کش قدیمی و حفظ تیک‌های زندهٔ WS در `seedHydratedQuote`.
+- **آپدیت زندهٔ کندل در چارت (`LiveChartView.swift`):** پچ کردن کندل در حال تشکیل از `MarketDataService.shared.cell(for:)` و کاهش فرکانس پولینگ REST از `5s` به `15s` در زمان اتصال WS.
+- **بازطراحی واچ‌لیست و جزئیات نماد (`WatchlistRowView.swift`, `MarketWatchlistScreen.swift`, `MarketWatchlistTab.swift`, `SymbolDetailViewModel.swift`, `SymbolDetailScreen.swift`):** افزودن `MarketSparkline` فشرده، تب‌های واقعی Structura (`نمای کلی`، `سیگنال‌ها`، `ژورنال`، `آمار`)، بازخورد لمسی (`.sensoryFeedback`) و به تعویق انداختن `loadAllTimeChange()` به مدت `450ms`.
+- **آمار پیشرفتهٔ ژورنال و مدیریت کش (`TradeJournal.swift`, `ContentView.swift`):** افزودن `PF`، `Max DD`، `Expectancy`، بهترین/بدترین نماد، تفکیک `BOS`/`CHoCH` و نمودار `equityCurveCard`؛ افزودن بخش «وضعیت اتصال و کش» و پاک‌سازی یک‌ضربهٔ کش در `SettingsSheet`.
+- **پشتیبانی کامل از Light/Dark Mode:** تطبیق رنگ‌ها در `StructuraMarket` (`MarketTheme.swift`, `MarketSkeleton.swift`, `MarketCandleChartView.swift`, `MarketWatchlistTab.swift`, `SymbolDetailScreen.swift`, `MarketWatchlistScreen.swift`) + `LiveConnectionBadge`.
+- **وضعیت:** بیلد با **۰ خطا و ۰ هشدار** و اجرا روی `iPhone 13 Pro Max` (`PID: 17374`).
+
+## ۸. استریم زندهٔ کندل `@kline`، هشدار قیمت محلی و پاک‌سازی `WatchlistView.swift`
+- **استریم زندهٔ کندل بایننس (`MarketDataService.swift`, `LiveChartView.swift`):**
+  - افزودن `BinanceKlineWebSocket` برای دریافت مستقیم کندل‌های `@kline_<interval>` با پشتیبانی از `1m`, `5m`, `15m`, `30m`, `1h`, `4h`, `1d` و اتصال مجدد نمایی (`1s → 30s`).
+  - افزودن `CandleFeed.applyLiveKline(_:)` برای به‌روزرسانی کامل OHLCV و حجم کندل در حال تشکیل و ساخت کندل جدید هنگام تغییر `k.t`.
+  - اتصال در `LiveChartPanel` با کاهش فرکانس پولینگ `/api/klines` به `60s` هنگام دریافت زندهٔ `@kline` (و بازگشت خودکار به `15s`/`5s` هنگام قطع یا بی‌تحرکی بیش از `25s`).
+- **سیستم هشدار قیمت محلی (`StructuraMarket/Services/PriceAlertStore.swift` و UI):**
+  - مدل و استور `PriceAlertStore` با ذخیره‌سازی در `UserDefaults` (`structura_price_alerts_v1`)، فیلتر O(1) با `activeSymbols`، اعلان محلی (`UNUserNotificationCenter`) و بازخورد لمسی.
+  - ارزیابی هشدارها در `MarketDataService.flushPendingTicks()`.
+  - افزودن دکمهٔ زنگ و `SymbolPriceAlertsSheet` در `SymbolDetailScreen.swift`، دکمهٔ مدیریت همهٔ هشدارها با نشانگر تعداد فعال و `AllPriceAlertsSheet` در `MarketWatchlistScreen.swift` و بنر `PriceAlertToastBanner` روی `TabView` در `ContentView.swift`.
+- **پاک‌سازی کدهای مردهٔ `WatchlistView.swift`:** کاهش حجم فایل از `2,165` خط به `701` خط (`-1,464` خط) با حذف ۹ تایپ بلااستفادهٔ قدیمی و حفظ کامل `WatchlistAssetLogoView` و تمام مسیرهای برداری لوگوها.
+- **موارد دستی باقی‌مانده (خارج از کد Swift):**
+  - **WidgetKit:** نیازمند افزودن Target از نوع Widget Extension و فعال‌سازی App Group در `Signing & Capabilities` داخل رابط Xcode با تیم `P8S7F97828`.
+  - **Supabase `forward-journal`:** ابزار `supabase` CLI روی این مک نصب نیست؛ استقرار دستی با `npx supabase functions deploy forward-journal --project-ref mjrubxmysidzcmbvawys --no-verify-jwt` یا از داشبورد Supabase (و خطای سرور `BrsApi HTTP 402`).
+- **وضعیت:** بیلد روی `iPhone 13 Pro Max` با **۰ خطا و ۰ هشدار** موفق شد.

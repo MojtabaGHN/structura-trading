@@ -1991,6 +1991,9 @@ struct ContentView: View {
                 .tag(3)
         }
         .environment(\.layoutDirection, .rightToLeft)
+        .overlay(alignment: .top) {
+            PriceAlertToastBanner(store: PriceAlertStore.shared)
+        }
         .onChange(of: vm.chartNavigationRequest) { _, request in
             if request != nil {
                 selectedTab = 2

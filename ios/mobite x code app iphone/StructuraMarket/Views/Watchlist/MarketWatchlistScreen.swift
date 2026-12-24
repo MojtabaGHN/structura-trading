@@ -17,6 +17,8 @@ struct MarketWatchlistScreen: View {
     @State private var showNewTagAlert = false
     @State private var newTagTitle = ""
     @State private var showAddSymbolSheet = false
+    @ObservedObject private var alertStore = PriceAlertStore.shared
+    @State private var showAlertsSheet = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -54,6 +56,11 @@ struct MarketWatchlistScreen: View {
         }
         .sheet(isPresented: $showAddSymbolSheet) {
             MarketAddSymbolSheet(vm: vm)
+                .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $showAlertsSheet) {
+            AllPriceAlertsSheet()
+                .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }
         .alert("واچ‌لیست جدید", isPresented: $showNewTagAlert) {
@@ -122,6 +129,28 @@ struct MarketWatchlistScreen: View {
                 .accessibilityLabel(isSearchVisible ? "بستن جست‌وجو" : "جست‌وجو")
                 Spacer()
                 HStack(spacing: 4) {
+                    let activeAlertsCount = alertStore.activeCount
+                    Button {
+                        showAlertsSheet = true
+                    } label: {
+                        ZStack(alignment: .topTrailing) {
+                            Image(systemName: activeAlertsCount > 0 ? "bell.badge.fill" : "bell")
+                                .font(.system(size: 15.5, weight: .medium))
+                                .foregroundStyle(activeAlertsCount > 0 ? MarketTheme.accent : MarketTheme.text)
+                                .frame(width: 34, height: 34)
+                            if activeAlertsCount > 0 {
+                                Text("\(activeAlertsCount)")
+                                    .font(.system(size: 9, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 4)
+                                    .padding(.vertical, 1)
+                                    .background(MarketTheme.accent, in: Capsule())
+                                    .offset(x: -1, y: 2)
+                            }
+                        }
+                    }
+                    .accessibilityLabel("مدیریت هشدارهای قیمت")
+
                     Button {
                         showAddSymbolSheet = true
                     } label: {
