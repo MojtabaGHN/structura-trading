@@ -9,7 +9,7 @@ import SwiftUI
 //  - Pauses live polling when the tab is hidden or the app is backgrounded.
 
 struct MarketWatchlistTab: View {
-    @ObservedObject var vm: SignalsViewModel
+    let vm: SignalsViewModel
     let isActive: Bool
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var watchlistVM = WatchlistViewModel()
@@ -62,12 +62,15 @@ struct MarketWatchlistTab: View {
             }
         }
         .environment(\.layoutDirection, .leftToRight)
-        .sheet(isPresented: $showSettings) {
+        .sheet(isPresented: $showSettings, onDismiss: {
+            watchlistVM.reloadBottomTickerPreferences()
+        }) {
             SettingsSheet(vm: vm)
         }
         .task(id: shouldPoll) {
             watchlistVM.service.setPollingActive(shouldPoll)
             guard shouldPoll else { return }
+            watchlistVM.reloadBottomTickerPreferences()
             watchlistVM.service.configure(baseURL: vm.cleanedBaseURL)
             watchlistVM.start()
         }

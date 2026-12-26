@@ -31,36 +31,91 @@ final class WatchlistViewModel: ObservableObject {
         }
     }
 
-    @Published var symbols: [MarketSymbol] = []
+    enum BottomTickerMode: String, CaseIterable, Identifiable, Codable {
+        case defaultBTC
+        case custom
+        case off
+
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .defaultBTC: return "پیش‌فرض (BTC/USDT)"
+            case .custom: return "نماد دلخواه"
+            case .off: return "مخفی"
+            }
+        }
+    }
+
+    @Published var symbols: [MarketSymbol] = [] {
+        didSet {
+            symbolsVersion &+= 1
+            rebuildSymbolLookup()
+        }
+    }
     @Published var activeTag: String = "main"
     @Published var searchText: String = ""
     @Published var pinnedSymbolID: String?
-    @Published var sectionOverrides: [String: MarketSectionKind] = [:]
+    @Published var bottomTickerMode: BottomTickerMode = .defaultBTC
+    @Published var sectionOverrides: [String: MarketSectionKind] = [:] {
+        didSet { overridesVersion &+= 1 }
+    }
 
     /// User-defined tags/lists on top of the default `main` watchlist.
-    @Published var tags: [MarketWatchlist] = []
+    @Published var tags: [MarketWatchlist] = [] {
+        didSet { tagsVersion &+= 1 }
+    }
 
     let service: MarketDataService
     private var hasStarted = false
+    private var symbolsByNormalizedID: [String: MarketSymbol] = [:]
+    private var normalizedSymbolIDSetCache: Set<String> = []
+    private var symbolsVersion: Int = 0
+    private var overridesVersion: Int = 0
+    private var tagsVersion: Int = 0
+
+    private struct FlatRowsCacheKey: Equatable {
+        let symbolsVersion: Int
+        let overridesVersion: Int
+        let tagsVersion: Int
+        let activeTag: String
+        let searchText: String
+        let signalSymbols: Set<String>
+    }
+    private var flatRowsCacheKey: FlatRowsCacheKey?
+    private var cachedFlatRows: [FlatRow] = []
 
     init(service: MarketDataService? = nil, initialSymbols: [String] = WatchlistViewModel.defaultSymbolIDs) {
         let service = service ?? MarketDataService.shared
         self.service = service
         let stored = Self.restoreStoredSymbolIDs() ?? initialSymbols
         self.symbols = stored.map(MarketSymbol.resolve)
+        self.rebuildSymbolLookup()
         self.restoreTags()
         self.restoreSectionOverrides()
-        self.pinnedSymbolID = Self.restorePinnedSymbolID() ?? symbols.first?.id
+        self.bottomTickerMode = Self.restoreBottomTickerMode()
+        self.pinnedSymbolID = Self.restorePinnedSymbolID()
+    }
+
+    private func rebuildSymbolLookup() {
+        var map: [String: MarketSymbol] = Dictionary(minimumCapacity: symbols.count)
+        for sym in symbols {
+            let norm = MarketDataService.normalize(sym.id)
+            if map[norm] == nil { map[norm] = sym }
+        }
+        symbolsByNormalizedID = map
+        normalizedSymbolIDSetCache = Set(map.keys)
     }
 
     /// Ordered symbol ids persisted for the `main` list (custom drag order).
     private static let mainSymbolsKey = "structura_market_symbols_v1"
     private static let pinnedSymbolKey = "structura_market_pinned_v1"
+    static let bottomTickerModeKey = "structura_bottom_ticker_mode_v1"
     private static let sectionOverridesKey = "structura_market_section_overrides_v1"
 
     private static func restoreStoredSymbolIDs() -> [String]? {
         guard let data = UserDefaults.standard.data(forKey: mainSymbolsKey),
-              let decoded = try? JSONDecoder().decode([String].self, from: data),
+              let decoded = try? AppMainCoders.decoder.decode([String].self, from: data),
               !decoded.isEmpty else { return nil }
         return decoded
     }
@@ -69,14 +124,23 @@ final class WatchlistViewModel: ObservableObject {
         UserDefaults.standard.string(forKey: pinnedSymbolKey)
     }
 
+    private static func restoreBottomTickerMode() -> BottomTickerMode {
+        guard let raw = UserDefaults.standard.string(forKey: bottomTickerModeKey),
+              let mode = BottomTickerMode(rawValue: raw) else {
+            return .defaultBTC
+        }
+        return mode
+    }
+
     func persistSymbols() {
-        if let data = try? JSONEncoder().encode(symbols.map(\.id)) {
+        if let data = try? AppMainCoders.encoder.encode(symbols.map(\.id)) {
             UserDefaults.standard.set(data, forKey: Self.mainSymbolsKey)
         }
     }
 
     private func persistPinned() {
         UserDefaults.standard.set(pinnedSymbolID, forKey: Self.pinnedSymbolKey)
+        UserDefaults.standard.set(bottomTickerMode.rawValue, forKey: Self.bottomTickerModeKey)
     }
 
     // MARK: Default content
@@ -155,6 +219,17 @@ final class WatchlistViewModel: ObservableObject {
     }
 
     func flatRows(signalSymbols: Set<String>) -> [FlatRow] {
+        let key = FlatRowsCacheKey(
+            symbolsVersion: symbolsVersion,
+            overridesVersion: overridesVersion,
+            tagsVersion: tagsVersion,
+            activeTag: activeTag,
+            searchText: searchText,
+            signalSymbols: signalSymbols
+        )
+        if flatRowsCacheKey == key {
+            return cachedFlatRows
+        }
         var rows: [FlatRow] = []
         for section in sections(signalSymbols: signalSymbols) {
             rows.append(.header(section.kind, count: section.items.count))
@@ -162,13 +237,15 @@ final class WatchlistViewModel: ObservableObject {
                 rows.append(.symbol(item, section: section.kind))
             }
         }
+        flatRowsCacheKey = key
+        cachedFlatRows = rows
         return rows
     }
 
     /// Title shown in the top bar.
     var activeTagTitle: String {
-        if activeTag == "main" { return "واچ‌لیست" }
-        return tags.first(where: { $0.id == activeTag })?.title ?? "واچ‌لیست"
+        if activeTag == "main" { return "Watchlist" }
+        return tags.first(where: { $0.id == activeTag })?.title ?? "Watchlist"
     }
 
     /// Tag chips shown in the horizontal strip.
@@ -220,12 +297,11 @@ final class WatchlistViewModel: ObservableObject {
     }
 
     func containsSymbol(_ rawID: String) -> Bool {
-        let normalized = MarketDataService.normalize(rawID)
-        return symbols.contains { MarketDataService.normalize($0.id) == normalized }
+        normalizedSymbolIDSetCache.contains(MarketDataService.normalize(rawID))
     }
 
     func normalizedSymbolIDSet() -> Set<String> {
-        Set(symbols.map { MarketDataService.normalize($0.id) })
+        normalizedSymbolIDSetCache
     }
 
     func removeSymbol(id: String) {
@@ -243,7 +319,10 @@ final class WatchlistViewModel: ObservableObject {
             persistSectionOverrides()
         }
         if pinnedSymbolID.map(MarketDataService.normalize) == key {
-            pinnedSymbolID = symbols.first?.id
+            pinnedSymbolID = nil
+            if bottomTickerMode == .custom {
+                bottomTickerMode = .defaultBTC
+            }
             persistPinned()
         }
         persistSymbols()
@@ -348,15 +427,63 @@ final class WatchlistViewModel: ObservableObject {
     }
 
     func pin(_ id: String) {
-        pinnedSymbolID = id
+        if isSymbolPinned(id) {
+            bottomTickerMode = .off
+        } else {
+            pinnedSymbolID = id
+            bottomTickerMode = .custom
+        }
         persistPinned()
+        syncSubscription()
+    }
+
+    func setBottomTickerMode(_ mode: BottomTickerMode, customSymbolID: String? = nil) {
+        bottomTickerMode = mode
+        if let customSymbolID {
+            pinnedSymbolID = customSymbolID
+        } else if mode == .custom, pinnedSymbolID == nil {
+            pinnedSymbolID = symbols.first?.id ?? "BTCUSDT"
+        }
+        persistPinned()
+        syncSubscription()
+        if let pinnedID = pinnedSymbol?.id {
+            service.hydrateQuotes(symbols: [pinnedID])
+        }
+    }
+
+    func reloadBottomTickerPreferences() {
+        let nextMode = Self.restoreBottomTickerMode()
+        let nextID = Self.restorePinnedSymbolID()
+        if bottomTickerMode != nextMode { bottomTickerMode = nextMode }
+        if pinnedSymbolID != nextID { pinnedSymbolID = nextID }
+        syncSubscription()
+        if let pinnedID = pinnedSymbol?.id {
+            service.hydrateQuotes(symbols: [pinnedID])
+        }
+    }
+
+    func isSymbolPinned(_ id: String) -> Bool {
+        guard let activeKey = pinnedNormalizedID else { return false }
+        return activeKey == MarketDataService.normalize(id)
+    }
+
+    private var pinnedNormalizedID: String? {
+        switch bottomTickerMode {
+        case .off:
+            return nil
+        case .defaultBTC:
+            return "BTCUSDT"
+        case .custom:
+            if let pinnedSymbolID {
+                return MarketDataService.normalize(pinnedSymbolID)
+            }
+            return "BTCUSDT"
+        }
     }
 
     var pinnedSymbol: MarketSymbol? {
-        if let pinnedSymbolID, let match = symbols.first(where: { $0.id == pinnedSymbolID }) {
-            return match
-        }
-        return symbols.first
+        guard let key = pinnedNormalizedID else { return nil }
+        return symbolsByNormalizedID[key] ?? MarketSymbol.resolve(key)
     }
 
     /// Load cached quotes once, then request ticks + bounded hydration.
@@ -366,11 +493,19 @@ final class WatchlistViewModel: ObservableObject {
             service.loadCachedQuotes()
         }
         syncSubscription()
-        service.hydrateQuotes(symbols: symbols.map(\.id))
+        var hydrateIDs = symbols.map(\.id)
+        if let pinnedID = pinnedSymbol?.id {
+            hydrateIDs.append(pinnedID)
+        }
+        service.hydrateQuotes(symbols: hydrateIDs)
     }
 
     private func syncSubscription() {
-        service.setSubscription(symbols: symbols.map(\.id))
+        var subIDs = symbols.map(\.id)
+        if let pinnedID = pinnedSymbol?.id {
+            subIDs.append(pinnedID)
+        }
+        service.setSubscription(symbols: subIDs)
     }
 
     // MARK: Persistence
@@ -378,26 +513,26 @@ final class WatchlistViewModel: ObservableObject {
     private static let tagsKey = "structura_market_tags_v1"
 
     private func persistTags() {
-        if let data = try? JSONEncoder().encode(tags) {
+        if let data = try? AppMainCoders.encoder.encode(tags) {
             UserDefaults.standard.set(data, forKey: Self.tagsKey)
         }
     }
 
     private func restoreTags() {
         guard let data = UserDefaults.standard.data(forKey: Self.tagsKey),
-              let decoded = try? JSONDecoder().decode([MarketWatchlist].self, from: data) else { return }
+              let decoded = try? AppMainCoders.decoder.decode([MarketWatchlist].self, from: data) else { return }
         tags = decoded
     }
 
     private func persistSectionOverrides() {
-        if let data = try? JSONEncoder().encode(sectionOverrides) {
+        if let data = try? AppMainCoders.encoder.encode(sectionOverrides) {
             UserDefaults.standard.set(data, forKey: Self.sectionOverridesKey)
         }
     }
 
     private func restoreSectionOverrides() {
         guard let data = UserDefaults.standard.data(forKey: Self.sectionOverridesKey),
-              let decoded = try? JSONDecoder().decode([String: MarketSectionKind].self, from: data) else { return }
+              let decoded = try? AppMainCoders.decoder.decode([String: MarketSectionKind].self, from: data) else { return }
         sectionOverrides = decoded
     }
 }

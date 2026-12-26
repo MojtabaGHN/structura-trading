@@ -183,13 +183,13 @@ final class PriceAlertStore: ObservableObject {
 
     private func load() {
         guard let data = UserDefaults.standard.data(forKey: Self.storageKey),
-              let decoded = try? JSONDecoder().decode([MarketPriceAlert].self, from: data) else { return }
+              let decoded = try? AppMainCoders.decoder.decode([MarketPriceAlert].self, from: data) else { return }
         alerts = decoded
         rebuildActiveSymbols()
     }
 
     private func persist() {
-        guard let data = try? JSONEncoder().encode(alerts) else { return }
+        guard let data = try? AppMainCoders.encoder.encode(alerts) else { return }
         UserDefaults.standard.set(data, forKey: Self.storageKey)
     }
 }
@@ -249,6 +249,8 @@ struct SymbolPriceAlertsSheet: View {
     @State private var isAbove = true
     @State private var priceText = ""
     @State private var errorMessage: String?
+    @State private var addedMessage: String?
+    @FocusState private var isPriceFocused: Bool
 
     private var symbolAlerts: [MarketPriceAlert] {
         store.allAlerts(for: symbol.id)
@@ -260,7 +262,7 @@ struct SymbolPriceAlertsSheet: View {
                 Section {
                     Label("هشدار محلی روی همین دستگاه", systemImage: "iphone")
                         .font(.footnote.weight(.semibold))
-                    Text("این هشدار فقط روی این گوشی پایش می‌شود و نوتیفیکیشن محلی می‌دهد؛ به ارسال تلگرام متصل نیست. ارسال سیگنال‌های OTE به تلگرام از سرور انجام می‌شود (بخش سیگنال‌ها و فوروارد تست).")
+                    Text("این هشدار فقط روی این گوشی پایش می‌شود و با رسیدن قیمت به سطح هدف، نوتیفیکیشن محلی ارسال می‌کند.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -272,14 +274,31 @@ struct SymbolPriceAlertsSheet: View {
                     }
                     .pickerStyle(.segmented)
 
-                    HStack {
+                    HStack(spacing: 8) {
                         Text("قیمت هدف")
                         Spacer()
                         TextField(currentPrice.map { MarketFormat.price($0, symbol: symbol) } ?? "0.00", text: $priceText)
                             .keyboardType(.decimalPad)
                             .multilineTextAlignment(.trailing)
                             .font(.marketPrice(15, weight: .semibold))
+                            .focused($isPriceFocused)
                             .environment(\.layoutDirection, .leftToRight)
+                            .onChange(of: priceText) { _, _ in
+                                if errorMessage != nil { errorMessage = nil }
+                                if addedMessage != nil { addedMessage = nil }
+                            }
+                        if !priceText.isEmpty {
+                            Button {
+                                priceText = ""
+                                errorMessage = nil
+                                addedMessage = nil
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("پاک کردن قیمت")
+                        }
                     }
 
                     if let base = currentPrice, base > 0 {
@@ -296,6 +315,11 @@ struct SymbolPriceAlertsSheet: View {
                         Text(errorMessage)
                             .font(.caption)
                             .foregroundStyle(.red)
+                    }
+                    if let addedMessage {
+                        Label(addedMessage, systemImage: "checkmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(MarketTheme.bullish)
                     }
 
                     Button {
@@ -344,6 +368,13 @@ struct SymbolPriceAlertsSheet: View {
             .navigationTitle("هشدار قیمت (محلی)")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("تأیید") {
+                        isPriceFocused = false
+                    }
+                    .fontWeight(.semibold)
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("بستن") { dismiss() }
                 }
@@ -363,6 +394,7 @@ struct SymbolPriceAlertsSheet: View {
             isAbove = above
             priceText = Self.editableNumber(base * multiplier, symbol: symbol)
             errorMessage = nil
+            addedMessage = nil
         }
         .font(.marketPrice(12, weight: .semibold))
         .buttonStyle(.bordered)
@@ -370,18 +402,41 @@ struct SymbolPriceAlertsSheet: View {
     }
 
     private func addAlert() {
-        let cleaned = priceText
-            .replacingOccurrences(of: ",", with: "")
-            .replacingOccurrences(of: "٬", with: "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let value = Double(cleaned), value.isFinite, value > 0 else {
+        let normalized = Self.normalizeNumericInput(priceText)
+        guard let value = Double(normalized), value.isFinite, value > 0 else {
             errorMessage = "عدد معتبر وارد کنید."
+            addedMessage = nil
             return
         }
         errorMessage = nil
+        isPriceFocused = false
         store.add(symbol: symbol.id, ticker: symbol.ticker, targetPrice: value, isAbove: isAbove)
         UINotificationFeedbackGenerator().notificationOccurred(.success)
+        addedMessage = "هشدار در قیمت \(MarketFormat.price(value, symbol: symbol)) ثبت شد."
         priceText = ""
+    }
+
+    private static func normalizeNumericInput(_ raw: String) -> String {
+        let map: [Character: Character] = [
+            "۰": "0", "۱": "1", "۲": "2", "۳": "3", "۴": "4",
+            "۵": "5", "۶": "6", "۷": "7", "۸": "8", "۹": "9",
+            "٠": "0", "١": "1", "٢": "2", "٣": "3", "٤": "4",
+            "٥": "5", "٦": "6", "٧": "7", "٨": "8", "٩": "9",
+            "٫": "."
+        ]
+        var result = ""
+        result.reserveCapacity(raw.count)
+        for ch in raw {
+            if ch == "," || ch == "٬" || ch == " " || ch == "\u{00A0}" || ch == "\u{200F}" || ch == "\u{200E}" {
+                continue
+            }
+            if let mapped = map[ch] {
+                result.append(mapped)
+            } else {
+                result.append(ch)
+            }
+        }
+        return result.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private static func editableNumber(_ value: Double, symbol: MarketSymbol) -> String {
@@ -441,7 +496,7 @@ struct AllPriceAlertsSheet: View {
             .navigationTitle("هشدارهای قیمتی (محلی)")
             .navigationBarTitleDisplayMode(.inline)
             .safeAreaInset(edge: .bottom) {
-                Text("هشدارهای قیمتی این بخش محلی و مخصوص همین دستگاه‌اند و با ارسال تلگرام سمت سرور تفاوت دارند.")
+                Text("هشدارهای قیمتی این بخش محلی و مخصوص همین دستگاه‌اند.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .center)

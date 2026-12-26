@@ -34,7 +34,7 @@ final class SymbolDetailViewModel: ObservableObject {
     let symbol: MarketSymbol
     let service: MarketDataService
 
-    @Published var range: MarketTimeRange = .oneMonth
+    @Published var range: MarketTimeRange = .oneDay
     @Published var activeTab: MarketDetailTab = .overview
     @Published var allTimeChange: (delta: Double, percent: Double)?
     @Published var content: MarketDetailContent
@@ -64,7 +64,7 @@ final class SymbolDetailViewModel: ObservableObject {
             guard let self else { return }
             await self.service.hydrateQuoteIfNeeded(symbol: self.symbol.id)
         }
-        loadRange(hasAppeared ? range : .oneMonth)
+        loadRange(hasAppeared ? range : .oneDay)
         hasAppeared = true
         if allTimeChange == nil {
             loadAllTimeChange()

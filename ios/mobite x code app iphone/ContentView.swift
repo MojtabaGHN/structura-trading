@@ -395,13 +395,12 @@ enum SignalFilter: String, CaseIterable, Identifiable {
     case confirm = "تأیید شده"
     case reject = "رد شده"
     case all = "همه"
-    case alerts = "تلگرام"
 
     var id: String { rawValue }
 
     /// Long, explicit name used for captions and accessibility.
     var explanationTitle: String {
-        self == .alerts ? "اعلان‌های ارسال‌شده به تلگرام" : rawValue
+        rawValue
     }
 }
 
@@ -471,7 +470,12 @@ final class SignalsViewModel: ObservableObject {
     private var statusDismissTask: Task<Void, Never>?
     private var prefetchTask: Task<Void, Never>?
     private var strongWitnessVerifyTask: Task<Void, Never>?
+    private var initialCacheTask: Task<Void, Never>?
     private var tradesCancellable: AnyCancellable?
+
+    func waitForInitialCache() async {
+        await initialCacheTask?.value
+    }
 
     private var confirmedTradeSignalIDs = Set<String>()
     private var signalsByID: [String: OteSignal] = [:]
@@ -672,6 +676,8 @@ final class SignalsViewModel: ObservableObject {
         strongWitnessVerifyTask?.cancel()
         let limitedCandidates = Array(candidates.prefix(8))
         strongWitnessVerifyTask = Task(priority: .utility) {
+            try? await Task.sleep(for: .milliseconds(750))
+            if Task.isCancelled { return }
             let maxConcurrency = 3
             for chunkStart in stride(from: 0, to: limitedCandidates.count, by: maxConcurrency) {
                 if Task.isCancelled { return }
@@ -725,6 +731,8 @@ final class SignalsViewModel: ObservableObject {
         guard !candidates.isEmpty else { return }
         prefetchTask?.cancel()
         prefetchTask = Task(priority: .utility) {
+            try? await Task.sleep(for: .milliseconds(900))
+            if Task.isCancelled { return }
             for chunkStart in stride(from: 0, to: candidates.count, by: 2) {
                 if Task.isCancelled { return }
                 let chunk = candidates[chunkStart..<min(chunkStart + 2, candidates.count)]
@@ -763,13 +771,11 @@ final class SignalsViewModel: ObservableObject {
         let expectedBaseURL = cleanedBaseURL
         let signalsURL = Self.signalsCacheURL
         let alertsURL = Self.alertsCacheURL
-        Task(priority: .userInitiated) {
+        initialCacheTask = Task(priority: .userInitiated) {
             async let signalsTask: CachedSignalsPayload? = Task.detached(priority: .userInitiated) {
                 guard let data = try? Data(contentsOf: signalsURL),
                       let cached = try? JSONDecoder().decode(CachedSignalsPayload.self, from: data),
-                      cached.baseURL == expectedBaseURL, !cached.signals.isEmpty,
-                      let updatedMs = cached.lastUpdatedMs,
-                      Date().timeIntervalSince1970 * 1000.0 - updatedMs <= 180_000 else { return nil }
+                      cached.baseURL == expectedBaseURL, !cached.signals.isEmpty else { return nil }
                 return cached
             }.value
 
@@ -853,7 +859,7 @@ final class SignalsViewModel: ObservableObject {
         if let active = liveSignal(forSymbol: rawSymbol) {
             return active.timeframe
         }
-        return "15m"
+        return "1d"
     }
 
     func openChart(symbol: String, timeframe: String, signalID: String? = nil) {
@@ -918,7 +924,7 @@ final class SignalsViewModel: ObservableObject {
             }
 
             let matchesSelectedFilter: Bool = switch selectedFilter {
-            case .alerts, .all: true
+            case .all: true
             case .pending: decision == "pending"
             case .confirm: decision == "confirm"
             case .reject: decision == "reject"
@@ -950,30 +956,14 @@ final class SignalsViewModel: ObservableObject {
             return left.offset < right.offset
         }.map(\.signal)
 
-        let searchMatchedAlerts: [TelegramSignalAlert] = query.isEmpty
-            ? telegramAlerts
-            : telegramAlerts.filter { matchesSearch($0.snapshot, query: query, normalizedQuery: normalizedQuery) }
-
-        var alertsInGroup: [TelegramSignalAlert] = []
-        var otherGroupAlertsCount = 0
-        for alert in searchMatchedAlerts {
-            if selectedMarketGroup == nil || alert.snapshot.marketGroup == selectedMarketGroup {
-                alertsInGroup.append(alert)
-            } else {
-                otherGroupAlertsCount += 1
-            }
-        }
-
         cachedFilteredSignals = sortedSignals
-        cachedFilteredAlerts = alertsInGroup
         cachedFilterCounts = [
-            .alerts: alertsInGroup.count,
             .pending: pendingCount,
             .confirm: confirmCount,
             .reject: rejectCount,
             .all: allCount
         ]
-        cachedOtherMarketMatchesCount = selectedFilter == .alerts ? otherGroupAlertsCount : otherGroupSignalsCount
+        cachedOtherMarketMatchesCount = otherGroupSignalsCount
     }
 
     var otherMarketMatchesCount: Int {
@@ -1433,20 +1423,8 @@ final class SignalsViewModel: ObservableObject {
                 }
                 errorMessage = nil
                 if decision == "confirm" {
-                    if decoded.telegramSent == true {
-                        showStatus("سیگنال \(signal.ticker) تأیید و به تلگرام ارسال شد.")
-                    } else {
-                        showStatus("سیگنال \(signal.ticker) تأیید شد؛ ارسال به تلگرام در حال انجام است.")
-                        Task {
-                            let (sent, tgError) = await sendConfirmedSignalToTelegram(for: signal, note: note)
-                            if sent {
-                                UINotificationFeedbackGenerator().notificationOccurred(.success)
-                                showStatus("سیگنال \(signal.ticker) به تلگرام ارسال شد.")
-                            } else {
-                                errorMessage = "تأیید ثبت شد، اما ارسال به تلگرام ناموفق بود: \(tgError ?? "خطای نامشخص")"
-                            }
-                        }
-                    }
+                    UINotificationFeedbackGenerator().notificationOccurred(.success)
+                    showStatus("سیگنال \(signal.ticker) تأیید شد.")
                 }
             }
         } catch {
@@ -1457,52 +1435,6 @@ final class SignalsViewModel: ObservableObject {
             return false
         }
         return true
-    }
-
-    func resendToTelegram(for signal: OteSignal) async {
-        isSubmitting = true
-        defer { isSubmitting = false }
-        let (sent, tgError) = await sendConfirmedSignalToTelegram(for: signal, note: signal.decisionNote)
-        if sent {
-            errorMessage = nil
-            UINotificationFeedbackGenerator().notificationOccurred(.success)
-            showStatus("سیگنال \(signal.ticker) به تلگرام ارسال شد.")
-        } else {
-            errorMessage = "ارسال به تلگرام ناموفق بود: \(tgError ?? "خطای نامشخص")"
-        }
-    }
-
-    private func sendConfirmedSignalToTelegram(for signal: OteSignal, note: String?) async -> (Bool, String?) {
-        guard let url = URL(string: "\(cleanedBaseURL)/api/ote-scanner/notify-hit") else {
-            return (false, "آدرس ارسال به تلگرام معتبر نیست.")
-        }
-        do {
-            var request = URLRequest(url: url)
-            request.httpMethod = "POST"
-            request.timeoutInterval = 30
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            let cleanedNote = note?.trimmingCharacters(in: .whitespacesAndNewlines)
-            request.httpBody = try JSONEncoder().encode(
-                NotifyHitRequest(
-                    hitId: signal.id,
-                    confirmed: true,
-                    note: cleanedNote?.isEmpty == true ? nil : cleanedNote,
-                    tradeLevels: tradeStore.trades.first(where: { $0.signalId == signal.id })
-                        .map(NotifyHitRequest.TradeLevels.init)
-                )
-            )
-            let (data, response) = try await URLSession.shared.data(for: request)
-            let decoded = try? JSONDecoder().decode(NotifyHitResponse.self, from: data)
-            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                return (false, decoded?.error ?? "کد خطا \(http.statusCode)")
-            }
-            if decoded?.ok == false {
-                return (false, decoded?.error ?? "خطا در ارسال پیام تلگرام")
-            }
-            return (true, nil)
-        } catch {
-            return (false, error.localizedDescription)
-        }
     }
 
     private func showStatus(_ message: String) {
@@ -1684,17 +1616,11 @@ struct SignalsListView: View {
     @ObservedObject var vm: SignalsViewModel
     @ObservedObject var tradeStore: TradeStore
     @State private var selectedSignal: OteSignal?
-    @State private var selectedAlert: TelegramSignalAlert?
     @State private var showSettings = false
-
-    private var isAlertsMode: Bool {
-        vm.selectedFilter == .alerts
-    }
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                CryptoWeekendReminder()
                 if vm.lastUpdated != nil || !vm.signals.isEmpty {
                     MarketSignalSummary(
                         counts: vm.marketCounts,
@@ -1753,14 +1679,12 @@ struct SignalsListView: View {
                 // Live Sync Status Bar (every 5s)
                 HStack(spacing: 6) {
                     Circle()
-                        .fill((isAlertsMode ? vm.alertsError : vm.errorMessage) == nil ? Color.green : Color.orange)
+                        .fill(vm.errorMessage == nil ? Color.green : Color.orange)
                         .frame(width: 7, height: 7)
                     Text(
-                        isAlertsMode
-                            ? (vm.isLoadingAlerts && vm.telegramAlerts.isEmpty ? "در حال دریافت اعلان‌ها..." : "اعلان‌های ارسال‌شده به تلگرام")
-                            : (vm.isServerScanning
-                                ? "سرور در حال اسکن..."
-                                : (vm.isLoading && vm.signals.isEmpty ? "در حال همگام‌سازی..." : "سینک زنده (هر ۵ ثانیه)"))
+                        vm.isServerScanning
+                            ? "سرور در حال اسکن..."
+                            : (vm.isLoading && vm.signals.isEmpty ? "در حال همگام‌سازی..." : "سینک زنده (هر ۵ ثانیه)")
                     )
                         .font(.caption2)
                         .foregroundStyle(.secondary)
@@ -1768,7 +1692,7 @@ struct SignalsListView: View {
                     Text("\(vm.selectedFilter.explanationTitle): \(vm.count(for: vm.selectedFilter))")
                         .font(.caption2.bold())
                         .foregroundStyle(.secondary)
-                    if let updated = isAlertsMode ? vm.alertsLastUpdated : vm.lastUpdated {
+                    if let updated = vm.lastUpdated {
                         Text("· \(updated.formatted(date: .omitted, time: .standard))")
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(.secondary)
@@ -1777,7 +1701,7 @@ struct SignalsListView: View {
                 .padding(.horizontal)
                 .padding(.bottom, 6)
 
-                if !isAlertsMode, let warning = vm.listSyncWarning {
+                if let warning = vm.listSyncWarning {
                     Text(warning)
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -1787,7 +1711,7 @@ struct SignalsListView: View {
 
                 if let status = vm.statusMessage {
                     HStack(spacing: 8) {
-                        Image(systemName: "paperplane.fill")
+                        Image(systemName: "checkmark.circle.fill")
                             .foregroundStyle(.green)
                         Text(status)
                             .font(.caption)
@@ -1801,7 +1725,7 @@ struct SignalsListView: View {
                     .padding(.bottom, 6)
                 }
 
-                if let err = isAlertsMode ? vm.alertsError : vm.errorMessage {
+                if let err = vm.errorMessage {
                     HStack(spacing: 8) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .foregroundStyle(.orange)
@@ -1844,63 +1768,7 @@ struct SignalsListView: View {
                     .padding(.bottom, 6)
                 }
 
-                if isAlertsMode {
-                    if vm.isLoadingAlerts && vm.telegramAlerts.isEmpty {
-                        Spacer()
-                        ProgressView("در حال دریافت اعلان‌های تلگرام...")
-                        Spacer()
-                    } else if vm.filteredTelegramAlerts.isEmpty {
-                        Spacer()
-                        ContentUnavailableView {
-                            Label(
-                                vm.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                    ? "اعلان تلگرامی یافت نشد"
-                                    : "اعلانی با این نماد پیدا نشد",
-                                systemImage: "bell.slash"
-                            )
-                        } description: {
-                            Text("اعلان‌های تلگرامی که سرور ارسال کرده اینجا می‌مانند، حتی اگر از ناحیهٔ OTE خارج شوند.")
-                        } actions: {
-                            if vm.selectedMarketGroup != nil, vm.otherMarketMatchesCount > 0 {
-                                Button("نمایش همهٔ بازارها (\(vm.otherMarketMatchesCount) مورد)") {
-                                    withAnimation(.easeInOut(duration: 0.15)) {
-                                        vm.selectedMarketGroup = nil
-                                    }
-                                }
-                                .buttonStyle(.borderedProminent)
-                            }
-                        }
-                        Spacer()
-                    } else {
-                        List(vm.filteredTelegramAlerts) { alert in
-                            let live = vm.liveSignal(for: alert)
-                            let pairedLive = live == nil ? vm.pairedLiveSignal(for: alert) : nil
-                            let confirmed = tradeStore.trades.contains { $0.signalId == alert.snapshot.id }
-                                || (live.map { vm.effectiveDecision(for: $0) == "confirm" } ?? false)
-                            TelegramAlertCardRow(
-                                alert: alert,
-                                liveSignal: live,
-                                pairedLiveSignal: pairedLive,
-                                decision: live.map { vm.effectiveDecision(for: $0) } ?? (confirmed ? "confirm" : nil),
-                                isGoldenStar: live.map { vm.isGoldenPairSignal($0) } ?? false
-                            )
-                            .contentShape(Rectangle())
-                            .onTapGesture {
-                                if let live {
-                                    selectedSignal = live
-                                } else {
-                                    selectedAlert = alert
-                                }
-                            }
-                        }
-                        .listStyle(.plain)
-                        .refreshable {
-                            async let signalsTask: () = vm.fetchSignals(forceScan: false)
-                            async let alertsTask: () = vm.fetchTelegramAlerts(force: true)
-                            _ = await (signalsTask, alertsTask)
-                        }
-                    }
-                } else if vm.isLoading && vm.signals.isEmpty {
+                if vm.isLoading && vm.signals.isEmpty {
                     Spacer()
                     ProgressView("در حال دریافت سیگنال‌های زنده...")
                     Spacer()
@@ -1917,7 +1785,7 @@ struct SignalsListView: View {
                         Text(
                             vm.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                                 ? "برای اسکن مجدد صفحه را به پایین بکشید."
-                                : "اگر سیگنال از ناحیهٔ OTE خارج شده، تب «تلگرام» را بررسی کنید."
+                                : "موردی با این جست‌وجو پیدا نشد."
                         )
                     } actions: {
                         if vm.selectedMarketGroup != nil, vm.otherMarketMatchesCount > 0 {
@@ -1932,15 +1800,17 @@ struct SignalsListView: View {
                     Spacer()
                 } else {
                     List(vm.filteredSignals) { sig in
+                        let decision = vm.effectiveDecision(for: sig)
+                        let canSwipePending = tradeStore.lastServerSync != nil && decision == "pending"
                         SignalCardRow(
                             signal: sig,
-                            decision: vm.effectiveDecision(for: sig),
+                            decision: decision,
                             isGoldenStar: vm.isGoldenPairSignal(sig)
                         )
                             .contentShape(Rectangle())
                             .onTapGesture { selectedSignal = sig }
                             .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                                if tradeStore.lastServerSync != nil && vm.effectiveDecision(for: sig) == "pending" {
+                                if canSwipePending {
                                     Button {
                                         selectedSignal = sig
                                     } label: {
@@ -1950,7 +1820,7 @@ struct SignalsListView: View {
                                 }
                             }
                             .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                                if tradeStore.lastServerSync != nil && vm.effectiveDecision(for: sig) == "pending" {
+                                if canSwipePending {
                                     Button(role: .destructive) {
                                         Task { await vm.submitDecision(for: sig, decision: "reject") }
                                     } label: {
@@ -1969,11 +1839,6 @@ struct SignalsListView: View {
             .searchable(text: $vm.searchText, prompt: "جست‌وجوی نماد (مثلاً DOGE)")
             .navigationTitle("سیگنال‌های OTE")
             .navigationBarTitleDisplayMode(.inline)
-            .onChange(of: vm.selectedFilter) { _, newValue in
-                if newValue == .alerts {
-                    Task { await vm.fetchTelegramAlerts(force: false) }
-                }
-            }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button {
@@ -1984,13 +1849,9 @@ struct SignalsListView: View {
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
-                        Task {
-                            async let signalsTask: () = vm.fetchSignals(forceScan: false)
-                            async let alertsTask: () = vm.fetchTelegramAlerts(force: true)
-                            _ = await (signalsTask, alertsTask)
-                        }
+                        Task { await vm.fetchSignals(forceScan: false) }
                     } label: {
-                        if (isAlertsMode ? vm.isLoadingAlerts && vm.telegramAlerts.isEmpty : vm.isLoading && vm.signals.isEmpty) {
+                        if vm.isLoading && vm.signals.isEmpty {
                             ProgressView()
                         } else {
                             Image(systemName: "arrow.clockwise")
@@ -2001,15 +1862,6 @@ struct SignalsListView: View {
             .sheet(item: $selectedSignal) { sig in
                 SignalBrowserSheet(initialSignal: sig, signals: vm.filteredSignals, vm: vm)
                     .presentationDragIndicator(.visible)
-            }
-            .sheet(item: $selectedAlert) { alert in
-                ExpiredAlertDetailSheet(alert: alert, vm: vm) { live in
-                    selectedAlert = nil
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                        selectedSignal = live
-                    }
-                }
-                .presentationDragIndicator(.visible)
             }
             .sheet(isPresented: $showSettings) {
                 SettingsSheet(vm: vm)
@@ -2030,7 +1882,7 @@ struct ContentView: View {
     var body: some View {
         TabView(selection: $selectedTab) {
             MarketWatchlistTab(vm: vm, isActive: selectedTab == 0)
-                .tabItem { Label("واچ‌لیست", systemImage: "list.bullet.rectangle.portrait") }
+                .tabItem { Label("Watchlist", systemImage: "list.bullet.rectangle.portrait") }
                 .tag(0)
 
             SignalsListView(vm: vm, tradeStore: vm.tradeStore)
@@ -2056,22 +1908,28 @@ struct ContentView: View {
                 selectedTab = 2
             }
         }
-        .onChange(of: journalCredentialRevision) { _, _ in
-            Task { await vm.fetchTelegramAlerts(force: true) }
-        }
         .task(id: "\(scenePhase == .active)|\(journalCredentialRevision)") {
             guard scenePhase == .active else { return }
-            async let journalTask: () = vm.tradeStore.monitor()
-            async let alertsTask: () = vm.fetchTelegramAlerts(force: false)
-            _ = await (journalTask, alertsTask)
+            if selectedTab != 3 {
+                // Let the initial frame render and Watchlist socket start before monitoring Forward Journal.
+                await Task.yield()
+                guard !Task.isCancelled else { return }
+            }
+            await vm.tradeStore.monitor()
         }
         .task(id: "\(scenePhase == .active)|\(selectedTab)") {
             guard scenePhase == .active else { return }
+            await vm.waitForInitialCache()
+            guard !Task.isCancelled else { return }
             let isSignalsForeground = (selectedTab == 0 || selectedTab == 1)
             let interval = isSignalsForeground
                 ? SignalsViewModel.syncIntervalSeconds
                 : SignalsViewModel.backgroundTabSyncIntervalSeconds
             let isStale = vm.lastUpdated.map { Date().timeIntervalSince($0) >= TimeInterval(interval) } ?? true
+            if selectedTab == 0 && (isStale || vm.signals.isEmpty) {
+                await Task.yield()
+                guard !Task.isCancelled else { return }
+            }
             if selectedTab == 1 || isStale {
                 await vm.fetchSignals(forceScan: false)
             }
@@ -2079,9 +1937,7 @@ struct ContentView: View {
                 let nextDelay = vm.nextSyncDelaySeconds(baseInterval: interval)
                 try? await Task.sleep(for: .seconds(nextDelay))
                 guard !Task.isCancelled else { break }
-                async let signalsTask: () = vm.fetchSignals(forceScan: false)
-                async let alertsTask: () = vm.fetchTelegramAlerts(force: false)
-                _ = await (signalsTask, alertsTask)
+                await vm.fetchSignals(forceScan: false)
             }
         }
     }
@@ -2132,10 +1988,6 @@ struct SignalCardRow: View {
         VStack(alignment: .leading, spacing: 7) {
             // Row 1: Primary Identity — Bold Ticker, Timeframe, Direction, Decision/Age
             HStack(spacing: 7) {
-                if isGoldenStar {
-                    GoldenStarIcon(size: 18)
-                }
-
                 Text(signal.ticker)
                     .font(signal.isIranStock ? .headline.bold() : .system(size: 17, weight: .bold, design: .monospaced))
                     .foregroundStyle(.primary)
@@ -2171,21 +2023,12 @@ struct SignalCardRow: View {
                 }
             }
 
-            // Row 2: Key Decision Specs + Prominent Signal Price
+            // Row 2: Key Specs + Prominent Signal Price
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 HStack(spacing: 6) {
                     Text(strategyTitle)
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
-
-                    if let grade = signal.grade {
-                        Text(grade)
-                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1.5)
-                            .background(Color.blue.opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
-                            .foregroundStyle(.blue)
-                    }
 
                     if let pct = signal.retracementPct {
                         Text("\(Int(pct.rounded()))% OTE")
@@ -2206,74 +2049,8 @@ struct SignalCardRow: View {
                         .environment(\.layoutDirection, signal.isIranStock ? .rightToLeft : .leftToRight)
                 }
             }
-
-            // Row 3: Concise Confirmation Strip (only if relevant)
-            let aligned = signal.confluence?.alignedLeaders ?? 0
-            let total = signal.confluence?.totalLeaders ?? 0
-            let hasPower = signal.impulsePower != nil && signal.pullbackPower != nil
-            let hasStatusTag = isGoldenStar || signal.isStrongWitness || signal.confluence?.status == "conflict" || (total > 0 && aligned > 0)
-
-            if hasPower || hasStatusTag {
-                HStack(spacing: 6) {
-                    if isGoldenStar {
-                        Label("ستاره طلایی", systemImage: "star.fill")
-                            .font(.caption2.bold())
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.yellow.opacity(0.20), in: Capsule())
-                            .foregroundStyle(Color(red: 0.72, green: 0.45, blue: 0.0))
-                    } else if signal.isStrongWitness {
-                        Label("هم‌سویی جفت", systemImage: "checkmark.seal.fill")
-                            .font(.caption2.bold())
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.green.opacity(0.14), in: Capsule())
-                            .foregroundStyle(.green)
-                    } else if signal.confluence?.status == "conflict" {
-                        Label("خلاف جفت", systemImage: "exclamationmark.triangle.fill")
-                            .font(.caption2.bold())
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.orange.opacity(0.14), in: Capsule())
-                            .foregroundStyle(.orange)
-                    }
-
-                    if let imp = signal.impulsePower, let pb = signal.pullbackPower {
-                        Text(String(format: "قدرت %.1f > %.1f", imp, pb))
-                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                            .foregroundStyle(imp > pb ? .green : .secondary)
-                    }
-
-                    Spacer(minLength: 4)
-
-                    if total > 0 && aligned > 0 {
-                        Text("\(aligned)/\(total) هم‌جهت")
-                            .font(.caption2.weight(.semibold).monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-
-                    if decision != "pending", let ago = signal.relativeArrivalText {
-                        Text(ago)
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
-                    }
-                }
-            }
         }
-        .padding(.vertical, isGoldenStar ? 9 : 6)
-        .padding(.horizontal, isGoldenStar ? 10 : 0)
-        .background(
-            isGoldenStar
-                ? RoundedRectangle(cornerRadius: 12)
-                    .fill(Color.yellow.opacity(0.08))
-                : nil
-        )
-        .overlay(
-            isGoldenStar
-                ? RoundedRectangle(cornerRadius: 12)
-                    .stroke(Color.yellow.opacity(0.45), lineWidth: 1.1)
-                : nil
-        )
+        .padding(.vertical, 6)
     }
 }
 
@@ -2810,7 +2587,7 @@ final class SignalChartCache {
     }
 
     /// SHA-256 hex guarantees fixed 68-byte filenames (never hits APFS 255-byte limit).
-    private static func diskFileURL(for normalizedURL: URL) -> URL {
+    nonisolated private static func diskFileURL(for normalizedURL: URL) -> URL {
         let digest = SHA256.hash(data: Data(normalizedURL.absoluteString.utf8))
         let hex = digest.map { String(format: "%02x", $0) }.joined()
         return diskDirectory.appending(path: "\(hex).png")
@@ -2842,6 +2619,30 @@ final class SignalChartCache {
                 }
             }
         }
+    }
+
+    nonisolated private static func loadDiskFallback(keyURL: URL) async -> (image: UIImage, cost: Int)? {
+        await Task.detached(priority: .userInitiated) {
+            let diskURL = Self.diskFileURL(for: keyURL)
+            guard let data = try? Data(contentsOf: diskURL),
+                  let image = UIImage(data: data) else {
+                return nil
+            }
+            let cost = image.cgImage.map { $0.bytesPerRow * $0.height } ?? data.count
+            return (image, cost)
+        }.value
+    }
+
+    private func fallbackCachedImage(for url: URL) async -> UIImage? {
+        let keyURL = Self.normalizedKeyURL(for: url)
+        if let entry = entries.object(forKey: keyURL as NSURL) {
+            return entry.image
+        }
+        guard let loaded = await Self.loadDiskFallback(keyURL: keyURL) else {
+            return nil
+        }
+        entries.setObject(Entry(image: loaded.image), forKey: keyURL as NSURL, cost: loaded.cost)
+        return loaded.image
     }
 
     func cachedImage(for url: URL) -> UIImage? {
@@ -2905,20 +2706,20 @@ final class SignalChartCache {
                 ) {
                     continue
                 } catch {
-                    if !requireWide, let fallback = self.cachedImage(for: url) {
+                    if !requireWide, let fallback = await self.fallbackCachedImage(for: url) {
                         return fallback
                     }
                     throw error
                 }
             }
             guard let data, !Task.isCancelled, let http = response as? HTTPURLResponse else {
-                if !requireWide, let fallback = self.cachedImage(for: url) {
+                if !requireWide, let fallback = await self.fallbackCachedImage(for: url) {
                     return fallback
                 }
                 throw URLError(.badServerResponse)
             }
             if http.statusCode == 404 {
-                if !requireWide, let fallback = self.cachedImage(for: url) {
+                if !requireWide, let fallback = await self.fallbackCachedImage(for: url) {
                     return fallback
                 }
                 throw ImageError.signalExpired
@@ -2927,7 +2728,7 @@ final class SignalChartCache {
                let detail = try? JSONDecoder().decode(ServerError.self, from: data),
                detail.insufficientHistory == true { throw ImageError.insufficientHistory }
             guard (200...299).contains(http.statusCode) else {
-                if !requireWide, let fallback = self.cachedImage(for: url) {
+                if !requireWide, let fallback = await self.fallbackCachedImage(for: url) {
                     return fallback
                 }
                 throw URLError(.badServerResponse)
@@ -2975,58 +2776,21 @@ struct SignalDetailSheet: View {
     @State private var isAnalysisLoaded = false
     @State private var isAnalysisFailed = false
     @State private var isPreparingTrade = false
+    @State private var customRRRatio: Double? = nil
     @AppStorage("trade_rr_ratio") private var rrRatio = 1.0
     @AppStorage("trade_wave_buffer_pct") private var waveBuffer = 2.0
     @AppStorage("trade_price_buffer_pct") private var priceBuffer = 0.05
+
+    private var effectiveRRRatio: Double {
+        customRRRatio ?? rrRatio
+    }
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
-                    if CryptoWeekendReminder.isWeekend(),
-                       (signal.category == "crypto" || signal.category == "crypto_btc" ||
-                        (signal.category == nil && (signal.symbol.hasSuffix("USDT") || signal.ticker.hasSuffix("/BTC")))) {
-                        CryptoWeekendReminder()
-                    }
-
                     // Hero Header Card
                     heroHeaderCard
-
-                    if isGoldenStar {
-                        goldenStarBanner
-                    } else if signal.hasStrongAlignedPair,
-                              let pairPower = vm.pairedPowerMetrics(for: signal),
-                              pairPower.impulse <= pairPower.pullback,
-                              let pair = pairedSymbol {
-                        HStack(spacing: 8) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.orange)
-                            Text("جفت \(ChartSymbolCatalog.displayTicker(for: pair)) هم در OTE هم‌جهت است، اما قدرت اصلاح جفت (\(pairPower.pullback, format: .number.precision(.fractionLength(1)))) کمتر از ایمپالس (\(pairPower.impulse, format: .number.precision(.fractionLength(1)))) نیست.")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(9)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
-                    }
-
-                    if ["BTCUSDT", "BTCUSD", "BTCUSDC"].contains(signal.symbol.uppercased()) {
-                        Label {
-                            Text("دامیننس تتر (USDT.D) را هم بررسی کن؛ معمولاً خلاف جهت بیت‌کوین است.")
-                        } icon: {
-                            Image(systemName: "bell.badge.fill")
-                        }
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 8)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
-                    }
-
-                    if let confluence = signal.confluence {
-                        WitnessCompactBar(confluence: confluence)
-                    }
 
                     // Quick Schematic Toolbar (Anchored above charts so Compare toggle stays easy to reach)
                     actionButtonsRow
@@ -3051,6 +2815,19 @@ struct SignalDetailSheet: View {
                         onChartInteractionChange: { active in
                             if isChartInteracting != active { isChartInteracting = active }
                         },
+                        onTargetPriceDrag: registeredTrade == nil ? { newTarget in
+                            guard let refLevels = levels else { return }
+                            let risk = abs(refLevels.entry - refLevels.stop)
+                            guard risk > 0 else { return }
+                            let isLong = signal.isBuy
+                            let validTarget = isLong
+                                ? max(newTarget, refLevels.entry + risk * 0.25)
+                                : min(newTarget, refLevels.entry - risk * 0.25)
+                            let newRatio = max(0.25, min(25.0, abs(validTarget - refLevels.entry) / risk))
+                            if customRRRatio != newRatio {
+                                customRRRatio = newRatio
+                            }
+                        } : nil,
                         onAnalysisState: { ready, failed in
                             isAnalysisLoaded = ready
                             isAnalysisFailed = failed
@@ -3088,14 +2865,14 @@ struct SignalDetailSheet: View {
                         )
                     }
 
-                    signalSpecsCard(levels: levels)
+                    signalSpecsCard(levels: levels, isLocked: registeredTrade != nil)
 
                     if let levels {
                         LBankTradeCard(
                             signal: signal,
                             entryPrice: levels.entry,
                             stopLoss: levels.stop,
-                            rrRatio: rrRatio,
+                            rrRatio: effectiveRRRatio,
                             onOrderSubmitted: nil
                         )
                     }
@@ -3116,6 +2893,7 @@ struct SignalDetailSheet: View {
                 bottomDecisionBar
             }
             .task(id: signal.id) {
+                customRRRatio = nil
                 if let pngURL = chartImageURL {
                     await SignalChartCache.shared.prefetch(url: pngURL)
                 }
@@ -3140,7 +2918,7 @@ struct SignalDetailSheet: View {
                 }
                 Button("انصراف", role: .cancel) {}
             } message: {
-                Text("معامله مرتبط از فوروارد تست حذف و سیگنال به حالت انتظار برمی‌گردد. پیام تلگرام حذف نمی‌شود.")
+                Text("معامله مرتبط از فوروارد تست حذف و سیگنال به حالت انتظار برمی‌گردد.")
             }
             .navigationTitle("جزئیات سیگنال")
             .interactiveDismissDisabled(isPreparingTrade || isCancellingConfirmation || vm.isSubmitting)
@@ -3167,51 +2945,6 @@ struct SignalDetailSheet: View {
         .environment(\.layoutDirection, .rightToLeft)
     }
 
-    private var isGoldenStar: Bool {
-        if vm.isGoldenPairSignal(signal) { return true }
-        guard signal.hasSlowPullbackPower,
-              signal.hasStrongAlignedPair,
-              let cmp = pairedAnalysis?.geometry?.powerComparison,
-              let imp = cmp.impulsePower,
-              let pb = cmp.pullbackPower else {
-            return false
-        }
-        return pairedAnalysis?.status == "in_ote" &&
-            pairedAnalysis?.actualDirection == signal.direction &&
-            imp > pb
-    }
-
-    @ViewBuilder
-    private var goldenStarBanner: some View {
-        let pairMetrics = vm.pairedPowerMetrics(for: signal) ?? pairedAnalysis?.geometry?.powerComparison.flatMap {
-            if let imp = $0.impulsePower, let pb = $0.pullbackPower { return (imp, pb) }
-            return nil
-        }
-        HStack(spacing: 9) {
-            GoldenStarIcon(size: 20)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("ستاره طلایی · هم‌سویی دوطرفه + موج آهسته")
-                    .font(.caption.bold())
-                    .foregroundStyle(Color(red: 0.72, green: 0.44, blue: 0.0))
-                if let imp = signal.impulsePower, let pb = signal.pullbackPower, let p = pairMetrics {
-                    Text(String(format: "قدرت %.1f>%.1f  |  جفت %.1f>%.1f", imp, pb, p.impulse, p.pullback))
-                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(.orange)
-                        .environment(\.layoutDirection, .leftToRight)
-                }
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 11)
-        .padding(.vertical, 8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.yellow.opacity(0.14), in: RoundedRectangle(cornerRadius: 11))
-        .overlay(
-            RoundedRectangle(cornerRadius: 11)
-                .stroke(Color.yellow.opacity(0.45), lineWidth: 1)
-        )
-    }
-
     @ViewBuilder
     private var heroHeaderCard: some View {
         let accent: Color = signal.isBuy ? .green : .red
@@ -3226,9 +2959,6 @@ struct SignalDetailSheet: View {
 
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .center, spacing: 8) {
-                if isGoldenStar {
-                    GoldenStarIcon(size: 20)
-                }
                 Text(signal.ticker)
                     .font(signal.isIranStock ? .title2.bold() : .system(.title2, design: .monospaced).bold())
                     .environment(\.layoutDirection, signal.isIranStock ? .rightToLeft : .leftToRight)
@@ -3260,11 +2990,6 @@ struct SignalDetailSheet: View {
                 Text(strategyName)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(Color.accentColor)
-                if let grade = signal.grade {
-                    Text("· رتبه \(grade)")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(.blue)
-                }
                 let metaParts = [
                     signal.faName,
                     signal.relativeArrivalText ?? signal.arrivalDateText
@@ -3327,109 +3052,47 @@ struct SignalDetailSheet: View {
     }
 
     @ViewBuilder
-    private func signalSpecsCard(levels: TradePositionLevels?) -> some View {
+    private func signalSpecsCard(levels: TradePositionLevels?, isLocked: Bool) -> some View {
         let hasTradeLevels = levels != nil || signal.displayPriceText != nil
-        let hasWaveSection = (signal.impulsePower != nil && signal.pullbackPower != nil)
-            || signal.retracementPct != nil
-            || (signal.fib618 != nil && signal.fib786 != nil)
-        if hasTradeLevels || hasWaveSection {
-            VStack(alignment: .leading, spacing: 12) {
-                if hasTradeLevels {
-                    HStack(alignment: .center) {
-                        Label("سطوح کلیدی معامله", systemImage: "slider.horizontal.3")
-                            .font(.subheadline.weight(.bold))
-                            .foregroundStyle(.primary)
-                        Spacer()
-                        if let levels {
-                            Text("R:R 1 : \(levels.ratio.formatted(.number.precision(.fractionLength(0...2))))")
-                                .font(.system(size: 12, weight: .bold, design: .monospaced))
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 4)
-                                .background(Color.accentColor.opacity(0.14), in: Capsule())
-                                .foregroundStyle(Color.accentColor)
-                                .environment(\.layoutDirection, .leftToRight)
+        if hasTradeLevels {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .center, spacing: 6) {
+                    Label("سطوح کلیدی معامله", systemImage: "slider.horizontal.3")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    if !isLocked, customRRRatio != nil {
+                        Button("بازنشانی TP") {
+                            customRRRatio = nil
                         }
+                        .font(.caption2.bold())
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
                     }
-
                     if let levels {
-                        HStack(spacing: 8) {
-                            priceLevelTile("نقطه ورود", PriceFormatterHelper.format(levels.entry, reference: signal.priceFormatted), tint: .blue)
-                            priceLevelTile("حد ضرر SL", PriceFormatterHelper.format(levels.stop, reference: signal.priceFormatted), tint: .red)
-                            priceLevelTile("تارگت TP", PriceFormatterHelper.format(levels.target, reference: signal.priceFormatted), tint: .green)
-                        }
-                    } else if let priceStr = signal.displayPriceText {
-                        metricTile("قیمت لحظهٔ سیگنال", priceStr, monospaced: true)
+                        Text("R:R 1 : \(levels.ratio.formatted(.number.precision(.fractionLength(0...2))))")
+                            .font(.system(size: 12, weight: .bold, design: .monospaced))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(Color.accentColor.opacity(0.14), in: Capsule())
+                            .foregroundStyle(Color.accentColor)
+                            .environment(\.layoutDirection, .leftToRight)
                     }
                 }
 
-                if hasWaveSection {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Label("قدرت موج و ناحیه OTE", systemImage: "waveform.path")
-                                .font(.footnote.weight(.bold))
-                                .foregroundStyle(.primary)
-                            Spacer()
-                            if let pct = signal.retracementPct {
-                                Text("اصلاح \(Int(pct.rounded()))٪")
-                                    .font(.caption.weight(.semibold))
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 2.5)
-                                    .background(Color.blue.opacity(0.12), in: Capsule())
-                                    .foregroundStyle(.blue)
-                            }
-                        }
-                        if let imp = signal.impulsePower, let pb = signal.pullbackPower {
-                            wavePowerView(impulse: imp, pullback: pb, ratio: signal.powerRatio)
-                        }
-                        if let f618 = signal.fib618, let f786 = signal.fib786 {
-                            let lo = PriceFormatterHelper.format(min(f618, f786), reference: signal.priceFormatted)
-                            let hi = PriceFormatterHelper.format(max(f618, f786), reference: signal.priceFormatted)
-                            HStack {
-                                Text("ناحیه OTE (۶۱.۸٪ تا ۷۸.۶٪)")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                Spacer(minLength: 6)
-                                Text("\(lo) – \(hi)")
-                                    .font(.system(size: 12, weight: .bold, design: .monospaced))
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.7)
-                                    .environment(\.layoutDirection, .leftToRight)
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 8)
-                            .background(Color(.systemBackground).opacity(0.65), in: RoundedRectangle(cornerRadius: 8))
-                        }
+                if let levels {
+                    HStack(spacing: 8) {
+                        priceLevelTile("نقطه ورود", PriceFormatterHelper.format(levels.entry, reference: signal.priceFormatted), tint: .blue)
+                        priceLevelTile("حد ضرر SL", PriceFormatterHelper.format(levels.stop, reference: signal.priceFormatted), tint: .red)
+                        priceLevelTile("تارگت TP", PriceFormatterHelper.format(levels.target, reference: signal.priceFormatted), tint: .green)
                     }
-                    .padding(10)
-                    .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
-                }
-
-                let hasExtraNotes = (signal.signalReason?.summary?.isEmpty == false)
-                    || (signal.confluence?.marketSummaryFa?.isEmpty == false)
-                    || (signal.confluence?.noteFa?.isEmpty == false)
-                    || (signal.arrivalDateText != nil)
-
-                if hasExtraNotes {
-                    DisclosureGroup("جزئیات ساختار و زمان") {
-                        VStack(alignment: .leading, spacing: 6) {
-                            if let dateText = signal.arrivalDateText {
-                                infoRow("زمان ثبت", dateText)
-                            }
-                            if let reason = signal.signalReason?.summary, !reason.isEmpty {
-                                infoRow("ساختار", reason)
-                            }
-                            if let marketSummary = signal.confluence?.marketSummaryFa, !marketSummary.isEmpty {
-                                infoRow("بازار مرجع", marketSummary)
-                            }
-                            if let noteFa = signal.confluence?.noteFa, !noteFa.isEmpty {
-                                infoRow("گزارش جفت", noteFa)
-                            }
-                        }
-                        .padding(.top, 4)
+                    if !isLocked {
+                        Text("خط ⇅ TP روی چارت با کشیدن بالا/پایین قابل تنظیم است.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
                     }
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                } else if let priceStr = signal.displayPriceText {
+                    metricTile("قیمت لحظهٔ سیگنال", priceStr, monospaced: true)
                 }
             }
             .padding(12)
@@ -3461,50 +3124,6 @@ struct SignalDetailSheet: View {
         .padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color(.systemBackground).opacity(0.7), in: RoundedRectangle(cornerRadius: 9))
-    }
-
-    private func wavePowerView(impulse: Double, pullback: Double, ratio: Double?) -> some View {
-        let maxValue = max(impulse, pullback, 0.001)
-        let isStrong = impulse > pullback
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text(isStrong ? "اصلاح ضعیف‌تر از ایمپالس (تأیید موج)" : "اصلاح قوی‌تر از ایمپالس")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(isStrong ? .green : .orange)
-                Spacer(minLength: 4)
-                if let ratio {
-                    Text("نسبت \(String(format: "%.2fx", ratio))")
-                        .font(.caption2.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .environment(\.layoutDirection, .leftToRight)
-                }
-            }
-            waveBar(title: "ایمپالس", value: impulse, maxValue: maxValue, color: .green)
-            waveBar(title: "اصلاح", value: pullback, maxValue: maxValue, color: .orange)
-        }
-    }
-
-    private func waveBar(title: String, value: Double, maxValue: Double, color: Color) -> some View {
-        HStack(spacing: 8) {
-            Text(title)
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(.secondary)
-                .frame(width: 44, alignment: .leading)
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(Color.secondary.opacity(0.14))
-                    Capsule()
-                        .fill(color.opacity(0.85))
-                        .frame(width: max(4, geo.size.width * min(max(value / maxValue, 0), 1)))
-                }
-            }
-            .frame(height: 6)
-            Text(String(format: "%.1f", value))
-                .font(.system(size: 12, weight: .bold, design: .monospaced))
-                .foregroundStyle(.primary)
-                .frame(width: 36, alignment: .trailing)
-                .environment(\.layoutDirection, .leftToRight)
-        }
     }
 
     @ViewBuilder
@@ -3655,30 +3274,13 @@ struct SignalDetailSheet: View {
             .buttonStyle(.bordered)
             .font(.caption.weight(.semibold))
 
-            if vm.effectiveDecision(for: signal) == "confirm" {
-                Button {
-                    Task {
-                        await vm.resendToTelegram(for: signal)
-                        dismiss()
-                    }
-                } label: {
-                    Label("ارسال مجدد به تلگرام", systemImage: "paperplane.fill")
-                        .font(.subheadline.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
-                }
-                .buttonStyle(.bordered)
-                .tint(.blue)
-                .disabled(vm.isSubmitting || !isDecisionReady)
-            }
-
             HStack(spacing: 10) {
                 Button {
                     Task { await confirmTrade() }
                 } label: {
                     let confirmLabel = vm.effectiveDecision(for: signal) == "confirm"
                         ? "قبلاً تأیید شده"
-                        : (signal.decision == "reject" ? "قبلاً رد شده" : "تأیید و تلگرام")
+                        : (signal.decision == "reject" ? "قبلاً رد شده" : "تأیید معامله")
                     Label(confirmLabel, systemImage: "checkmark.circle.fill")
                         .font(.subheadline.bold())
                         .frame(maxWidth: .infinity)
@@ -3752,7 +3354,7 @@ struct SignalDetailSheet: View {
 
     private func plan(for entry: Double) -> Result<TradePlan, Error> {
         Result {
-            try TradePlan.make(signal: signal, entry: entry, ratio: rrRatio,
+            try TradePlan.make(signal: signal, entry: entry, ratio: effectiveRRRatio,
                                waveBuffer: waveBuffer, priceBuffer: priceBuffer)
         }
     }
@@ -3961,6 +3563,7 @@ private struct SignalPositionChart: View {
     var isComparing = false
     var synchronizedVisibleBars: Binding<Double>? = nil
     var onChartInteractionChange: ((Bool) -> Void)? = nil
+    var onTargetPriceDrag: ((Double) -> Void)? = nil
     var onAnalysisState: ((_ ready: Bool, _ failed: Bool) -> Void)? = nil
     var onAnalysisLoaded: ((AnalysisGeometry?) -> Void)? = nil
     var onWitnessLoaded: ((AnalysisWitness?) -> Void)? = nil
@@ -3988,7 +3591,8 @@ private struct SignalPositionChart: View {
                 signal: signal, tradeLevels: levels, registeredTrade: trade,
                 comparisonVisibleBars: isComparing ? 180 : nil,
                 synchronizedVisibleBars: synchronizedVisibleBars,
-                onChartInteractionChange: onChartInteractionChange
+                onChartInteractionChange: onChartInteractionChange,
+                onTargetPriceDrag: onTargetPriceDrag
             )
             if let analysisError {
                 Text(isExpiredOnServer ? analysisError : "\(analysisError) محدودهٔ OTE ثبت‌شده به‌صورت زنده روی چارت نمایش داده می‌شود.")
@@ -4593,10 +4197,23 @@ struct SettingsSheet: View {
     @State private var cacheSizeBytes: Int64?
     @State private var cacheClearedNotice = false
     @AppStorage("app_appearance") private var appearance = "system"
+    @AppStorage(WatchlistViewModel.bottomTickerModeKey) private var bottomTickerMode = WatchlistViewModel.BottomTickerMode.defaultBTC.rawValue
+    @AppStorage("structura_market_pinned_v1") private var customPinnedSymbolID = "BTCUSDT"
     @AppStorage("trade_rr_ratio") private var rrRatio = 1.0
     @AppStorage("trade_wave_buffer_pct") private var waveBuffer = 2.0
     @AppStorage("trade_price_buffer_pct") private var priceBuffer = 0.05
     @Environment(\.dismiss) private var dismiss
+
+    private var selectableBottomTickerSymbols: [MarketSymbol] {
+        var ids = WatchlistViewModel.defaultSymbolIDs
+        if let data = UserDefaults.standard.data(forKey: "structura_market_symbols_v1"),
+           let stored = try? AppMainCoders.decoder.decode([String].self, from: data) {
+            for id in stored where !ids.contains(id) {
+                ids.append(id)
+            }
+        }
+        return ids.map(MarketSymbol.resolve)
+    }
 
     var body: some View {
         NavigationStack {
@@ -4618,14 +4235,14 @@ struct SettingsSheet: View {
                     } label: {
                         LabeledContent {
                             let label: String = {
-                                if !LBankCredentials.isConfigured { return "تنظیم نشده" }
+                                if !lbankStore.hasConfiguredKeys { return "تنظیم نشده" }
                                 if let ok = lbankStore.isConnected {
                                     return ok ? "متصل" : "خطای اتصال"
                                 }
                                 return "آماده تست"
                             }()
                             let color: Color = {
-                                if !LBankCredentials.isConfigured { return .secondary }
+                                if !lbankStore.hasConfiguredKeys { return .secondary }
                                 if let ok = lbankStore.isConnected { return ok ? .green : .red }
                                 return .orange
                             }()
@@ -4640,10 +4257,25 @@ struct SettingsSheet: View {
                 Section("ظاهر برنامه") {
                     Picker("تم", selection: $appearance) {
                         Text("مطابق دستگاه").tag("system")
+                        Text("کریستال").tag("crystal")
                         Text("روشن").tag("light")
                         Text("تاریک").tag("dark")
                     }
                     .pickerStyle(.segmented)
+                }
+                Section("نوار قیمت پایین واچ‌لیست") {
+                    Picker("حالت نمایش", selection: $bottomTickerMode) {
+                        ForEach(WatchlistViewModel.BottomTickerMode.allCases) { mode in
+                            Text(mode.title).tag(mode.rawValue)
+                        }
+                    }
+                    if bottomTickerMode == WatchlistViewModel.BottomTickerMode.custom.rawValue {
+                        Picker("نماد پین‌شده", selection: $customPinnedSymbolID) {
+                            ForEach(selectableBottomTickerSymbols) { symbol in
+                                Text(symbol.ticker).tag(symbol.id)
+                            }
+                        }
+                    }
                 }
                 Section("ژورنال آنلاین فوروارد تست") {
                     SecureField("کلید ژورنال آنلاین", text: $forwardToken)
@@ -4738,7 +4370,7 @@ struct SettingsSheet: View {
                 }.value
             }
             .navigationTitle("تنظیمات اتصال")
-            .preferredColorScheme(appearance == "light" ? .light : appearance == "dark" ? .dark : nil)
+            .preferredColorScheme((appearance == "light" || appearance == "crystal") ? .light : appearance == "dark" ? .dark : nil)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {

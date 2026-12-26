@@ -421,6 +421,7 @@ enum SignalAnalysisService {
         private var inFlight: [String: InFlightEntry] = [:]
         private var lastPrefetch: [String: Date] = [:]
         private var writesSincePrune = 0
+        private let cacheDecoder = JSONDecoder()
 
         private static var snapshotDirectory: URL {
             URL.cachesDirectory
@@ -455,7 +456,7 @@ enum SignalAnalysisService {
             }
             let url = Self.snapshotFileURL(for: key)
             guard let data = try? Data(contentsOf: url),
-                  let decoded = try? JSONDecoder().decode(SignalAnalysisResponse.self, from: data) else {
+                  let decoded = try? cacheDecoder.decode(SignalAnalysisResponse.self, from: data) else {
                 return nil
             }
             entries[key] = Entry(response: decoded, savedAt: Date.distantPast)
@@ -653,6 +654,7 @@ enum SignalAnalysisService {
         private var order: [String] = []
         private var cleanedLegacyDisk = false
         private var writesSincePrune = 0
+        private let cacheDecoder = JSONDecoder()
 
         private static var snapshotDirectory: URL {
             URL.cachesDirectory
@@ -671,7 +673,7 @@ enum SignalAnalysisService {
             if let hit = entries[signalID] { return hit }
             let url = Self.snapshotFileURL(for: signalID)
             guard let data = try? Data(contentsOf: url),
-                  let decoded = try? JSONDecoder().decode(SignalAnalysisResponse.self, from: data) else {
+                  let decoded = try? cacheDecoder.decode(SignalAnalysisResponse.self, from: data) else {
                 return nil
             }
             entries[signalID] = decoded

@@ -189,3 +189,33 @@
   3. بعد از ریدایرکت شدن `https://www.lbank.com/futures/btcusdt` به `/perpetual/btcusdt`، ساخت یک API Key جدید روی **موتور معاملاتی جدید (V3)** با IP ثابت `57.129.162.95` و مجوز خواندن/ترید/فیوچرز (`Withdraw`/`Transfer` خاموش)، ذخیره در اپ و اجرای «تست اتصال به LBank».
   4. در صورت مشاهدهٔ `1710018` هنگام ثبت سفارش، پیگیری فعال‌سازی beta از پشتیبانی/BD صرافی.
   5. بعد از راه‌اندازی نهایی، کلیدهای قدیمی/افشاشده حتماً حذف/چرخانده شوند.
+
+## ۱۲. بازنگری کامل سرعت، تم Crystal Light، درگ تعاملی TP روی چارت، Watchlist، دسته «همه»، و ریست فوروارد تست
+
+### الف) سرعت راه‌اندازی، WebSocket زنده و حذف گلوگاه‌های UI
+- **بارگذاری سریع و بدون تأخیر مصنوعی (`ContentView.swift`, `MyApp.swift`, `MarketDataService.swift`):**
+  - اضافه شدن `AppAppearanceCache` و `AppMainCoders` در `MyApp.swift`؛ لود هم‌زمان کش قیمت‌ها در شروع اپ (`loadCachedQuotesSynchronously`)؛ حذف تأخیرهای مصنوعی `350ms`/`700ms` هنگام راه‌اندازی با `Task.yield()`.
+  - دریافت دسته‌ای `fetchBinance24hrQuotes`، ارسال `openPrice` در تیک‌های WS، پینگ دوره‌ای `schedulePing` برای `BinanceWebSocketProvider` و `BinanceKlineWebSocket`، و cooldown `0.24s` در `MarketPriceFlashModifier` (`MarketTheme.swift`) برای جلوگیری از ایجاد تسک‌های اضافی انیمیشن در ترافیک بالای تیک.
+  - کش کردن وضعیت کلیدهای LBank در `LBankExecutionStore.hasConfiguredKeys` (`LBankFuturesClient.swift`) تا فراخوانی هم‌زمان Keychain از داخل `body` در `SettingsSheet` و `LBankTradeCard` حذف شود.
+- **تم Crystal Light (`MarketTheme.swift`, `LiveChartView.swift`, `ContentView.swift`):** پشتیبانی کامل از ظاهر «کریستال» (`crystal`) در کنار روشن، تاریک و مطابق دستگاه.
+
+### ب) واچ‌لیست (`Watchlist`)، نوار قیمت پایین و هشدارهای محلی
+- تغییر عنوان اصلی صفحه و برچسب تب از «واچ‌لیست» به **`Watchlist`** (`WatchlistViewModel.swift`, `ContentView.swift`).
+- تمیزسازی نوار بالای `MarketWatchlistScreen` (حذف آیکون تکراری تنظیمات کنار منوی سه نقطه) و افزودن شیت جست‌وجوی کامل `BottomTickerSymbolPickerSheet` برای «انتخاب نماد دلخواه...» نوار قیمت پایین همراه با هیدراته‌شدن فوری قیمت در `setBottomTickerMode`.
+- ارتقای شیت هشدار قیمت محلی (`PriceAlertStore.swift` `SymbolPriceAlertsSheet`): تبدیل خودکار ارقام فارسی/عربی و ممیز `٫`، دکمهٔ پاک‌کردن سریع، دکمهٔ «تأیید» روی کیبورد و پیام موفقیت ثبت.
+
+### پ) چارت زنده (`1D` پیش‌فرض)، پن افقی، دسته «همه» و درگ مستقیم TP روی چارت
+- **تایم‌فریم پیش‌فرض روزانه (`1D`):** در `SymbolDetailViewModel`، `NativeChartsView` و `preferredChartTimeframe` مقدار پیش‌فرض باز شدن چارت روی **`1D`** (`"1d"`) تنظیم شد.
+- **بهبود درگ افقی چارت (`MarketCandleChartView.swift`):** استفاده از `.highPriorityGesture` و دقیق‌تر کردن ناحیهٔ محور قیمت (`start.x < plotRect.minX` / `start.x > plotRect.maxX`) + تفکیک جهت‌دار درگ افقی و عمودی تا کشیدن چپ‌به‌راست چارت با `ScrollView` یا زوم محور تداخل نکند.
+- **دسته بازار «همه» (`LiveChartView.swift`):** اضافه شدن `ChartMarketCategory.all` («همه») به کنترل بازارها در `NativeChartsView` و `ChartSymbolPickerSheet`.
+- **درگ مستقیم `⇅ TP` روی چارت (`LiveChartView.swift`, `ContentView.swift`, `LBankFuturesClient.swift`):**
+  - رسم دستگیرهٔ `⇅ TP` در `drawForwardPosition` و تشخیص `.dragTarget` در `CandleChartCanvas` با فیدبک لمسی و محدودهٔ ایمن R:R (`0.25x` تا `25x`).
+  - همگام‌سازی زندهٔ تارگت درگ‌شده با `SignalDetailSheet` (`customRRRatio` + دکمهٔ «بازنشانی TP»)، `NativeChartsView`، `LBankTradeCard` (محاسبهٔ زندهٔ حجم و سود هدف) و `confirmTrade()`.
+
+### ت) سیگنال‌های OTE، فیوچرز LBank و ریست فوروارد تست
+- **رفع باگ جهت سیگنال (`SymbolDetailScreen.swift`):** اصلاح `sig.direction == "long"` به `sig.isBuy` در `signalCard`.
+- **بهبود `LBankTradeCard` (`LBankFuturesClient.swift`):** پاک‌سازی `/` و `_` و `-` و فاصله در `normalizedFuturesSymbol`، نرمال‌سازی ارقام فارسی/عربی، دکمهٔ پاک‌کردن و کیبورد «تأیید»، و نمایش علت خطای اتصال هنگام «قطع».
+- **ریست فوروارد تست (`TradeJournal.swift`):** افزودن `TradeStore.resetAll` و دکمهٔ ریست با دیالوگ تأیید در `TradesJournalView` (حذف تمام معاملات از سرور + برگرداندن سیگنال‌ها به انتظار + گزینهٔ ریست کامل به همراه پاک‌سازی سوابق LBank).
+
+### وضعیت بیلد
+- `BuildProject` پس از تمام تغییرات با **۰ خطا** و `GetBuildLog` (سطح `warning`) با **۰ هشدار** موفق شد.

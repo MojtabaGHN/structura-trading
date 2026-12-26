@@ -1,5 +1,33 @@
 import SwiftUI
 import UserNotifications
+import os
+
+/// In-memory lock-protected cache for `app_appearance == "crystal"` so `MarketTheme` and
+/// `ChartPalette` dynamic `UIColor` providers never hit `UserDefaults` CFPreferences on scroll/draw hot paths.
+nonisolated enum AppAppearanceCache {
+    private static let crystalLock = OSAllocatedUnfairLock(
+        initialState: UserDefaults.standard.string(forKey: "app_appearance") == "crystal"
+    )
+
+    static var isCrystalLight: Bool {
+        crystalLock.withLock { $0 }
+    }
+
+    static func setCrystalLight(_ isCrystal: Bool) {
+        crystalLock.withLock { $0 = isCrystal }
+    }
+
+    static func refreshFromDefaults() {
+        setCrystalLight(UserDefaults.standard.string(forKey: "app_appearance") == "crystal")
+    }
+}
+
+/// Shared main-actor coders so UI stores and caches avoid allocating new `JSONDecoder`/`JSONEncoder` instances.
+@MainActor
+enum AppMainCoders {
+    static let decoder = JSONDecoder()
+    static let encoder = JSONEncoder()
+}
 
 /// Shared HTTP/2-capable REST session so AI Studio & market calls reuse TLS connections
 /// across tabs instead of opening separate connection pools per service.
@@ -85,7 +113,11 @@ final class AppNotificationDelegate: NSObject, UIApplicationDelegate, UNUserNoti
     var body: some Scene {
         WindowGroup {
             ContentView()
-                .preferredColorScheme(appearance == "light" ? .light : appearance == "dark" ? .dark : nil)
+                .preferredColorScheme((appearance == "light" || appearance == "crystal") ? .light : appearance == "dark" ? .dark : nil)
+                .id(appearance == "crystal" ? "crystal" : "std")
+                .onChange(of: appearance, initial: true) { _, newValue in
+                    AppAppearanceCache.setCrystalLight(newValue == "crystal")
+                }
         }
     }
 }

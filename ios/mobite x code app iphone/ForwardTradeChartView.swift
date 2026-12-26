@@ -208,7 +208,7 @@ struct ForwardTradeChartView: View {
                     }
                     Button("انصراف", role: .cancel) {}
                 } message: {
-                    Text("معامله از ژورنال حذف و وضعیت سیگنال به انتظار برگردانده می‌شود؛ پیام تلگرام حذف نمی‌شود.")
+                    Text("معامله از ژورنال حذف و وضعیت سیگنال به انتظار برگردانده می‌شود.")
                 }
                 .alert("خطا در حذف معامله", isPresented: Binding(
                     get: { deleteError != nil },

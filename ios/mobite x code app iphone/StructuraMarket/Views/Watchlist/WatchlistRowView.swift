@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 // MARK: - Watchlist Row (TradingView-style)
 //
@@ -21,6 +22,7 @@ struct MarketWatchlistRow: View {
         Button(action: onTap) {
             HStack(spacing: 12) {
                 WatchlistAssetLogoView(symbolID: symbol.id, category: symbol.assetClass.catalogCategory, size: 40)
+                    .overlay(Circle().stroke(MarketTheme.hairline, lineWidth: 0.75))
                     .overlay(alignment: .bottomTrailing) {
                         if hasLiveSignal {
                             Circle()
@@ -38,12 +40,12 @@ struct MarketWatchlistRow: View {
 
                 VStack(alignment: .leading, spacing: 3) {
                     Text(symbol.ticker)
-                        .font(.marketText(17, weight: symbol.isIranStock ? .bold : .semibold))
+                        .font(.marketText(16.5, weight: symbol.isIranStock ? .bold : .semibold))
                         .foregroundStyle(MarketTheme.text)
                         .lineLimit(1)
                         .minimumScaleFactor(0.85)
                     Text(subtitle)
-                        .font(.marketText(13.5))
+                        .font(.marketText(13))
                         .foregroundStyle(MarketTheme.secondaryText)
                         .lineLimit(1)
                 }
@@ -76,6 +78,9 @@ struct MarketWatchlistRow: View {
     }
 
     private var accessibilitySummary: String {
+        guard UIAccessibility.isVoiceOverRunning || UIAccessibility.isSwitchControlRunning else {
+            return symbol.ticker
+        }
         var parts = [symbol.id, subtitle]
         if let quote = cell.quote {
             parts.append(MarketFormat.price(quote.price, symbol: symbol))

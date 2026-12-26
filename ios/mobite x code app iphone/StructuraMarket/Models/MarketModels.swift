@@ -56,12 +56,14 @@ nonisolated struct MarketTick: Codable, Hashable, Sendable {
     let symbol: String
     let price: Double
     let volume: Double
+    let openPrice: Double?
     let timestamp: Date
 
-    init(symbol: String, price: Double, volume: Double = 0, timestamp: Date = Date()) {
+    init(symbol: String, price: Double, volume: Double = 0, openPrice: Double? = nil, timestamp: Date = Date()) {
         self.symbol = symbol
         self.price = price
         self.volume = volume
+        self.openPrice = openPrice
         self.timestamp = timestamp
     }
 }
@@ -92,12 +94,15 @@ nonisolated struct MarketQuote: Codable, Hashable, Sendable {
     }
 
     /// Apply a new trade price and recompute absolute + percentage change.
-    func applyingPrice(_ newPrice: Double, at date: Date = Date()) -> MarketQuote {
+    func applyingPrice(_ newPrice: Double, openPrice: Double? = nil, at date: Date = Date()) -> MarketQuote {
         guard newPrice.isFinite, newPrice > 0 else { return self }
         var copy = self
         copy.price = newPrice
         copy.updatedAt = date
-        if let prev = previousClose, prev > 0 {
+        if let openPrice, openPrice.isFinite, openPrice > 0, copy.previousClose == nil {
+            copy.previousClose = openPrice
+        }
+        if let prev = copy.previousClose, prev > 0 {
             copy.change = newPrice - prev
             copy.changePercent = (newPrice - prev) / prev * 100
         }

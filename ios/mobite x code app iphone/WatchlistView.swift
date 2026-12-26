@@ -225,10 +225,30 @@ private func wlRotateAboutCenter(_ degrees: CGFloat) -> CGAffineTransform {
 
 // MARK: Asset Logo View
 
+@MainActor
+private enum WatchlistLogoImageCache {
+    private static let cache: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 256
+        return cache
+    }()
+
+    static func image(for key: String) -> UIImage? {
+        cache.object(forKey: key as NSString)
+    }
+
+    static func store(_ image: UIImage, for key: String) {
+        cache.setObject(image, forKey: key as NSString)
+    }
+}
+
 struct WatchlistAssetLogoView: View {
     let symbolID: String
     let category: ChartMarketCategory
     var size: CGFloat = 36
+
+    @Environment(\.displayScale) private var displayScale
+    @Environment(\.colorScheme) private var colorScheme
 
     private static let indexBadgeStyles: [String: (text: String, bg: AnyShapeStyle)] = [
         "TOTAL": ("T", AnyShapeStyle(LinearGradient(colors: [Color(red: 0.16, green: 0.38, blue: 1.0), Color(red: 0.10, green: 0.25, blue: 0.78)], startPoint: .topLeading, endPoint: .bottomTrailing))),
@@ -265,7 +285,73 @@ struct WatchlistAssetLogoView: View {
         let upperID = isIran ? "" : trimmed.replacingOccurrences(of: "/", with: "").uppercased()
         let kind = WatchlistLogoKind.resolve(symbolID: trimmed, category: category)
         let isBTCQuotePair = !isIran && upperID.hasSuffix("BTC") && upperID.count > 3
+        let schemeTag: Int = {
+            if case .forex = kind { return colorScheme == .dark ? 1 : 0 }
+            return 0
+        }()
+        let cacheKey = "\(trimmed)|\(category.rawValue)|\(Int((size * 2).rounded()))|\(Int((displayScale * 2).rounded()))|\(schemeTag)"
 
+        if let cached = WatchlistLogoImageCache.image(for: cacheKey) {
+            Image(uiImage: cached)
+                .frame(width: size, height: size)
+        } else if let rendered = renderCachedImage(
+            key: cacheKey,
+            trimmed: trimmed,
+            isIran: isIran,
+            upperID: upperID,
+            kind: kind,
+            isBTCQuotePair: isBTCQuotePair
+        ) {
+            Image(uiImage: rendered)
+                .frame(width: size, height: size)
+        } else {
+            logoContent(
+                trimmed: trimmed,
+                isIran: isIran,
+                upperID: upperID,
+                kind: kind,
+                isBTCQuotePair: isBTCQuotePair
+            )
+            .frame(width: size, height: size)
+        }
+    }
+
+    @MainActor
+    private func renderCachedImage(
+        key: String,
+        trimmed: String,
+        isIran: Bool,
+        upperID: String,
+        kind: WatchlistLogoKind,
+        isBTCQuotePair: Bool
+    ) -> UIImage? {
+        let content = logoContent(
+            trimmed: trimmed,
+            isIran: isIran,
+            upperID: upperID,
+            kind: kind,
+            isBTCQuotePair: isBTCQuotePair
+        )
+        .frame(width: size, height: size)
+        .environment(\.colorScheme, colorScheme)
+
+        let renderer = ImageRenderer(content: content)
+        renderer.scale = max(1, displayScale)
+        renderer.isOpaque = false
+        renderer.proposedSize = ProposedViewSize(width: size, height: size)
+        guard let image = renderer.uiImage else { return nil }
+        WatchlistLogoImageCache.store(image, for: key)
+        return image
+    }
+
+    @ViewBuilder
+    private func logoContent(
+        trimmed: String,
+        isIran: Bool,
+        upperID: String,
+        kind: WatchlistLogoKind,
+        isBTCQuotePair: Bool
+    ) -> some View {
         Group {
             if case .forex(let base, let quote) = kind {
                 ForexPairLogo(base: base, quote: quote, size: size)
@@ -296,7 +382,6 @@ struct WatchlistAssetLogoView: View {
                     Circle().fill(kind.backgroundStyle)
                     WatchlistLogoMark(kind: kind)
                         .frame(width: size * 0.68, height: size * 0.68)
-                        .drawingGroup()
                     if kind == .btcDominance || kind == .usdtDominance {
                         Text(kind == .btcDominance ? "₿" : "₮")
                             .font(.system(size: size * 0.30, weight: .black, design: .rounded))
@@ -321,7 +406,6 @@ struct WatchlistAssetLogoView: View {
                 }
             }
         }
-        .frame(width: size, height: size)
     }
 }
 
@@ -604,7 +688,6 @@ private struct ForexPairLogo: View {
         }
         .frame(width: size, height: size)
         .clipShape(Circle())
-        .drawingGroup()
     }
 }
 

@@ -17,6 +17,7 @@ struct MarketWatchlistScreen: View {
     @State private var showNewTagAlert = false
     @State private var newTagTitle = ""
     @State private var showAddSymbolSheet = false
+    @State private var showBottomTickerPicker = false
     @ObservedObject private var alertStore = PriceAlertStore.shared
     @State private var showAlertsSheet = false
 
@@ -50,12 +51,33 @@ struct MarketWatchlistScreen: View {
                     cell: vm.service.cell(for: pinned.id),
                     onTap: { onOpenSymbol(pinned) }
                 )
+                .contextMenu {
+                    Button {
+                        vm.setBottomTickerMode(.defaultBTC)
+                    } label: {
+                        Label("پیش‌فرض (BTC/USDT)", systemImage: vm.bottomTickerMode == .defaultBTC ? "checkmark.circle.fill" : "bitcoinsign.circle")
+                    }
+                    Button {
+                        showBottomTickerPicker = true
+                    } label: {
+                        Label("انتخاب نماد دلخواه...", systemImage: "pin")
+                    }
+                    Button(role: .destructive) {
+                        vm.setBottomTickerMode(.off)
+                    } label: {
+                        Label("مخفی کردن نوار پایین", systemImage: "eye.slash")
+                    }
+                }
                 .padding(.bottom, 6)
                 .background(Color.clear)
             }
         }
         .sheet(isPresented: $showAddSymbolSheet) {
             MarketAddSymbolSheet(vm: vm)
+                .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $showBottomTickerPicker) {
+            BottomTickerSymbolPickerSheet(vm: vm)
                 .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $showAlertsSheet) {
@@ -102,75 +124,83 @@ struct MarketWatchlistScreen: View {
     // MARK: Top bar
 
     private var topBar: some View {
-        ZStack {
-            HStack(spacing: 5) {
+        HStack(spacing: 6) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    isSearchVisible.toggle()
+                    if !isSearchVisible {
+                        isSearchFocused = false
+                        vm.searchText = ""
+                    }
+                }
+            } label: {
+                Image(systemName: isSearchVisible ? "xmark" : "magnifyingglass")
+                    .font(.system(size: 16.5, weight: .medium))
+                    .foregroundStyle(MarketTheme.text)
+                    .frame(width: 32, height: 32)
+            }
+            .accessibilityLabel(isSearchVisible ? "بستن جست‌وجو" : "جست‌وجو")
+
+            HStack(spacing: 6) {
                 Text(vm.activeTagTitle)
-                    .font(.marketText(15, weight: .semibold))
+                    .font(.marketText(15.5, weight: .semibold))
                     .foregroundStyle(MarketTheme.text)
                     .lineLimit(1)
+                    .minimumScaleFactor(0.8)
                 LiveConnectionBadge(connection: vm.service.connection)
+                    .fixedSize()
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
 
-            HStack {
+            HStack(spacing: 2) {
+                WatchlistAlertBellButton(showAlertsSheet: $showAlertsSheet)
+
                 Button {
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        isSearchVisible.toggle()
-                        if !isSearchVisible {
-                            isSearchFocused = false
-                            vm.searchText = ""
-                        }
-                    }
+                    showAddSymbolSheet = true
                 } label: {
-                    Image(systemName: isSearchVisible ? "xmark" : "magnifyingglass")
-                        .font(.system(size: 17, weight: .medium))
+                    Image(systemName: "plus")
+                        .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(MarketTheme.text)
-                        .frame(width: 34, height: 34)
+                        .frame(width: 32, height: 32)
                 }
-                .accessibilityLabel(isSearchVisible ? "بستن جست‌وجو" : "جست‌وجو")
-                Spacer()
-                HStack(spacing: 4) {
-                    let activeAlertsCount = alertStore.activeCount
-                    Button {
-                        showAlertsSheet = true
-                    } label: {
-                        ZStack(alignment: .topTrailing) {
-                            Image(systemName: activeAlertsCount > 0 ? "bell.badge.fill" : "bell")
-                                .font(.system(size: 15.5, weight: .medium))
-                                .foregroundStyle(activeAlertsCount > 0 ? MarketTheme.accent : MarketTheme.text)
-                                .frame(width: 34, height: 34)
-                            if activeAlertsCount > 0 {
-                                Text("\(activeAlertsCount)")
-                                    .font(.system(size: 9, weight: .bold))
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 4)
-                                    .padding(.vertical, 1)
-                                    .background(MarketTheme.accent, in: Capsule())
-                                    .offset(x: -1, y: 2)
-                            }
+                .accessibilityLabel("افزودن نماد")
+
+                Menu {
+                    Section("نوار قیمت پایین") {
+                        Button {
+                            vm.setBottomTickerMode(.defaultBTC)
+                        } label: {
+                            Label("پیش‌فرض (BTC/USDT)", systemImage: vm.bottomTickerMode == .defaultBTC ? "checkmark" : "bitcoinsign.circle")
+                        }
+                        Button {
+                            showBottomTickerPicker = true
+                        } label: {
+                            Label(
+                                vm.bottomTickerMode == .custom
+                                    ? "نماد دلخواه (\(vm.pinnedSymbol?.ticker ?? "انتخاب"))"
+                                    : "انتخاب نماد دلخواه...",
+                                systemImage: vm.bottomTickerMode == .custom ? "checkmark.circle" : "pin"
+                            )
+                        }
+                        Button {
+                            vm.setBottomTickerMode(.off)
+                        } label: {
+                            Label("مخفی", systemImage: vm.bottomTickerMode == .off ? "checkmark" : "eye.slash")
                         }
                     }
-                    .accessibilityLabel("مدیریت هشدارهای قیمت")
-
-                    Button {
-                        showAddSymbolSheet = true
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(MarketTheme.text)
-                            .frame(width: 34, height: 34)
-                    }
-                    .accessibilityLabel("افزودن نماد")
-
+                    Divider()
                     Button {
                         onOpenSettings?()
                     } label: {
-                        Image(systemName: "gearshape")
-                            .font(.system(size: 16, weight: .medium))
-                            .foregroundStyle(MarketTheme.text)
-                            .frame(width: 34, height: 34)
+                        Label("تنظیمات کامل", systemImage: "gearshape")
                     }
-                    .accessibilityLabel("تنظیمات")
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(MarketTheme.text)
+                        .frame(width: 32, height: 32)
                 }
+                .accessibilityLabel("گزینه‌های واچ‌لیست")
             }
         }
         .frame(height: 36)
@@ -249,13 +279,15 @@ struct MarketWatchlistScreen: View {
                             .listRowSeparator(.hidden)
                             .moveDisabled(true)
                     case .symbol(let symbol, _):
+                        let pinnedNow = vm.isSymbolPinned(symbol.id)
+                        let hasSignal = signalSymbols.contains(MarketDataService.normalize(symbol.id))
                         MarketWatchlistRow(
                             symbol: symbol,
                             onTap: { onOpenSymbol(symbol) },
                             onTogglePin: { vm.pin(symbol.id) },
                             onRemove: { withAnimation { vm.removeSymbol(id: symbol.id) } },
-                            isPinned: vm.pinnedSymbolID == symbol.id,
-                            hasLiveSignal: signalSymbols.contains(MarketDataService.normalize(symbol.id)),
+                            isPinned: pinnedNow,
+                            hasLiveSignal: hasSignal,
                             cell: vm.service.cell(for: symbol.id)
                         )
                         .listRowInsets(EdgeInsets())
@@ -275,8 +307,8 @@ struct MarketWatchlistScreen: View {
                                 vm.pin(symbol.id)
                             } label: {
                                 Label(
-                                    vm.pinnedSymbolID == symbol.id ? "برداشتن" : "سنجاق",
-                                    systemImage: vm.pinnedSymbolID == symbol.id ? "pin.slash" : "pin"
+                                    pinnedNow ? "برداشتن" : "سنجاق",
+                                    systemImage: pinnedNow ? "pin.slash" : "pin"
                                 )
                             }
                             .tint(MarketTheme.accent)
@@ -302,12 +334,33 @@ struct MarketWatchlistScreen: View {
     }
 
     private func refreshAllQuotesConcurrently() async {
-        let symbolIDs = vm.symbols.map(\.id)
+        var symbolIDs = vm.symbols.map(\.id)
+        if let pinnedID = vm.pinnedSymbol?.id,
+           !symbolIDs.contains(where: { MarketDataService.normalize($0) == MarketDataService.normalize(pinnedID) }) {
+            symbolIDs.append(pinnedID)
+        }
         let provider = vm.service.provider
         var didUpdate = false
-        for start in stride(from: 0, to: symbolIDs.count, by: 4) {
+
+        if let restProvider = provider as? RESTMarketDataProvider {
+            let binanceCandidates = symbolIDs.filter { MarketDataService.isBinanceStreamable($0) }
+            if !binanceCandidates.isEmpty {
+                let batch = await restProvider.fetchBinance24hrQuotes(symbols: binanceCandidates)
+                if !batch.isEmpty {
+                    var seededKeys = Set<String>()
+                    for quote in batch {
+                        vm.service.seedHydratedQuote(quote)
+                        seededKeys.insert(MarketDataService.normalize(quote.symbol))
+                        didUpdate = true
+                    }
+                    symbolIDs.removeAll { seededKeys.contains(MarketDataService.normalize($0)) }
+                }
+            }
+        }
+
+        for start in stride(from: 0, to: symbolIDs.count, by: 6) {
             if Task.isCancelled { break }
-            let chunk = Array(symbolIDs[start..<min(start + 4, symbolIDs.count)])
+            let chunk = Array(symbolIDs[start..<min(start + 6, symbolIDs.count)])
             let fetched: [MarketQuote] = await withTaskGroup(of: MarketQuote?.self) { group in
                 for id in chunk {
                     group.addTask {
@@ -386,6 +439,35 @@ private struct LiveConnectionBadge: View {
             .fill(connection.isWebSocketLive ? MarketTheme.bullish : Color.orange.opacity(0.85))
             .frame(width: 6, height: 6)
             .accessibilityLabel(connection.isWebSocketLive ? "WebSocket زنده متصل" : "در حال دریافت REST")
+    }
+}
+
+private struct WatchlistAlertBellButton: View {
+    @Binding var showAlertsSheet: Bool
+    @ObservedObject private var alertStore = PriceAlertStore.shared
+
+    var body: some View {
+        let activeAlertsCount = alertStore.activeCount
+        Button {
+            showAlertsSheet = true
+        } label: {
+            ZStack(alignment: .topTrailing) {
+                Image(systemName: activeAlertsCount > 0 ? "bell.badge.fill" : "bell")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(activeAlertsCount > 0 ? MarketTheme.accent : MarketTheme.text)
+                    .frame(width: 32, height: 32)
+                if activeAlertsCount > 0 {
+                    Text("\(activeAlertsCount)")
+                        .font(.system(size: 9, weight: .bold).monospacedDigit())
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background(MarketTheme.accent, in: Capsule())
+                        .offset(x: -1, y: 2)
+                }
+            }
+        }
+        .accessibilityLabel("مدیریت هشدارهای قیمت")
     }
 }
 
@@ -502,6 +584,88 @@ struct MarketAddSymbolSheet: View {
         }
         .buttonStyle(.plain)
         .listRowBackground(MarketTheme.canvas)
+    }
+}
+
+struct BottomTickerSymbolPickerSheet: View {
+    @ObservedObject var vm: WatchlistViewModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var searchText = ""
+
+    private var entries: [ChartSymbolEntry] {
+        var seen = Set<String>()
+        var merged: [ChartSymbolEntry] = []
+
+        for sym in vm.symbols {
+            let key = MarketDataService.normalize(sym.id)
+            if seen.insert(key).inserted {
+                merged.append(
+                    ChartSymbolEntry(
+                        id: sym.id,
+                        ticker: sym.ticker,
+                        name: sym.name,
+                        faName: sym.faName,
+                        category: sym.assetClass.catalogCategory
+                    )
+                )
+            }
+        }
+        for item in ChartSymbolCatalog.allSymbols {
+            let key = MarketDataService.normalize(item.id)
+            if seen.insert(key).inserted {
+                merged.append(item)
+            }
+        }
+
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return merged }
+        return merged.filter { $0.matches(q) }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach(entries) { entry in
+                    let isSelected = vm.bottomTickerMode == .custom && vm.isSymbolPinned(entry.id)
+                    Button {
+                        vm.setBottomTickerMode(.custom, customSymbolID: entry.id)
+                        dismiss()
+                    } label: {
+                        HStack(spacing: 10) {
+                            WatchlistAssetLogoView(symbolID: entry.id, category: entry.category, size: 32)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(entry.ticker)
+                                    .font(.marketText(15, weight: .semibold))
+                                    .foregroundStyle(MarketTheme.text)
+                                    .environment(\.layoutDirection, .leftToRight)
+                                Text(entry.faName)
+                                    .font(.marketText(12))
+                                    .foregroundStyle(MarketTheme.secondaryText)
+                            }
+                            Spacer()
+                            if isSelected {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.title3)
+                                    .foregroundStyle(MarketTheme.accent)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .listRowBackground(MarketTheme.canvas)
+                }
+            }
+            .listStyle(.plain)
+            .searchable(text: $searchText, prompt: "جست‌وجوی نماد برای نوار پایین")
+            .navigationTitle("نماد نوار قیمت پایین")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("بستن") { dismiss() }
+                }
+            }
+        }
+        .environment(\.layoutDirection, .rightToLeft)
     }
 }
 

@@ -17,11 +17,11 @@ struct MarketFloatingTickerView: View {
                 WatchlistAssetLogoView(symbolID: symbol.id, category: symbol.assetClass.catalogCategory, size: 28)
                 FloatingTickerQuoteFields(symbol: symbol, cell: cell)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(MarketTheme.canvas, in: RoundedRectangle(cornerRadius: 14))
-            .overlay(RoundedRectangle(cornerRadius: 14).stroke(MarketTheme.hairline, lineWidth: 0.8))
-            .shadow(color: .black.opacity(0.08), radius: 10, y: 3)
+            .padding(.horizontal, 13)
+            .padding(.vertical, 9)
+            .background(MarketTheme.canvas, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(MarketTheme.hairline, lineWidth: 1))
+            .shadow(color: .black.opacity(0.07), radius: 10, y: 3)
         }
         .buttonStyle(.plain)
         .padding(.horizontal, 12)

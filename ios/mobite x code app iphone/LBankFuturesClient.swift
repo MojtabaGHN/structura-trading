@@ -133,7 +133,7 @@ enum TradeExecutionSource: String, Codable, Equatable {
     var badgeTitle: String {
         switch self {
         case .lbankFutures: "معامله LBank"
-        case .telegramOnly: "فقط تأیید تلگرام"
+        case .telegramOnly: "تأیید دستی (ژورنال)"
         }
     }
 }
@@ -165,6 +165,7 @@ final class LBankExecutionStore: ObservableObject {
     static let shared = LBankExecutionStore()
 
     @Published private(set) var recordsBySignalID: [String: LBankExecutionRecord] = [:]
+    @Published private(set) var hasConfiguredKeys: Bool
     @Published private(set) var lastConnectionCheck: Date?
     @Published private(set) var isConnected: Bool?
     @Published private(set) var availableUSDT: Double?
@@ -174,25 +175,38 @@ final class LBankExecutionStore: ObservableObject {
     private static let storageKey = "lbank_execution_records_v1"
 
     private init() {
+        hasConfiguredKeys = LBankCredentials.isConfigured
         load()
+    }
+
+    func refreshConfiguredStatus() {
+        let configured = LBankCredentials.isConfigured
+        if hasConfiguredKeys != configured {
+            hasConfiguredKeys = configured
+        }
     }
 
     private func load() {
         guard let data = UserDefaults.standard.data(forKey: Self.storageKey),
-              let decoded = try? JSONDecoder().decode([String: LBankExecutionRecord].self, from: data) else {
+              let decoded = try? AppMainCoders.decoder.decode([String: LBankExecutionRecord].self, from: data) else {
             return
         }
         recordsBySignalID = decoded
     }
 
     private func save() {
-        guard let data = try? JSONEncoder().encode(recordsBySignalID) else { return }
+        guard let data = try? AppMainCoders.encoder.encode(recordsBySignalID) else { return }
         UserDefaults.standard.set(data, forKey: Self.storageKey)
     }
 
     func recordExecution(_ record: LBankExecutionRecord) {
         recordsBySignalID[record.signalId] = record
         save()
+    }
+
+    func clearAllRecords() {
+        recordsBySignalID.removeAll()
+        UserDefaults.standard.removeObject(forKey: Self.storageKey)
     }
 
     func submittedRecord(for signalId: String) -> LBankExecutionRecord? {
@@ -210,6 +224,7 @@ final class LBankExecutionStore: ObservableObject {
 
     func testConnection() async -> Bool {
         guard !isTestingConnection else { return isConnected ?? false }
+        refreshConfiguredStatus()
         isTestingConnection = true
         defer { isTestingConnection = false }
 
@@ -267,8 +282,15 @@ struct LBankRiskPlan: Equatable {
 }
 
 enum LBankRiskCalculator {
+    /// Normalizes pairs like `BTC/USDT`, `btc_usdt`, `BTC-USDT` into LBank Futures V3 format (`BTCUSDT`).
     static func normalizedFuturesSymbol(_ raw: String) -> String? {
-        let upper = raw.uppercased().replacingOccurrences(of: "_", with: "").replacingOccurrences(of: "-", with: "")
+        let upper = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .uppercased()
+            .replacingOccurrences(of: "/", with: "")
+            .replacingOccurrences(of: "_", with: "")
+            .replacingOccurrences(of: "-", with: "")
+            .replacingOccurrences(of: " ", with: "")
         guard upper.hasSuffix("USDT"), upper.count >= 6 else { return nil }
         return upper
     }
@@ -832,14 +854,13 @@ enum LBankFuturesAPI {
         return nil
     }
 
+    private static let plainNumberStyle = FloatingPointFormatStyle<Double>.number
+        .locale(Locale(identifier: "en_US_POSIX"))
+        .grouping(.never)
+        .precision(.fractionLength(0...8))
+
     private static func formatPlainNumber(_ value: Double) -> String {
-        let formatter = NumberFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.numberStyle = .decimal
-        formatter.usesGroupingSeparator = false
-        formatter.maximumFractionDigits = 8
-        formatter.minimumFractionDigits = 0
-        return formatter.string(from: NSNumber(value: value)) ?? String(value)
+        plainNumberStyle.format(value)
     }
 }
 
@@ -853,7 +874,6 @@ struct LBankSettingsView: View {
     @State private var secretKey = ""
     @State private var feedbackMessage: String?
     @State private var isError = false
-    @State private var hasSavedKeys = LBankCredentials.isConfigured
 
     var body: some View {
         Form {
@@ -861,9 +881,9 @@ struct LBankSettingsView: View {
                 HStack {
                     Text("وضعیت کلیدها")
                     Spacer()
-                    Text(hasSavedKeys ? "ذخیره‌شده در Keychain" : "تنظیم نشده")
+                    Text(store.hasConfiguredKeys ? "ذخیره‌شده در Keychain" : "تنظیم نشده")
                         .font(.caption.bold())
-                        .foregroundStyle(hasSavedKeys ? .green : .secondary)
+                        .foregroundStyle(store.hasConfiguredKeys ? .green : .secondary)
                 }
 
                 SecureField("API Key", text: $apiKey)
@@ -881,7 +901,7 @@ struct LBankSettingsView: View {
                         try LBankCredentials.save(apiKey: apiKey, secretKey: secretKey)
                         apiKey = ""
                         secretKey = ""
-                        hasSavedKeys = true
+                        store.refreshConfiguredStatus()
                         isError = false
                         feedbackMessage = "کلیدها با امنیت داخل Keychain ذخیره شدند."
                     } catch {
@@ -893,11 +913,11 @@ struct LBankSettingsView: View {
                 }
                 .disabled(apiKey.trimmingCharacters(in: .whitespaces).isEmpty || secretKey.trimmingCharacters(in: .whitespaces).isEmpty)
 
-                if hasSavedKeys {
+                if store.hasConfiguredKeys {
                     Button("حذف کلیدهای ذخیره‌شده", role: .destructive) {
                         LBankCredentials.clear()
                         store.clearConnectionState()
-                        hasSavedKeys = false
+                        store.refreshConfiguredStatus()
                         isError = false
                         feedbackMessage = "کلیدهای LBank از گوشی حذف شدند."
                     }
@@ -928,7 +948,7 @@ struct LBankSettingsView: View {
                         Label("تست اتصال به LBank", systemImage: "bolt.horizontal.circle.fill")
                     }
                 }
-                .disabled(store.isTestingConnection || !hasSavedKeys)
+                .disabled(store.isTestingConnection || !store.hasConfiguredKeys)
 
                 if let connected = store.isConnected {
                     LabeledContent("وضعیت") {
@@ -1007,16 +1027,36 @@ struct LBankTradeCard: View {
     @State private var orderMessage: String?
     @State private var orderIsError = false
     @State private var didInitialize = false
+    @FocusState private var isRiskFocused: Bool
 
-    private var isLong: Bool { signal.direction == "bullish" }
+    private var isLong: Bool { signal.isBuy }
 
     private var supportedSymbol: String? {
         LBankRiskCalculator.normalizedFuturesSymbol(signal.symbol)
     }
 
     private var parsedRiskUsd: Double {
-        let normalized = riskText.replacingOccurrences(of: ",", with: ".").trimmingCharacters(in: .whitespaces)
+        let normalized = Self.normalizeNumericInput(riskText)
         return Double(normalized) ?? 0
+    }
+
+    private static func normalizeNumericInput(_ raw: String) -> String {
+        let map: [Character: Character] = [
+            "۰": "0", "۱": "1", "۲": "2", "۳": "3", "۴": "4",
+            "۵": "5", "۶": "6", "۷": "7", "۸": "8", "۹": "9",
+            "٠": "0", "١": "1", "٢": "2", "٣": "3", "٤": "4",
+            "٥": "5", "٦": "6", "٧": "7", "٨": "8", "٩": "9",
+            "٫": ".", ",": "."
+        ]
+        var result = ""
+        result.reserveCapacity(raw.count)
+        for ch in raw {
+            if ch == "٬" || ch == " " || ch == "\u{00A0}" || ch == "\u{200F}" || ch == "\u{200E}" {
+                continue
+            }
+            result.append(map[ch] ?? ch)
+        }
+        return result.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private var calculatedPlan: Result<LBankRiskPlan, LBankError> {
@@ -1053,6 +1093,13 @@ struct LBankTradeCard: View {
                     .font(.subheadline.bold())
                 Spacer()
                 connectionCheckButton
+            }
+
+            if store.isConnected == false, let connErr = store.lastConnectionError, !connErr.isEmpty {
+                Label(connErr, systemImage: "wifi.exclamationmark")
+                    .font(.caption2)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             if let existing = existingExecution {
@@ -1097,7 +1144,19 @@ struct LBankTradeCard: View {
                             TextField("5", text: $riskText)
                                 .keyboardType(.decimalPad)
                                 .font(.subheadline.bold().monospacedDigit())
+                                .focused($isRiskFocused)
                                 .environment(\.layoutDirection, .leftToRight)
+                            if !riskText.isEmpty {
+                                Button {
+                                    riskText = ""
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("پاک کردن مبلغ ریسک")
+                            }
                         }
                         .padding(.horizontal, 10)
                         .padding(.vertical, 7)
@@ -1158,6 +1217,7 @@ struct LBankTradeCard: View {
                     }
 
                     Button {
+                        isRiskFocused = false
                         showConfirmDialog = true
                     } label: {
                         HStack {
@@ -1173,7 +1233,7 @@ struct LBankTradeCard: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(isLong ? ChartPalette.up : ChartPalette.down)
-                    .disabled(isSubmitting || !LBankCredentials.isConfigured || plan.isLiquidationCloserThanSL)
+                    .disabled(isSubmitting || !store.hasConfiguredKeys || plan.isLiquidationCloserThanSL)
                     .confirmationDialog("تأیید نهایی سفارش LBank", isPresented: $showConfirmDialog, titleVisibility: .visible) {
                         Button("بله، سفارش \(isLong ? "لانگ" : "شورت") ثبت شود", role: .none) {
                             Task { await executeOrder(plan) }
@@ -1183,7 +1243,7 @@ struct LBankTradeCard: View {
                         Text("\(plan.symbol) · \(isLong ? "LONG" : "SHORT") \(plan.leverage)x\nحجم: \(formatCompact(plan.quantity)) | مارجین: $\(String(format: "%.2f", plan.marginUsd))\nضرر SL: -$\(String(format: "%.2f", plan.actualRiskUsd)) | سود TP: +$\(String(format: "%.2f", plan.expectedProfitUsd))")
                     }
 
-                    if !LBankCredentials.isConfigured {
+                    if !store.hasConfiguredKeys {
                         Text("برای ثبت سفارش واقعی، ابتدا API Key و Secret Key صرافی LBank را در «تنظیمات» وارد و تست کنید.")
                             .font(.caption2)
                             .foregroundStyle(.orange)
@@ -1208,7 +1268,19 @@ struct LBankTradeCard: View {
             RoundedRectangle(cornerRadius: 12)
                 .stroke(Color.secondary.opacity(0.16), lineWidth: 1)
         )
+        .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                if isRiskFocused {
+                    Spacer()
+                    Button("تأیید") {
+                        isRiskFocused = false
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
+        }
         .task(id: signal.symbol) {
+            store.refreshConfiguredStatus()
             if !didInitialize {
                 didInitialize = true
                 riskText = defaultRiskUsd.truncatingRemainder(dividingBy: 1) == 0
@@ -1249,13 +1321,13 @@ struct LBankTradeCard: View {
     }
 
     private var statusColor: Color {
-        if !LBankCredentials.isConfigured { return .orange }
+        if !store.hasConfiguredKeys { return .orange }
         guard let ok = store.isConnected else { return .secondary }
         return ok ? .green : .red
     }
 
     private var statusLabel: String {
-        if !LBankCredentials.isConfigured { return "بدون کلید" }
+        if !store.hasConfiguredKeys { return "بدون کلید" }
         guard let ok = store.isConnected else { return "تست اتصال" }
         if ok, let avail = store.availableUSDT {
             return String(format: "متصل · $%.0f", avail)

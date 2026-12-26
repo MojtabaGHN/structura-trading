@@ -1,6 +1,7 @@
 import SwiftUI
 import CoreText
 import CryptoKit
+import Observation
 import UIKit
 import WebKit
 import Combine
@@ -849,12 +850,14 @@ final class CandleFeed: ObservableObject {
     func hydrateFromCache(baseURL: String, symbol: String, interval: String, includeHistory: Bool = false, requiresFreshCrypto: Bool = false) {
         let cacheKey = "\(baseURL)|\(symbol)|\(interval)|\(includeHistory)"
         errorMessage = nil
-        if let cached = Self.readCachedMemory(for: cacheKey, interval: interval, requiresFreshCrypto: requiresFreshCrypto) {
+        // Paint immediately from memory or shared MarketDataService cache (stale-while-revalidate);
+        // freshness is validated asynchronously during `load(...)`.
+        if let cached = Self.readCachedMemory(for: cacheKey, interval: interval, requiresFreshCrypto: false) {
             candles = cached.candles
             isDisplayingCached = Date().timeIntervalSince(cached.savedAt) >= 6
         } else if !includeHistory,
                   let shared = MarketDataService.shared.cachedCandles(symbol: symbol, interval: interval),
-                  let filtered = Self.filterCached(CachedCandles(candles: shared.candles, savedAt: shared.savedAt), interval: interval, requiresFreshCrypto: requiresFreshCrypto) {
+                  let filtered = Self.filterCached(CachedCandles(candles: shared.candles, savedAt: shared.savedAt), interval: interval, requiresFreshCrypto: false) {
             candles = filtered.candles
             isDisplayingCached = Date().timeIntervalSince(filtered.savedAt) >= 6
         } else {
@@ -870,7 +873,7 @@ final class CandleFeed: ObservableObject {
         }
         let cacheKey = "\(baseURL)|\(symbol)|\(interval)|\(includeHistory)"
         if candles.isEmpty,
-           let cached = await Self.readCachedAsync(for: cacheKey, interval: interval, requiresFreshCrypto: requiresFreshCrypto) {
+           let cached = await Self.readCachedAsync(for: cacheKey, interval: interval, requiresFreshCrypto: false) {
             if Task.isCancelled { return }
             candles = cached.candles
             isDisplayingCached = Date().timeIntervalSince(cached.savedAt) >= 6
@@ -1054,13 +1057,48 @@ struct TradeOutcomePlot: View {
 // MARK: - Drawing
 
 nonisolated enum ChartPalette {
+    private static var isCrystalLight: Bool {
+        AppAppearanceCache.isCrystalLight
+    }
+
     static let background = Color(uiColor: UIColor { traits in
-        traits.userInterfaceStyle == .dark ? UIColor(red: 0.075, green: 0.09, blue: 0.133, alpha: 1) : .systemBackground
+        if traits.userInterfaceStyle == .dark {
+            return UIColor(red: 0.075, green: 0.09, blue: 0.133, alpha: 1)
+        }
+        return isCrystalLight ? .white : .systemBackground
     })
-    static let grid = Color.primary.opacity(0.10)
-    static let up = Color(red: 0.031, green: 0.6, blue: 0.506)
-    static let down = Color(red: 0.949, green: 0.212, blue: 0.271)
-    static let text = Color.primary.opacity(0.65)
+    static let grid = Color(uiColor: UIColor { traits in
+        if traits.userInterfaceStyle == .dark {
+            return UIColor.white.withAlphaComponent(0.09)
+        }
+        return isCrystalLight
+            ? UIColor(red: 0.05, green: 0.09, blue: 0.16, alpha: 0.08)
+            : UIColor.label.withAlphaComponent(0.10)
+    })
+    static let up = Color(uiColor: UIColor { traits in
+        if traits.userInterfaceStyle == .dark {
+            return UIColor(red: 0.031, green: 0.6, blue: 0.506, alpha: 1)
+        }
+        return isCrystalLight
+            ? UIColor(red: 0.02, green: 0.588, blue: 0.412, alpha: 1)
+            : UIColor(red: 0.031, green: 0.6, blue: 0.506, alpha: 1)
+    })
+    static let down = Color(uiColor: UIColor { traits in
+        if traits.userInterfaceStyle == .dark {
+            return UIColor(red: 0.949, green: 0.212, blue: 0.271, alpha: 1)
+        }
+        return isCrystalLight
+            ? UIColor(red: 0.851, green: 0.176, blue: 0.125, alpha: 1)
+            : UIColor(red: 0.949, green: 0.212, blue: 0.271, alpha: 1)
+    })
+    static let text = Color(uiColor: UIColor { traits in
+        if traits.userInterfaceStyle == .dark {
+            return UIColor.white.withAlphaComponent(0.72)
+        }
+        return isCrystalLight
+            ? UIColor(red: 0.18, green: 0.24, blue: 0.32, alpha: 0.90)
+            : UIColor.label.withAlphaComponent(0.65)
+    })
     static let fib = Color(red: 1.0, green: 0.76, blue: 0.2)
 }
 
@@ -1080,6 +1118,7 @@ nonisolated struct ForwardChartPosition {
     var isProjection = false
     var reportedExitPrice: Double? = nil
     var keepsEntryFrame = false
+    var isTargetDraggable = false
 
     func withEntryFrame(_ enabled: Bool) -> Self {
         var position = self
@@ -1466,7 +1505,8 @@ private nonisolated func drawForwardPosition(
                 path.move(to: CGPoint(x: left, y: y))
                 path.addLine(to: CGPoint(x: right, y: y))
             }
-            plotContext.stroke(line, with: .color(level.color), lineWidth: 1)
+            let isTP = level.price == position.target
+            plotContext.stroke(line, with: .color(level.color), lineWidth: (isTP && position.isTargetDraggable) ? 1.6 : 1)
         }
     }
 
@@ -1514,6 +1554,23 @@ private nonisolated func drawForwardPosition(
                 let x = min(max(left, plot.minX) + (layout.serverStyle ? 6 : 4), plot.maxX - (layout.serverStyle ? 115 : 52))
                 plotContext.draw(Text(item.name).font(font).foregroundColor(item.color),
                                  at: CGPoint(x: max(plot.minX, x), y: y + (item.above ? (layout.serverStyle ? -7 : -5) : (layout.serverStyle ? 7 : 5))), anchor: .leading)
+                if item.price == position.target && position.isTargetDraggable {
+                    let handleW: CGFloat = layout.serverStyle ? 42 : 30
+                    let handleH: CGFloat = layout.serverStyle ? 18 : 13
+                    let handleX = max(plot.minX, min(right - handleW, plot.maxX - handleW - 2))
+                    let handleY = min(max(y - handleH / 2, plot.minY), plot.maxY - handleH)
+                    let handleRect = CGRect(x: handleX, y: handleY, width: handleW, height: handleH)
+                    let handlePath = Path(roundedRect: handleRect, cornerRadius: handleH / 2)
+                    plotContext.fill(handlePath, with: .color(ChartPalette.up))
+                    plotContext.stroke(handlePath, with: .color(Color.white.opacity(0.9)), lineWidth: layout.serverStyle ? 1.2 : 0.8)
+                    plotContext.draw(
+                        Text(verbatim: "⇅ TP")
+                            .font(layout.serverStyle ? ServerChartFonts.mono(10, bold: true) : Font.system(size: 6.5, weight: .bold, design: .monospaced))
+                            .foregroundColor(.white),
+                        at: CGPoint(x: handleRect.midX, y: handleRect.midY),
+                        anchor: .center
+                    )
+                }
             }
         }
         // Position labels stay on the plot so the original price tags remain unobstructed.
@@ -1560,6 +1617,98 @@ nonisolated struct ChartDrawing: Codable, Identifiable {
 
 // MARK: - Interactive Candle Chart (pinch zoom + pan)
 
+@Observable
+final class ChartCrosshairState {
+    var location: CGPoint? = nil
+}
+
+private struct ChartCrosshairOverlay<ZoomControls: View>: View {
+    let crosshairState: ChartCrosshairState
+    let frame: CandleChartFrame
+    let layout: ChartLayout?
+    let serverStyle: Bool
+    let timeText: (Double) -> String
+    @ViewBuilder let zoomControls: () -> ZoomControls
+
+    var body: some View {
+        let snap: (candle: Candle, x: CGFloat, y: CGFloat, price: Double, timeText: String)? = {
+            guard let loc = crosshairState.location, let layout else { return nil }
+            let plot = frame.plotSize
+            guard plot.width > 0, plot.height > 0, !layout.slice.isEmpty else { return nil }
+            let clampedX = min(max(loc.x, 0), plot.width)
+            let clampedY = min(max(loc.y, 0), plot.height)
+            let step = plot.width / CGFloat(max(layout.slots, 1))
+            let rawIndex = Int((Double(clampedX / step) - layout.pad).rounded(.down))
+            let index = min(max(rawIndex, 0), layout.slice.count - 1)
+            let candle = layout.slice[index]
+            let snappedX = (CGFloat(Double(index) + layout.pad) + 0.5) * step
+            let price = layout.price(atYFraction: Double(clampedY / plot.height))
+            return (candle, min(max(snappedX, 0), plot.width), clampedY, price, timeText(candle.time))
+        }()
+
+        ZStack(alignment: .topLeading) {
+            if let snap, let layout {
+                Canvas { ctx, _ in
+                    ctx.scaleBy(x: frame.scale, y: frame.scale)
+                    ctx.translateBy(x: frame.origin.x, y: frame.origin.y)
+                    let plot = frame.plotSize
+                    let lineColor = Color.primary.opacity(0.55)
+                    var vLine = Path()
+                    vLine.move(to: CGPoint(x: snap.x, y: 0))
+                    vLine.addLine(to: CGPoint(x: snap.x, y: plot.height))
+                    ctx.stroke(vLine, with: .color(lineColor), style: StrokeStyle(lineWidth: 0.9, dash: [3, 3]))
+
+                    var hLine = Path()
+                    hLine.move(to: CGPoint(x: 0, y: snap.y))
+                    hLine.addLine(to: CGPoint(x: plot.width, y: snap.y))
+                    ctx.stroke(hLine, with: .color(lineColor), style: StrokeStyle(lineWidth: 0.9, dash: [3, 3]))
+
+                    let badgeBg = Color(red: 0.22, green: 0.26, blue: 0.34)
+                    let priceTagY = min(max(snap.y - 8, 0), max(0, plot.height - 16))
+                    let priceTag = CGRect(x: plot.width, y: priceTagY, width: frame.axisWidth, height: 16)
+                    ctx.fill(Path(roundedRect: priceTag, cornerRadius: 2), with: .color(badgeBg))
+                    ctx.draw(
+                        Text(layout.priceText(snap.price)).font(.system(size: 9, weight: .bold, design: .monospaced)).foregroundColor(.white),
+                        at: CGPoint(x: priceTag.midX, y: priceTagY + 8),
+                        anchor: .center
+                    )
+
+                    let timeW: CGFloat = 76
+                    let timeX = min(max(snap.x - timeW / 2, 0), max(0, plot.width - timeW))
+                    let timeTag = CGRect(x: timeX, y: plot.height + 1, width: timeW, height: frame.axisHeight - 2)
+                    ctx.fill(Path(roundedRect: timeTag, cornerRadius: 3), with: .color(badgeBg))
+                    ctx.draw(
+                        Text(snap.timeText).font(.system(size: 8.5, weight: .bold, design: .monospaced)).foregroundColor(.white),
+                        at: CGPoint(x: timeTag.midX, y: timeTag.midY),
+                        anchor: .center
+                    )
+                }
+                .allowsHitTesting(false)
+
+                let c = snap.candle
+                let pct = c.open != 0 ? (c.close - c.open) / c.open * 100 : 0
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(snap.timeText)  (\(String(format: "%+.2f%%", pct)))")
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .foregroundStyle(c.isUp ? ChartPalette.up : ChartPalette.down)
+                    Text("O \(layout.priceText(c.open))  H \(layout.priceText(c.high))  L \(layout.priceText(c.low))  C \(layout.priceText(c.close))")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.6)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 6))
+                .padding(6)
+                .allowsHitTesting(false)
+            } else if !serverStyle {
+                zoomControls().padding(5)
+            }
+        }
+    }
+}
+
 struct CandleChartCanvas: View {
     let candles: [Candle]
     let interval: String
@@ -1582,6 +1731,7 @@ struct CandleChartCanvas: View {
     /// Notifies the host (e.g. a ScrollView) while a chart pan/pinch is active so
     /// vertical scrolling can be paused and never hijack the gesture.
     var onInteractionChange: ((Bool) -> Void)? = nil
+    var onTargetPriceDrag: ((Double) -> Void)? = nil
 
     private var serverStyle: Bool { serverHeader != nil }
 
@@ -1607,6 +1757,8 @@ struct CandleChartCanvas: View {
 
     @State private var visibleCount: Double = 100
     @State private var pinchBase: Double?
+    @State private var pinchScrollBackBase: Double?
+    @State private var pinchAnchorU: Double?
     @State private var scrollBack: Double = 0
     @State private var dragBase: Double?
     @State private var priceScale: Double = 1
@@ -1615,13 +1767,15 @@ struct CandleChartCanvas: View {
     @State private var priceOffsetBase: Double?
     @State private var dragSpanBase: Double?
     @State private var timeScaleBase: Double?
+    @State private var timeScaleScrollBackBase: Double?
     @State private var activeDrag: ChartDragMode?
     @State private var longPressCrosshairActive = false
     @State private var crosshairEnabled = false
-    @State private var crosshairLocation: CGPoint?
+    @State private var crosshairState = ChartCrosshairState()
+    @State private var lastTargetHapticAt: Date = .distantPast
 
     private enum ChartDragMode {
-        case pan, drawing, priceAxis, timeAxis, crosshair, ignored
+        case pan, drawing, priceAxis, timeAxis, crosshair, dragTarget, ignored
     }
 
     private func dragMode(at point: CGPoint, frame: CandleChartFrame) -> ChartDragMode {
@@ -1632,22 +1786,17 @@ struct CandleChartCanvas: View {
         }
         if location.x >= frame.plotSize.width { return .priceAxis }
         if crosshairEnabled { return .crosshair }
+        if selectedTool == .pan,
+           onTargetPriceDrag != nil,
+           let pos = position,
+           pos.isProjection,
+           let layout = makeLayout() {
+            let targetY = frame.plotSize.height * CGFloat(layout.yFraction(for: pos.target))
+            if abs(location.y - targetY) <= 24 {
+                return .dragTarget
+            }
+        }
         return selectedTool == .pan ? .pan : .drawing
-    }
-
-    private func crosshairSnapshot(layout: ChartLayout, frame: CandleChartFrame) -> (candle: Candle, x: CGFloat, y: CGFloat, price: Double, timeText: String)? {
-        guard let loc = crosshairLocation else { return nil }
-        let plot = frame.plotSize
-        guard plot.width > 0, plot.height > 0, !layout.slice.isEmpty else { return nil }
-        let clampedX = min(max(loc.x, 0), plot.width)
-        let clampedY = min(max(loc.y, 0), plot.height)
-        let step = plot.width / CGFloat(max(layout.slots, 1))
-        let rawIndex = Int((Double(clampedX / step) - layout.pad).rounded(.down))
-        let index = min(max(rawIndex, 0), layout.slice.count - 1)
-        let candle = layout.slice[index]
-        let snappedX = (CGFloat(Double(index) + layout.pad) + 0.5) * step
-        let price = layout.price(atYFraction: Double(clampedY / plot.height))
-        return (candle, min(max(snappedX, 0), plot.width), clampedY, price, timeText(candle.time))
     }
 
     var body: some View {
@@ -1709,7 +1858,6 @@ struct CandleChartCanvas: View {
         GeometryReader { geo in
             let layout = makeLayout()
             let frame = CandleChartFrame(size: geo.size, serverStyle: serverStyle)
-            let snap = layout.flatMap { crosshairSnapshot(layout: $0, frame: frame) }
             Canvas { ctx, _ in
                 guard let layout else { return }
                 ctx.scaleBy(x: frame.scale, y: frame.scale)
@@ -1719,14 +1867,11 @@ struct CandleChartCanvas: View {
                 ctx.translateBy(x: frame.origin.x, y: frame.origin.y)
                 drawCandleChart(&ctx, frame: frame, layout: layout)
                 drawAnnotations(&ctx, plot: frame.plotSize, layout: layout)
-                if let snap {
-                    drawCrosshair(&ctx, snap: snap, frame: frame, layout: layout)
-                }
             }
             .accessibilityHidden(position != nil)
             .contentShape(Rectangle())
             .onTapGesture(count: 2) {
-                crosshairLocation = nil
+                crosshairState.location = nil
                 crosshairEnabled = false
                 withAnimation(.easeOut(duration: 0.2)) {
                     resetViewport()
@@ -1748,7 +1893,7 @@ struct CandleChartCanvas: View {
                             }
                             if let drag {
                                 let local = frame.local(drag.location)
-                                crosshairLocation = CGPoint(
+                                crosshairState.location = CGPoint(
                                     x: min(max(local.x, 0), frame.plotSize.width),
                                     y: min(max(local.y, 0), frame.plotSize.height)
                                 )
@@ -1763,7 +1908,7 @@ struct CandleChartCanvas: View {
                             onInteractionChange?(false)
                         }
                         if !crosshairEnabled {
-                            crosshairLocation = nil
+                            crosshairState.location = nil
                         }
                     }
             )
@@ -1783,7 +1928,7 @@ struct CandleChartCanvas: View {
                         switch mode {
                         case .crosshair:
                             let local = frame.local(value.location)
-                            crosshairLocation = CGPoint(
+                            crosshairState.location = CGPoint(
                                 x: min(max(local.x, 0), frame.plotSize.width),
                                 y: min(max(local.y, 0), frame.plotSize.height)
                             )
@@ -1797,15 +1942,21 @@ struct CandleChartCanvas: View {
                             let updated = min(max(base * factor, 0.2), 5)
                             if priceScale != updated { priceScale = updated }
                         case .timeAxis:
-                            // Horizontal drag on the time axis scales the candle count.
-                            // Dragging RIGHT (positive translation) widens the window =>
-                            // zoom OUT to show more candles, matching every trading app.
+                            // Horizontal drag on the time axis scales the candle count around the viewport center.
                             viewportAdjusted = true
                             let base = timeScaleBase ?? visibleCount
+                            let startSB = timeScaleScrollBackBase ?? scrollBack
                             timeScaleBase = base
+                            timeScaleScrollBackBase = startSB
                             let factor = exp(Double(value.translation.width) / 180)
                             let updated = min(max(base * factor, 15), visibleLimit)
-                            if visibleCount != updated { visibleCount = updated }
+                            if visibleCount != updated {
+                                visibleCount = updated
+                                if abs(startSB) > 0.5 {
+                                    let rawSB = startSB + 0.5 * (base - updated)
+                                    scrollBack = min(max(rawSB, -futureLimit), maximumScrollBack)
+                                }
+                            }
                         case .pan:
                             viewportAdjusted = true
                             let base = dragBase ?? scrollBack
@@ -1836,6 +1987,29 @@ struct CandleChartCanvas: View {
                             if selectedTool == .brush, let layout {
                                 appendBrushPoint(at: frame.local(value.location), plot: frame.plotSize, layout: layout)
                             }
+                        case .dragTarget:
+                            if let pos = position, let layout = makeLayout(), let onTargetPriceDrag {
+                                let localY = min(max(frame.local(value.location).y, 0), frame.plotSize.height)
+                                let rawTarget = layout.price(atYFraction: Double(localY / max(frame.plotSize.height, 1)))
+                                let risk = abs(pos.entry - pos.stop)
+                                let isLong = pos.entry >= pos.stop
+                                let minSpan = max(risk * 0.25, abs(pos.entry) * 0.0005)
+                                let maxSpan = max(risk * 25.0, abs(pos.entry) * 0.9)
+                                let clamped: Double
+                                if isLong {
+                                    clamped = min(max(rawTarget, pos.entry + minSpan), pos.entry + maxSpan)
+                                } else {
+                                    clamped = max(min(rawTarget, pos.entry - minSpan), max(pos.entry * 0.02, pos.entry - maxSpan))
+                                }
+                                if clamped.isFinite && clamped > 0 {
+                                    onTargetPriceDrag(clamped)
+                                    let now = Date()
+                                    if now.timeIntervalSince(lastTargetHapticAt) > 0.14 {
+                                        lastTargetHapticAt = now
+                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    }
+                                }
+                            }
                         case .ignored:
                             break
                         }
@@ -1860,9 +2034,10 @@ struct CandleChartCanvas: View {
                         dragSpanBase = nil
                         priceScaleBase = nil
                         timeScaleBase = nil
+                        timeScaleScrollBackBase = nil
                         if longPressCrosshairActive {
                             longPressCrosshairActive = false
-                            if !crosshairEnabled { crosshairLocation = nil }
+                            if !crosshairEnabled { crosshairState.location = nil }
                         }
                         if mode == .timeAxis {
                             // Snap once after the axis drag ends; mid-drag stays continuous.
@@ -1882,41 +2057,46 @@ struct CandleChartCanvas: View {
                             dragBase = nil
                             priceOffsetBase = nil
                             dragSpanBase = nil
+                            pinchScrollBackBase = scrollBack
+                            let anchorX = Double(value.startAnchor.x * geo.size.width - frame.origin.x * frame.scale)
+                            let plotW = max(1.0, Double(frame.plotSize.width * frame.scale))
+                            let plotFrac = min(max(anchorX / plotW, 0), 1)
+                            let candleSlots = max(Double(visibleCount), 1)
+                            let totalSlots = candleSlots + Double(trailingSlots)
+                            pinchAnchorU = min(max(plotFrac * totalSlots / candleSlots, 0), 1)
                         }
                         let base = pinchBase ?? visibleCount
+                        let startSB = pinchScrollBackBase ?? scrollBack
+                        let u = pinchAnchorU ?? 0.5
                         pinchBase = base
                         // Spreading fingers (magnification > 1) zooms IN by showing fewer candles.
                         let updated = min(max(base / Double(max(value.magnification, 0.05)), 15), visibleLimit)
-                        if visibleCount != updated { visibleCount = updated }
+                        if visibleCount != updated {
+                            visibleCount = updated
+                            if abs(startSB) > 0.5 {
+                                let rawSB = startSB + (1.0 - u) * (base - updated)
+                                scrollBack = min(max(rawSB, -futureLimit), maximumScrollBack)
+                            }
+                        }
                     }
                     .onEnded { _ in
                         visibleCount = min(max(visibleCount.rounded(), 15), visibleLimit)
                         pinchBase = nil
+                        pinchScrollBackBase = nil
+                        pinchAnchorU = nil
                         pushSynchronizedVisibleBars()
                         onInteractionChange?(false)
                     }
             )
             .overlay(alignment: .topLeading) {
-                if let snap, let layout {
-                    let c = snap.candle
-                    let pct = c.open != 0 ? (c.close - c.open) / c.open * 100 : 0
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("\(snap.timeText)  (\(String(format: "%+.2f%%", pct)))")
-                            .font(.system(size: 10, weight: .bold, design: .monospaced))
-                            .foregroundStyle(c.isUp ? ChartPalette.up : ChartPalette.down)
-                        Text("O \(layout.priceText(c.open))  H \(layout.priceText(c.high))  L \(layout.priceText(c.low))  C \(layout.priceText(c.close))")
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.6)
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 6))
-                    .padding(6)
-                    .allowsHitTesting(false)
-                } else if !serverStyle {
-                    zoomControls.padding(5)
+                ChartCrosshairOverlay(
+                    crosshairState: crosshairState,
+                    frame: frame,
+                    layout: layout,
+                    serverStyle: serverStyle,
+                    timeText: timeText
+                ) {
+                    zoomControls
                 }
             }
             .overlay(alignment: .bottomLeading) {
@@ -1962,12 +2142,15 @@ struct CandleChartCanvas: View {
                 let wasInteracting = activeDrag != nil || pinchBase != nil || longPressCrosshairActive
                 activeDrag = nil
                 pinchBase = nil
+                pinchScrollBackBase = nil
+                pinchAnchorU = nil
                 longPressCrosshairActive = false
                 dragBase = nil
                 priceOffsetBase = nil
                 dragSpanBase = nil
                 priceScaleBase = nil
                 timeScaleBase = nil
+                timeScaleScrollBackBase = nil
                 activeBrushPoints = []
                 lastBrushPoint = nil
                 if wasInteracting {
@@ -1978,10 +2161,13 @@ struct CandleChartCanvas: View {
                 if !viewportAdjusted { resetViewport() }
             }
             .onChange(of: chartCandles.last?.time) { oldTime, _ in
-                guard serverStyle, !followsLatest, scrollBack > 0 || focusTime != nil,
+                guard !followsLatest, scrollBack > 0.5 || focusTime != nil,
                       let oldTime, let index = chartCandles.lastIndex(where: { $0.time <= oldTime }) else { return }
-                if viewportAdjusted {
-                    scrollBack = min(maximumScrollBack, scrollBack + Double(chartCandles.count - index - 1))
+                if viewportAdjusted || !serverStyle {
+                    let delta = max(0, chartCandles.count - index - 1)
+                    if delta > 0 {
+                        scrollBack = min(maximumScrollBack, scrollBack + Double(delta))
+                    }
                 } else {
                     resetViewport()
                 }
@@ -2002,50 +2188,11 @@ struct CandleChartCanvas: View {
         }
     }
 
-    private func drawCrosshair(
-        _ ctx: inout GraphicsContext,
-        snap: (candle: Candle, x: CGFloat, y: CGFloat, price: Double, timeText: String),
-        frame: CandleChartFrame,
-        layout: ChartLayout
-    ) {
-        let plot = frame.plotSize
-        let lineColor = Color.primary.opacity(0.55)
-        var vLine = Path()
-        vLine.move(to: CGPoint(x: snap.x, y: 0))
-        vLine.addLine(to: CGPoint(x: snap.x, y: plot.height))
-        ctx.stroke(vLine, with: .color(lineColor), style: StrokeStyle(lineWidth: 0.9, dash: [3, 3]))
-
-        var hLine = Path()
-        hLine.move(to: CGPoint(x: 0, y: snap.y))
-        hLine.addLine(to: CGPoint(x: plot.width, y: snap.y))
-        ctx.stroke(hLine, with: .color(lineColor), style: StrokeStyle(lineWidth: 0.9, dash: [3, 3]))
-
-        let badgeBg = Color(red: 0.22, green: 0.26, blue: 0.34)
-        let priceTagY = min(max(snap.y - 8, 0), max(0, plot.height - 16))
-        let priceTag = CGRect(x: plot.width, y: priceTagY, width: frame.axisWidth, height: 16)
-        ctx.fill(Path(roundedRect: priceTag, cornerRadius: 2), with: .color(badgeBg))
-        ctx.draw(
-            Text(layout.priceText(snap.price)).font(.system(size: 9, weight: .bold, design: .monospaced)).foregroundColor(.white),
-            at: CGPoint(x: priceTag.midX, y: priceTag.midY),
-            anchor: .center
-        )
-
-        let timeW: CGFloat = 76
-        let timeX = min(max(snap.x - timeW / 2, 0), max(0, plot.width - timeW))
-        let timeTag = CGRect(x: timeX, y: plot.height + 1, width: timeW, height: frame.axisHeight - 2)
-        ctx.fill(Path(roundedRect: timeTag, cornerRadius: 3), with: .color(badgeBg))
-        ctx.draw(
-            Text(snap.timeText).font(.system(size: 8.5, weight: .bold, design: .monospaced)).foregroundColor(.white),
-            at: CGPoint(x: timeTag.midX, y: timeTag.midY),
-            anchor: .center
-        )
-    }
-
     private var zoomControls: some View {
         HStack(spacing: serverStyle ? 6 : 4) {
             zoomButton(crosshairEnabled ? "scope" : "plus", title: "نشانگر قیمت (Crosshair)", active: crosshairEnabled) {
                 crosshairEnabled.toggle()
-                if !crosshairEnabled { crosshairLocation = nil }
+                if !crosshairEnabled { crosshairState.location = nil }
             }
             zoomButton("plus.magnifyingglass", title: "بزرگ‌نمایی") {
                 zoomChart(by: serverStyle ? 0.75 : 0.7)
@@ -2066,13 +2213,19 @@ struct CandleChartCanvas: View {
         }
     }
 
-    /// Button-driven zoom: rounded, clamped, kept in sync with comparison charts.
+    /// Button-driven zoom: rounded, anchored around the viewport center when inspecting history, kept in sync with comparison charts.
     private func zoomChart(by factor: Double) {
         viewportAdjusted = true
-        let updated = min(max((visibleCount * factor).rounded(), 15), visibleLimit)
-        guard abs(updated - visibleCount) > 0.01 else { return }
+        let base = visibleCount
+        let updated = min(max((base * factor).rounded(), 15), visibleLimit)
+        guard abs(updated - base) > 0.01 else { return }
         visibleCount = updated
-        scrollBack = min(max(scrollBack, -futureLimit), maximumScrollBack)
+        if abs(scrollBack) > 0.5 {
+            let rawSB = scrollBack + 0.5 * (base - updated)
+            scrollBack = min(max(rawSB, -futureLimit), maximumScrollBack)
+        } else {
+            scrollBack = min(max(scrollBack, -futureLimit), maximumScrollBack)
+        }
         pushSynchronizedVisibleBars()
     }
 
@@ -2249,7 +2402,7 @@ struct CandleChartCanvas: View {
     private func loadDrawings() {
         firstAnchor = nil
         guard let data = UserDefaults.standard.data(forKey: storageKey),
-              let saved = try? JSONDecoder().decode([ChartDrawing].self, from: data) else {
+              let saved = try? AppMainCoders.decoder.decode([ChartDrawing].self, from: data) else {
             drawings = []
             return
         }
@@ -2257,7 +2410,7 @@ struct CandleChartCanvas: View {
     }
 
     private func saveDrawings() {
-        guard let data = try? JSONEncoder().encode(drawings) else { return }
+        guard let data = try? AppMainCoders.encoder.encode(drawings) else { return }
         UserDefaults.standard.set(data, forKey: storageKey)
     }
 
@@ -2586,20 +2739,38 @@ struct CandleChartCanvas: View {
         }
     }
 
+    private static let timeTextCache: NSCache<NSString, NSString> = {
+        let cache = NSCache<NSString, NSString>()
+        cache.countLimit = 1024
+        return cache
+    }()
+
     private func timeText(_ t: Double) -> String {
+        let bucket = Int64(t.rounded())
+        let styleTag = serverStyle ? "S" : "L"
+        let mode = (interval == "1d") ? "D" : ((interval == "4h" && !serverStyle) ? "4" : "I")
+        let key = "\(styleTag)\(mode)|\(bucket)" as NSString
+        if let cached = Self.timeTextCache.object(forKey: key) {
+            return cached as String
+        }
         let date = Date(timeIntervalSince1970: t)
+        let formatted: String
         if serverStyle {
-            if interval == "1d" { return Self.serverDailyFormatter.string(from: date) }
-            return Self.serverIntradayFormatter.string(from: date)
+            formatted = (interval == "1d")
+                ? Self.serverDailyFormatter.string(from: date)
+                : Self.serverIntradayFormatter.string(from: date)
+        } else {
+            switch interval {
+            case "1d":
+                formatted = Self.dailyFormatter.string(from: date)
+            case "4h":
+                formatted = Self.fourHourFormatter.string(from: date)
+            default:
+                formatted = Self.intradayFormatter.string(from: date)
+            }
         }
-        switch interval {
-        case "1d":
-            return Self.dailyFormatter.string(from: date)
-        case "4h":
-            return Self.fourHourFormatter.string(from: date)
-        default:
-            return Self.intradayFormatter.string(from: date)
-        }
+        Self.timeTextCache.setObject(formatted as NSString, forKey: key)
+        return formatted
     }
 
     private static let serverDailyFormatter = serverChartDateFormatter("MMM dd")
@@ -2647,6 +2818,7 @@ struct LiveChartPanel: View {
     var comparisonVisibleBars: Int? = nil
     var synchronizedVisibleBars: Binding<Double>? = nil
     var onChartInteractionChange: ((Bool) -> Void)? = nil
+    var onTargetPriceDrag: ((Double) -> Void)? = nil
 
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var feed = CandleFeed()
@@ -2671,7 +2843,8 @@ struct LiveChartPanel: View {
             entryTime: registeredTrade?.confirmedAt.timeIntervalSince1970 ?? last.time,
             entry: tradeLevels.entry, stop: tradeLevels.stop, target: tradeLevels.target,
             exitTime: registeredTrade?.serverCandleAt?.timeIntervalSince1970,
-            exitPrice: nil, candleDuration: duration, isProjection: registeredTrade == nil
+            exitPrice: nil, candleDuration: duration, isProjection: registeredTrade == nil,
+            isTargetDraggable: registeredTrade == nil && onTargetPriceDrag != nil
         )
     }
 
@@ -2691,7 +2864,8 @@ struct LiveChartPanel: View {
                         initialVisibleBars: comparisonVisibleBars,
                         synchronizedVisibleBars: synchronizedVisibleBars,
                         useLogScale: !usesServerStyle,
-                        onInteractionChange: onChartInteractionChange
+                        onInteractionChange: onChartInteractionChange,
+                        onTargetPriceDrag: onTargetPriceDrag
                     )
                     .id("\(symbol)|\(interval)")
                 } else if let err = feed.errorMessage {
@@ -2863,10 +3037,6 @@ struct ChartsTabView: View {
                     ContentUnavailableView("آدرس چارت سرور معتبر نیست", systemImage: "chart.xyaxis.line")
                 }
             }
-            .safeAreaInset(edge: .top, spacing: 0) {
-                CryptoWeekendReminder()
-                    .background(.background)
-            }
             .navigationTitle(showNativeChart ? "چارت زنده" : "چارت سرور (وب)")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -2926,6 +3096,7 @@ private struct ServerLiveChart: View {
 // MARK: - Chart Symbol Catalog
 
 nonisolated enum ChartMarketCategory: String, CaseIterable, Identifiable, Hashable {
+    case all
     case crypto
     case forex
     case iranStocks
@@ -2934,6 +3105,7 @@ nonisolated enum ChartMarketCategory: String, CaseIterable, Identifiable, Hashab
 
     var title: String {
         switch self {
+        case .all: return "همه"
         case .crypto: return "کریپتو"
         case .forex: return "فارکس و طلا"
         case .iranStocks: return "بورس ایران"
@@ -2942,6 +3114,7 @@ nonisolated enum ChartMarketCategory: String, CaseIterable, Identifiable, Hashab
 
     var systemImage: String {
         switch self {
+        case .all: return "square.grid.2x2"
         case .crypto: return "bitcoinsign.circle"
         case .forex: return "globe"
         case .iranStocks: return "building.columns"
@@ -3106,6 +3279,7 @@ nonisolated enum ChartSymbolCatalog {
 
     static func entries(for category: ChartMarketCategory) -> [ChartSymbolEntry] {
         switch category {
+        case .all: return allSymbols
         case .crypto: return cryptoAllSymbols
         case .forex: return forexAllSymbols
         case .iranStocks: return iranStockSymbols
@@ -3184,8 +3358,8 @@ private struct NativeChartsView: View {
     // Persisted chart state so reopening the chart tab restores the exact symbol,
     // timeframe and layer settings instead of resetting to defaults.
     @AppStorage("charts_tab_symbol") private var symbol: String = "BTCUSDT"
-    @AppStorage("charts_tab_interval") private var interval: String = "15m"
-    @AppStorage("charts_tab_last_non_iran_interval") private var lastNonIranInterval: String = "15m"
+    @AppStorage("charts_tab_interval") private var interval: String = "1d"
+    @AppStorage("charts_tab_last_non_iran_interval") private var lastNonIranInterval: String = "1d"
     @AppStorage("charts_tab_category") private var selectedCategory: ChartMarketCategory = .crypto
     @AppStorage("charts_tab_manual_symbol") private var hasManualSymbolSelection = false
     @AppStorage("chart_show_analysis_layers") private var showAnalysisLayers = true
@@ -3197,6 +3371,7 @@ private struct NativeChartsView: View {
     @AppStorage("trade_rr_ratio") private var rrRatio = 1.0
     @AppStorage("trade_wave_buffer_pct") private var waveBuffer = 2.0
     @AppStorage("trade_price_buffer_pct") private var priceBuffer = 0.05
+    @State private var customRRRatioBySignalID: [String: Double] = [:]
     @State private var cachedPositionSignals: [OteSignal] = []
 
     @State private var activeAnalysis: AnalysisGeometry?
@@ -3213,6 +3388,7 @@ private struct NativeChartsView: View {
     @State private var detailSignalSheetItem: OteSignal?
     @State private var showFullSignalDetails = false
     @State private var isChartInteracting = false
+    @State private var cachedQuickStripEntries: [ChartSymbolEntry] = []
 
     private let intervals: [(id: String, label: String)] = [
         ("5m", "5m"), ("15m", "15m"), ("30m", "30m"), ("4h", "4H"), ("1d", "1D")
@@ -3238,17 +3414,23 @@ private struct NativeChartsView: View {
     private func sanitizePersistedChartState() {
         let validIntervals = Set(intervals.map(\.id))
         if !validIntervals.contains(lastNonIranInterval) {
-            lastNonIranInterval = "15m"
+            lastNonIranInterval = "1d"
         }
         if ChartSymbolCatalog.isIranStock(symbol) {
             interval = "1d"
         } else if !validIntervals.contains(interval) {
-            interval = validIntervals.contains(lastNonIranInterval) ? lastNonIranInterval : "15m"
+            interval = validIntervals.contains(lastNonIranInterval) ? lastNonIranInterval : "1d"
         }
-        let resolvedCategory = ChartSymbolCatalog.category(for: symbol)
-        if resolvedCategory != selectedCategory {
-            selectedCategory = resolvedCategory
+        if selectedCategory != .all {
+            let resolvedCategory = ChartSymbolCatalog.category(for: symbol)
+            if resolvedCategory != selectedCategory {
+                selectedCategory = resolvedCategory
+            }
         }
+    }
+
+    private func effectiveRRRatio(for signal: OteSignal) -> Double {
+        customRRRatioBySignalID[signal.id] ?? rrRatio
     }
 
     private func liveSignals(for sym: String) -> [OteSignal] {
@@ -3314,7 +3496,7 @@ private struct NativeChartsView: View {
         let candidates = vm.signals.filter { signal in
             vm.effectiveDecision(for: signal) != "reject" &&
             signal.hasSlowPullbackPower &&
-            signalCategory(for: signal) == category
+            (category == .all || signalCategory(for: signal) == category)
         }
         return candidates.enumerated().min { left, right in
             if category == .forex {
@@ -3345,7 +3527,7 @@ private struct NativeChartsView: View {
             if force || symbol.uppercased() != top.symbol.uppercased() || effectiveInterval != targetTF || selectedSignalID != top.id {
                 selectSymbol(top.symbol, forcedInterval: targetTF, signalID: top.id)
             }
-        } else if force || ChartSymbolCatalog.category(for: symbol) != category {
+        } else if force || (category != .all && ChartSymbolCatalog.category(for: symbol) != category) {
             if let fallback = ChartSymbolCatalog.entries(for: category).first {
                 let matchingSignal = liveSignals(for: fallback.id).first
                 let targetTF = matchingSignal.map { $0.isIranStock ? "1d" : $0.timeframe }
@@ -3354,14 +3536,15 @@ private struct NativeChartsView: View {
         }
     }
 
-    private var quickStripEntries: [ChartSymbolEntry] {
+    private func recomputeQuickStripEntries() {
         var entries = ChartSymbolCatalog.entries(for: selectedCategory)
         var seen = Set(entries.map { $0.id.uppercased() })
 
         // Include any active live signal symbols in this category even if not in the static catalog.
         var dynamicSignalEntries: [ChartSymbolEntry] = []
         for sig in vm.signals where vm.effectiveDecision(for: sig) != "reject" && sig.hasSlowPullbackPower {
-            guard signalCategory(for: sig) == selectedCategory else { continue }
+            let sigCat = signalCategory(for: sig)
+            guard selectedCategory == .all || sigCat == selectedCategory else { continue }
             let key = sig.symbol.uppercased()
             guard !seen.contains(key) else { continue }
             seen.insert(key)
@@ -3370,20 +3553,21 @@ private struct NativeChartsView: View {
                 ticker: sig.ticker,
                 name: sig.symbol,
                 faName: sig.faName ?? (sig.isIranStock ? "بورس ایران" : sig.ticker),
-                category: selectedCategory
+                category: sigCat
             ))
         }
         entries = dynamicSignalEntries + entries
 
         // Include custom symbol if user is currently viewing one inside this category.
-        if ChartSymbolCatalog.category(for: symbol) == selectedCategory,
+        let currentCat = ChartSymbolCatalog.category(for: symbol)
+        if (selectedCategory == .all || currentCat == selectedCategory),
            !seen.contains(symbol.uppercased()) {
             let custom = ChartSymbolEntry(
                 id: symbol,
                 ticker: ChartSymbolCatalog.displayTicker(for: symbol),
                 name: symbol,
                 faName: isIranStock ? "بورس ایران" : "نماد انتخابی",
-                category: selectedCategory
+                category: currentCat
             )
             entries.insert(custom, at: 0)
             seen.insert(symbol.uppercased())
@@ -3419,7 +3603,10 @@ private struct NativeChartsView: View {
             let rTime = rTop?.arrivedTimestampMs ?? -.infinity
             return lTime > rTime
         }
-        return withSignals + withoutSignals
+        let next = withSignals + withoutSignals
+        if cachedQuickStripEntries != next {
+            cachedQuickStripEntries = next
+        }
     }
 
     var body: some View {
@@ -3427,7 +3614,7 @@ private struct NativeChartsView: View {
         let trade = tradeStore.trades.first { $0.signalId == signal?.id }
         let previewPlan = signal.map { sig in
             Result {
-                try TradePlan.make(signal: sig, entry: sig.price, ratio: rrRatio,
+                try TradePlan.make(signal: sig, entry: sig.price, ratio: effectiveRRRatio(for: sig),
                                    waveBuffer: waveBuffer, priceBuffer: priceBuffer)
             }
         }
@@ -3455,7 +3642,19 @@ private struct NativeChartsView: View {
                             tradeLevels: showAlignmentLayers ? levels : nil,
                             registeredTrade: trade,
                             usesServerStyle: false,
-                            onChartInteractionChange: { isChartInteracting = $0 }
+                            onChartInteractionChange: { isChartInteracting = $0 },
+                            onTargetPriceDrag: trade == nil ? { newTarget in
+                                guard let refLevels = levels else { return }
+                                let risk = abs(refLevels.entry - refLevels.stop)
+                                guard risk > 0 else { return }
+                                let validTarget = signal.isBuy
+                                    ? max(newTarget, refLevels.entry + risk * 0.25)
+                                    : min(newTarget, refLevels.entry - risk * 0.25)
+                                let newRatio = max(0.25, min(25.0, abs(validTarget - refLevels.entry) / risk))
+                                if customRRRatioBySignalID[signal.id] != newRatio {
+                                    customRRRatioBySignalID[signal.id] = newRatio
+                                }
+                            } : nil
                         )
                         if showAnalysisLayers, let analysisError {
                             Text(isExpiredOnServer ? analysisError : "\(analysisError) محدودهٔ OTE ثبت‌شده نمایش داده می‌شود.")
@@ -3495,7 +3694,7 @@ private struct NativeChartsView: View {
         }
         .task(id: "\(selectedCategory.rawValue)|\(symbol)|\(isActive)") {
             guard isActive else { return }
-            let targets = ([pairedSymbol].compactMap { $0 } + quickStripEntries.prefix(3).map(\.id))
+            let targets = ([pairedSymbol].compactMap { $0 } + cachedQuickStripEntries.prefix(3).map(\.id))
             var seen = Set([symbol.uppercased()])
             for target in targets {
                 let key = target.uppercased()
@@ -3514,7 +3713,9 @@ private struct NativeChartsView: View {
                 initialCategory: selectedCategory,
                 onSelect: { picked in
                     let live = liveSignals(for: picked.id).first
-                    selectedCategory = picked.category
+                    if selectedCategory != .all {
+                        selectedCategory = picked.category
+                    }
                     hasManualSymbolSelection = true
                     selectSymbol(picked.id, forcedInterval: live?.timeframe, signalID: live?.id)
                     showSymbolPicker = false
@@ -3551,7 +3752,7 @@ private struct NativeChartsView: View {
             }
             Button("انصراف", role: .cancel) {}
         } message: {
-            Text("معامله مرتبط از فوروارد تست حذف و سیگنال به حالت انتظار برمی‌گردد. پیام تلگرام حذف نمی‌شود.")
+            Text("معامله مرتبط از فوروارد تست حذف و سیگنال به حالت انتظار برمی‌گردد.")
         }
         .onChange(of: vm.chartNavigationRequest, initial: true) { _, request in
             guard let request else { return }
@@ -3567,6 +3768,10 @@ private struct NativeChartsView: View {
         .onChange(of: "\(vm.signals.count)|\(vm.signals.first?.id ?? "")|\(vm.lastUpdated?.timeIntervalSince1970 ?? 0)|\(tradeStore.trades.count)|\(rrRatio)|\(waveBuffer)|\(priceBuffer)", initial: true) { _, _ in
             recomputePositionSignals()
             syncSmartDefaultSymbol(in: selectedCategory)
+            recomputeQuickStripEntries()
+        }
+        .onChange(of: "\(selectedCategory.rawValue)|\(symbol)", initial: true) { _, _ in
+            recomputeQuickStripEntries()
         }
         .onChange(of: isActive) { _, active in
             if active {
@@ -3816,7 +4021,7 @@ private struct NativeChartsView: View {
             if showQuickStrip {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
-                        ForEach(quickStripEntries) { entry in
+                        ForEach(cachedQuickStripEntries) { entry in
                             let isSelected = entry.id.uppercased() == symbol.uppercased()
                             let hasLive = !liveSignals(for: entry.id).isEmpty
                             Button {
@@ -3970,17 +4175,14 @@ private struct NativeChartsView: View {
 
     @ViewBuilder
     private func activeSignalSummaryBanner(signal: OteSignal) -> some View {
-        HStack(spacing: 5) {
-            if vm.isGoldenPairSignal(signal) {
-                GoldenStarIcon(size: 14)
-            }
+        HStack(spacing: 6) {
             Label(
                 signal.isBuy ? "لانگ (خرید)" : "شورت (فروش)",
                 systemImage: signal.isBuy ? "arrow.up.right" : "arrow.down.right"
             )
-            .font(.system(size: 10.5, weight: .bold))
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2.5)
+            .font(.system(size: 11, weight: .bold))
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
             .background((signal.isBuy ? Color.green : Color.red).opacity(0.15), in: Capsule())
             .foregroundStyle(signal.isBuy ? .green : .red)
 
@@ -3989,29 +4191,20 @@ private struct NativeChartsView: View {
                     classification.family == "CHoCH" ? "OTE CHoCH" :
                     (classification.nameFa ?? classification.name)
                 Text(strategyText)
-                    .font(.system(size: 10, weight: .semibold))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2.5)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
                     .background(Color.accentColor.opacity(0.12), in: Capsule())
                     .foregroundStyle(Color.accentColor)
                     .environment(\.layoutDirection, .leftToRight)
             } else {
                 Text(signal.label)
-                    .font(.system(size: 10, weight: .semibold))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2.5)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
                     .background(Color.accentColor.opacity(0.12), in: Capsule())
                     .foregroundStyle(Color.accentColor)
                     .environment(\.layoutDirection, .leftToRight)
-            }
-
-            if let grade = signal.grade {
-                Text("رتبه \(grade)")
-                    .font(.system(size: 10, weight: .bold))
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 2.5)
-                    .background(Color.blue.opacity(0.12), in: Capsule())
-                    .foregroundStyle(.blue)
             }
 
             Spacer(minLength: 4)
@@ -4032,7 +4225,7 @@ private struct NativeChartsView: View {
         let canReject = isDecisionReady || isAnalysisFailed || vm.chartURL(for: signal) == nil
         let isConfirmDisabled = !isDecisionReady || isPreparingTrade || vm.isSubmitting || decision == "reject" || vm.hasConfirmation(for: signal) || !tradeStore.canRegister(signalID: signal.id)
 
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 10) {
             if let confirmError {
                 Text(confirmError)
                     .font(.caption)
@@ -4046,7 +4239,7 @@ private struct NativeChartsView: View {
                 } label: {
                     let confirmLabel = decision == "confirm"
                         ? "قبلاً تأیید شده"
-                        : (decision == "reject" ? "قبلاً رد شده" : "تأیید و تلگرام")
+                        : (decision == "reject" ? "قبلاً رد شده" : "تأیید معامله")
                     Label(confirmLabel, systemImage: "checkmark.circle.fill")
                         .font(.subheadline.bold())
                         .frame(maxWidth: .infinity, minHeight: 40)
@@ -4074,32 +4267,56 @@ private struct NativeChartsView: View {
             }
 
             if decision == "confirm" {
-                HStack(spacing: 8) {
-                    Button {
-                        Task { await vm.resendToTelegram(for: signal) }
-                    } label: {
-                        Label("ارسال مجدد تلگرام", systemImage: "paperplane.fill")
-                            .font(.caption.weight(.semibold))
-                            .frame(maxWidth: .infinity, minHeight: 34)
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(.blue)
-                    .disabled(vm.isSubmitting || !isDecisionReady)
-
-                    Button(role: .destructive) {
-                        showCancelConfirmation = true
-                    } label: {
-                        Label("لغو تأیید", systemImage: "arrow.uturn.backward.circle")
-                            .font(.caption.weight(.semibold))
-                            .frame(maxWidth: .infinity, minHeight: 34)
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(isCancellingConfirmation || isPreparingTrade || vm.isSubmitting || tradeStore.lastServerSync == nil)
+                Button(role: .destructive) {
+                    showCancelConfirmation = true
+                } label: {
+                    Label("لغو تأیید", systemImage: "arrow.uturn.backward.circle")
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity, minHeight: 34)
                 }
+                .buttonStyle(.bordered)
+                .disabled(isCancellingConfirmation || isPreparingTrade || vm.isSubmitting || tradeStore.lastServerSync == nil)
             }
 
-            if showAlignmentLayers, let confluence = signal.confluence {
-                WitnessCompactBar(confluence: confluence)
+            // Compact high-signal levels summary (Entry / SL / TP / R:R)
+            if let trade {
+                VStack(alignment: .leading, spacing: 6) {
+                    detailInfoRow("نقطه ورود", PriceFormatterHelper.format(trade.entryPrice, reference: trade.priceReference), monospaced: true)
+                    detailInfoRow("حد ضرر (SL)", PriceFormatterHelper.format(trade.stopLoss, reference: trade.priceReference), valueColor: ChartPalette.down, monospaced: true)
+                    detailInfoRow("تارگت (TP)", PriceFormatterHelper.format(trade.takeProfit, reference: trade.priceReference), valueColor: ChartPalette.up, monospaced: true)
+                    detailInfoRow("R:R", "1 : \(trade.rrRatio.formatted(.number.precision(.fractionLength(0...2))))", monospaced: true)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+            } else if let levels {
+                VStack(alignment: .leading, spacing: 6) {
+                    if customRRRatioBySignalID[signal.id] != nil {
+                        HStack {
+                            Text("تارگت سفارشی (کشیده شده روی چارت)")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("بازنشانی TP") {
+                                customRRRatioBySignalID.removeValue(forKey: signal.id)
+                            }
+                            .font(.caption2.bold())
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                    }
+                    detailInfoRow("نقطه ورود", PriceFormatterHelper.format(levels.entry, reference: signal.priceFormatted), monospaced: true)
+                    detailInfoRow("حد ضرر (SL)", PriceFormatterHelper.format(levels.stop, reference: signal.priceFormatted), valueColor: ChartPalette.down, monospaced: true)
+                    detailInfoRow("تارگت (TP)", PriceFormatterHelper.format(levels.target, reference: signal.priceFormatted), valueColor: ChartPalette.up, monospaced: true)
+                    detailInfoRow("R:R", "1 : \(levels.ratio.formatted(.number.precision(.fractionLength(0...2))))", monospaced: true)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+            } else if case .failure(let error) = previewPlan {
+                Text(error.localizedDescription)
+                    .font(.caption2)
+                    .foregroundStyle(.red)
             }
 
             // Secondary Signal Navigation & Full Sheet Actions
@@ -4144,109 +4361,6 @@ private struct NativeChartsView: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
-
-            if CryptoWeekendReminder.isWeekend(),
-               (signal.category == "crypto" || signal.category == "crypto_btc" ||
-                (signal.category == nil && (signal.symbol.uppercased().hasSuffix("USDT") || signal.ticker.uppercased().hasSuffix("/BTC")))) {
-                CryptoWeekendReminder()
-            }
-
-            if ["BTCUSDT", "BTCUSD", "BTCUSDC"].contains(signal.symbol.uppercased()) {
-                Label {
-                    Text("دامیننس تتر (USDT.D) را هم بررسی کن؛ معمولاً خلاف جهت بیت‌کوین است.")
-                } icon: {
-                    Image(systemName: "bell.badge")
-                }
-                .font(.caption2)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
-            }
-
-            // Collapsible full specifications so the screen stays concise and clean.
-            DisclosureGroup(isExpanded: $showFullSignalDetails) {
-                VStack(alignment: .leading, spacing: 6) {
-                    if let relative = signal.relativeArrivalText {
-                        detailInfoRow("زمان سپری‌شده", relative)
-                    }
-                    if let priceStr = signal.displayPriceText {
-                        detailInfoRow("قیمت لحظهٔ سیگنال", priceStr, monospaced: true)
-                    }
-                    if let dateText = signal.arrivalDateText {
-                        detailInfoRow("زمان تشخیص", dateText)
-                    }
-                    if let f618 = signal.fib618, let f786 = signal.fib786 {
-                        let lowText = PriceFormatterHelper.format(min(f618, f786), reference: signal.priceFormatted)
-                        let highText = PriceFormatterHelper.format(max(f618, f786), reference: signal.priceFormatted)
-                        detailInfoRow("ناحیه OTE", "\(lowText) – \(highText)", monospaced: true)
-                    }
-                    if let pct = signal.retracementPct {
-                        detailInfoRow("درصد اصلاح", "\(Int(pct.rounded()))٪")
-                    }
-                    if let touchLabel = signal.touchLevelLabel, !touchLabel.isEmpty {
-                        detailInfoRow("سطح برخورد", touchLabel)
-                    }
-                    if let imp = signal.impulsePower, let pb = signal.pullbackPower {
-                        let ratioText = signal.powerRatio.map { String(format: " (%.2fx)", $0) } ?? ""
-                        detailInfoRow("قدرت ایمپالس / اصلاح", String(format: "%.1f > %.1f%@", imp, pb, ratioText))
-                    }
-                    if let score = signal.score {
-                        detailInfoRow("امتیاز", "\(score)")
-                    }
-                    if let trade {
-                        Divider().padding(.vertical, 2)
-                        detailInfoRow("پیوت مبدأ", PriceFormatterHelper.format(trade.originPivotPrice, reference: trade.priceReference), monospaced: true)
-                        detailInfoRow("نقطه ورود", PriceFormatterHelper.format(trade.entryPrice, reference: trade.priceReference), monospaced: true)
-                        detailInfoRow("حد ضرر", PriceFormatterHelper.format(trade.stopLoss, reference: trade.priceReference), valueColor: ChartPalette.down, monospaced: true)
-                        detailInfoRow("تارگت", PriceFormatterHelper.format(trade.takeProfit, reference: trade.priceReference), valueColor: ChartPalette.up, monospaced: true)
-                        detailInfoRow("R:R", "1 : \(trade.rrRatio.formatted(.number.precision(.fractionLength(0...2))))", monospaced: true)
-                        if trade.serverStatus == "unresolved" {
-                            Text(trade.unresolvedExplanation)
-                                .font(.caption2)
-                                .foregroundStyle(.orange)
-                        }
-                    } else if case .success(let plan) = previewPlan {
-                        Divider().padding(.vertical, 2)
-                        detailInfoRow("پیوت مبدأ", PriceFormatterHelper.format(plan.originPivotPrice, reference: signal.priceFormatted), monospaced: true)
-                        detailInfoRow("ریسک / سود", "−\(plan.riskPercent.formatted(.number.precision(.fractionLength(2...2))))٪ / +\(plan.rewardPercent.formatted(.number.precision(.fractionLength(2...2))))٪", monospaced: true)
-                        detailInfoRow("R:R", "1 : \(plan.rrRatio.formatted(.number.precision(.fractionLength(0...2))))", monospaced: true)
-                    } else if case .failure(let error) = previewPlan {
-                        Text(error.localizedDescription)
-                            .font(.caption2)
-                            .foregroundStyle(.red)
-                    }
-                    if let reason = signal.signalReason?.summary, !reason.isEmpty {
-                        detailInfoRow("توضیح ساختار", reason)
-                    }
-                    if let marketSummary = signal.confluence?.marketSummaryFa, !marketSummary.isEmpty {
-                        detailInfoRow("همسویی بازار", marketSummary)
-                    }
-                    if let noteFa = signal.confluence?.noteFa, !noteFa.isEmpty {
-                        detailInfoRow("گزارش جفت", noteFa)
-                    }
-                }
-                .padding(.top, 6)
-            } label: {
-                HStack(spacing: 6) {
-                    Text("مشخصات کامل سیگنال")
-                        .font(.caption.bold())
-                        .foregroundStyle(.primary)
-                    if let pct = signal.retracementPct {
-                        Text("اصلاح \(Int(pct.rounded()))٪")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    if let relative = signal.relativeArrivalText {
-                        Text("· \(relative)")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 9)
-            .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
         }
     }
 
@@ -4288,7 +4402,7 @@ private struct NativeChartsView: View {
             let freshPlan = try TradePlan.make(
                 signal: signal,
                 entry: price,
-                ratio: rrRatio,
+                ratio: effectiveRRRatio(for: signal),
                 waveBuffer: waveBuffer,
                 priceBuffer: priceBuffer
             )
@@ -4350,6 +4464,7 @@ private struct ChartSymbolPickerSheet: View {
 
     private var searchPrompt: String {
         switch selectedCategory {
+        case .all: return "جست‌وجوی تمام نمادها (کریپتو، طلا، فارکس، بورس)"
         case .crypto: return "جست‌وجوی کریپتو (مثلاً BTC، DOGEBTC، USDT.D)"
         case .forex: return "جست‌وجوی فارکس، طلا و سهام (مثلاً XAUUSD، AAPL)"
         case .iranStocks: return "جست‌وجوی نماد بورس ایران (مثلاً فولاد، فارس)"
@@ -4364,6 +4479,15 @@ private struct ChartSymbolPickerSheet: View {
 
     private var groupedSections: [(title: String, entries: [ChartSymbolEntry])] {
         switch selectedCategory {
+        case .all:
+            return [
+                ("جفت‌های دلاری (USDT)", filtered(ChartSymbolCatalog.cryptoUSDTSymbols)),
+                ("فارکس، طلا و کالاها", filtered(ChartSymbolCatalog.forexSymbols)),
+                ("سهام و شاخص‌های جهانی", filtered(ChartSymbolCatalog.usStockSymbols)),
+                ("سهام بورس ایران (روزانه 1D)", filtered(ChartSymbolCatalog.iranStockSymbols)),
+                ("شاخص‌های کریپتو", filtered(ChartSymbolCatalog.indexSymbols)),
+                ("جفت‌های بیت‌کوینی (BTC)", filtered(ChartSymbolCatalog.cryptoBTCSymbols))
+            ].filter { !$0.entries.isEmpty }
         case .crypto:
             return [
                 ("جفت‌های دلاری (USDT)", filtered(ChartSymbolCatalog.cryptoUSDTSymbols)),
@@ -4394,7 +4518,7 @@ private struct ChartSymbolPickerSheet: View {
             guard valid else { return nil }
         }
         if ChartSymbolCatalog.entry(for: cleaned) != nil { return nil }
-        let targetCategory: ChartMarketCategory = isPersian ? .iranStocks : (selectedCategory == .iranStocks ? ChartSymbolCatalog.category(for: cleaned) : selectedCategory)
+        let targetCategory: ChartMarketCategory = isPersian ? .iranStocks : ((selectedCategory == .iranStocks || selectedCategory == .all) ? ChartSymbolCatalog.category(for: cleaned) : selectedCategory)
         return ChartSymbolEntry(
             id: cleaned,
             ticker: ChartSymbolCatalog.displayTicker(for: cleaned),

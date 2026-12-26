@@ -129,14 +129,182 @@ struct ConfirmedTrade: Identifiable, Codable, Equatable {
     var serverUpdatedAt: Int64? = nil
 }
 
+struct JournalStatistics: Equatable {
+    let totalCount: Int
+    let openCount: Int
+    let targetCount: Int
+    let stopCount: Int
+    let reviewCount: Int
+    let resolvedCount: Int
+    let winRateText: String
+    let totalR: Double
+    let totalRText: String
+    let profitFactorText: String
+    let maxDrawdown: Double
+    let maxDrawdownText: String
+    let expectancyText: String
+    let equityPoints: [Double]
+    let bestSymbolLabel: String?
+    let worstSymbolLabel: String?
+    let bosCount: Int
+    let bosWinRate: Int
+    let bosNetR: Double
+    let bosValueText: String
+    let chochCount: Int
+    let chochWinRate: Int
+    let chochNetR: Double
+    let chochValueText: String
+
+    private static let oneDecimalStyle = FloatingPointFormatStyle<Double>.number.precision(.fractionLength(1))
+    private static let twoDecimalStyle = FloatingPointFormatStyle<Double>.number.precision(.fractionLength(2))
+    private static let percentOneDecimalStyle = FloatingPointFormatStyle<Double>.Percent.percent.precision(.fractionLength(1))
+
+    static let empty = compute(from: [])
+
+    static func compute(from trades: [ConfirmedTrade]) -> JournalStatistics {
+        var openCount = 0
+        var targetCount = 0
+        var stopCount = 0
+        var reviewCount = 0
+        var grossWinR = 0.0
+        var resolvedTrades: [ConfirmedTrade] = []
+        resolvedTrades.reserveCapacity(trades.count)
+
+        for trade in trades {
+            if trade.serverStatus == "unresolved" {
+                reviewCount += 1
+            } else {
+                switch trade.status {
+                case .open:
+                    openCount += 1
+                case .target:
+                    targetCount += 1
+                    grossWinR += trade.rrRatio
+                    resolvedTrades.append(trade)
+                case .stop:
+                    stopCount += 1
+                    resolvedTrades.append(trade)
+                }
+            }
+        }
+
+        let resolvedCount = targetCount + stopCount
+        let winRateText = resolvedCount == 0
+            ? "—"
+            : (Double(targetCount) / Double(resolvedCount)).formatted(percentOneDecimalStyle)
+        let grossLossR = Double(stopCount)
+        let totalR = grossWinR - grossLossR
+        let totalRText = (totalR > 0 ? "+" : "") + totalR.formatted(twoDecimalStyle)
+
+        let profitFactorText: String
+        if resolvedCount == 0 {
+            profitFactorText = "—"
+        } else if grossLossR == 0 {
+            profitFactorText = grossWinR > 0 ? "∞" : "—"
+        } else {
+            profitFactorText = (grossWinR / grossLossR).formatted(twoDecimalStyle)
+        }
+
+        let resolvedChronological = resolvedTrades.sorted {
+            ($0.serverCandleAt ?? $0.confirmedAt) < ($1.serverCandleAt ?? $1.confirmedAt)
+        }
+
+        var equity = 0.0
+        var peak = 0.0
+        var maxDrawdown = 0.0
+        var equityPoints: [Double] = [0.0]
+        equityPoints.reserveCapacity(resolvedChronological.count + 1)
+        var rBySymbol: [String: Double] = [:]
+        var bosCount = 0, bosWins = 0, bosNetR = 0.0
+        var chochCount = 0, chochWins = 0, chochNetR = 0.0
+
+        for trade in resolvedChronological {
+            let isTarget = trade.status == .target
+            let delta = isTarget ? trade.rrRatio : -1.0
+            equity += delta
+            peak = max(peak, equity)
+            maxDrawdown = max(maxDrawdown, peak - equity)
+            equityPoints.append(equity)
+            rBySymbol[trade.ticker, default: 0] += delta
+
+            if trade.label.localizedCaseInsensitiveContains("BOS") {
+                bosCount += 1
+                if isTarget { bosWins += 1 }
+                bosNetR += delta
+            }
+            if trade.label.localizedCaseInsensitiveContains("CHoCH") {
+                chochCount += 1
+                if isTarget { chochWins += 1 }
+                chochNetR += delta
+            }
+        }
+
+        let maxDrawdownText = maxDrawdown > 0 ? "−\(maxDrawdown.formatted(twoDecimalStyle))R" : "0.00R"
+        let expectancyText: String
+        if resolvedCount > 0 {
+            let exp = totalR / Double(resolvedCount)
+            expectancyText = "\(exp >= 0 ? "+" : "")\(exp.formatted(twoDecimalStyle))R"
+        } else {
+            expectancyText = "—"
+        }
+
+        let bestSymbol = rBySymbol.max(by: { $0.value < $1.value })
+        let worstSymbol = rBySymbol.min(by: { $0.value < $1.value })
+        let bestSymbolLabel = (bestSymbol.flatMap { $0.value > 0 ? "\($0.key) +\($0.value.formatted(oneDecimalStyle))R" : nil })
+        let worstSymbolLabel = (worstSymbol.flatMap { $0.value < 0 ? "\($0.key) \($0.value.formatted(oneDecimalStyle))R" : nil })
+
+        let bosWinRate = bosCount > 0 ? Int((Double(bosWins) / Double(bosCount) * 100).rounded()) : 0
+        let bosValueText = "\(bosWinRate)٪ | \(bosNetR >= 0 ? "+" : "")\(bosNetR.formatted(oneDecimalStyle))R"
+        let chochWinRate = chochCount > 0 ? Int((Double(chochWins) / Double(chochCount) * 100).rounded()) : 0
+        let chochValueText = "\(chochWinRate)٪ | \(chochNetR >= 0 ? "+" : "")\(chochNetR.formatted(oneDecimalStyle))R"
+
+        return JournalStatistics(
+            totalCount: trades.count,
+            openCount: openCount,
+            targetCount: targetCount,
+            stopCount: stopCount,
+            reviewCount: reviewCount,
+            resolvedCount: resolvedCount,
+            winRateText: winRateText,
+            totalR: totalR,
+            totalRText: totalRText,
+            profitFactorText: profitFactorText,
+            maxDrawdown: maxDrawdown,
+            maxDrawdownText: maxDrawdownText,
+            expectancyText: expectancyText,
+            equityPoints: equityPoints,
+            bestSymbolLabel: bestSymbolLabel,
+            worstSymbolLabel: worstSymbolLabel,
+            bosCount: bosCount,
+            bosWinRate: bosWinRate,
+            bosNetR: bosNetR,
+            bosValueText: bosValueText,
+            chochCount: chochCount,
+            chochWinRate: chochWinRate,
+            chochNetR: chochNetR,
+            chochValueText: chochValueText
+        )
+    }
+}
+
 @MainActor
 final class TradeStore: ObservableObject {
     @Published private(set) var trades: [ConfirmedTrade] = [] {
-        didSet { tradeIDSet = Set(trades.map(\.signalId)) }
+        didSet {
+            tradeIDSet = Set(trades.map(\.signalId))
+            cachedSortedAllTrades = trades.sorted { lhs, rhs in
+                if lhs.confirmedAt != rhs.confirmedAt { return lhs.confirmedAt > rhs.confirmedAt }
+                return lhs.signalId < rhs.signalId
+            }
+            cachedStatistics = JournalStatistics.compute(from: trades)
+        }
     }
     @Published private(set) var serverSyncError: String?
     @Published private(set) var lastServerSync: Date?
-    private var tradeIDSet: Set<String> = []
+    @Published private(set) var isResetting = false
+    private(set) var tradeIDSet: Set<String> = []
+    private(set) var cachedSortedAllTrades: [ConfirmedTrade] = []
+    private(set) var cachedStatistics: JournalStatistics = .empty
     private var journalRevision = 0
     private var inFlightRefreshTask: Task<Bool, Never>?
     private var manualResolutions: [String: ManualTradeResolution] = [:]
@@ -144,13 +312,13 @@ final class TradeStore: ObservableObject {
 
     init() {
         if let data = UserDefaults.standard.data(forKey: Self.manualResolutionsKey),
-           let decoded = try? JSONDecoder().decode([String: ManualTradeResolution].self, from: data) {
+           let decoded = try? AppMainCoders.decoder.decode([String: ManualTradeResolution].self, from: data) {
             manualResolutions = decoded
         }
     }
 
     private func persistManualResolutions() {
-        if let data = try? JSONEncoder().encode(manualResolutions) {
+        if let data = try? AppMainCoders.encoder.encode(manualResolutions) {
             UserDefaults.standard.set(data, forKey: Self.manualResolutionsKey)
         }
     }
@@ -262,6 +430,82 @@ final class TradeStore: ObservableObject {
         }
     }
 
+    func resetAll(onTradeDeleted: (String) async -> String?) async -> String? {
+        guard !isResetting else { return nil }
+        isResetting = true
+        defer { isResetting = false }
+
+        journalRevision += 1
+        let snapshot = trades
+        var deletedIDs: [String] = []
+        var firstError: String?
+
+        if !snapshot.isEmpty {
+            let token: String
+            do {
+                token = try accessToken()
+            } catch {
+                serverSyncError = error.localizedDescription
+                return error.localizedDescription
+            }
+
+            let chunkSize = 4
+            var idx = 0
+            while idx < snapshot.count {
+                let chunk = Array(snapshot[idx..<min(idx + chunkSize, snapshot.count)])
+                idx += chunkSize
+                let results = await withTaskGroup(of: (String, String?).self) { group in
+                    for trade in chunk {
+                        group.addTask {
+                            do {
+                                try await ForwardServerClient.delete(signalID: trade.signalId, token: token)
+                                return (trade.signalId, nil)
+                            } catch {
+                                return (trade.signalId, error.localizedDescription)
+                            }
+                        }
+                    }
+                    var items: [(String, String?)] = []
+                    for await res in group { items.append(res) }
+                    return items
+                }
+                for (sigID, err) in results {
+                    if let err {
+                        if firstError == nil { firstError = err }
+                    } else {
+                        deletedIDs.append(sigID)
+                    }
+                }
+            }
+        }
+
+        let deletedSet = Set(deletedIDs)
+        if deletedIDs.count == snapshot.count {
+            manualResolutions.removeAll()
+        } else {
+            for sigID in deletedIDs {
+                manualResolutions.removeValue(forKey: sigID)
+            }
+        }
+        persistManualResolutions()
+        trades.removeAll { deletedSet.contains($0.signalId) }
+        journalRevision += 1
+
+        var signalResetWarning: String?
+        for sigID in deletedIDs {
+            if let warn = await onTradeDeleted(sigID), signalResetWarning == nil {
+                signalResetWarning = warn
+            }
+        }
+
+        if deletedIDs.count == snapshot.count {
+            serverSyncError = nil
+        } else if let firstError {
+            serverSyncError = firstError
+        }
+        return firstError ?? signalResetWarning
+    }
+
     func monitor() async {
         if (try? ForwardCredentials.read(for: ForwardServerAddress.cloud)) == nil {
             serverSyncError = ForwardCredentials.ConnectionError.missingToken.localizedDescription
@@ -294,9 +538,16 @@ final class TradeStore: ObservableObject {
                     guard seen.insert(record.signalId).inserted else { throw ForwardServerClient.ServerError.invalidResponse }
                     return try self.displayTrade(record)
                 }.sorted { $0.confirmedAt > $1.confirmedAt }
-                if self.trades != updated { self.trades = updated }
-                self.lastServerSync = Date()
-                self.serverSyncError = nil
+                let didChange = self.trades != updated
+                if didChange { self.trades = updated }
+                let now = Date()
+                let minuteChanged = self.lastServerSync.map {
+                    Int($0.timeIntervalSince1970 / 60) != Int(now.timeIntervalSince1970 / 60)
+                } ?? true
+                if didChange || minuteChanged {
+                    self.lastServerSync = now
+                }
+                if self.serverSyncError != nil { self.serverSyncError = nil }
                 return true
             } catch {
                 if !Task.isCancelled { self.serverSyncError = error.localizedDescription }
@@ -565,9 +816,14 @@ struct TradesJournalView: View {
     @State private var deleteError: String?
     @State private var navPath: [JournalRoute] = []
     @State private var showSettings = false
+    @State private var showResetConfirm = false
+    @State private var resetError: String?
+
+    private static let rrRatioStyle = FloatingPointFormatStyle<Double>.number.precision(.fractionLength(0...2))
+    private static let rDeltaStyle = FloatingPointFormatStyle<Double>.number.precision(.fractionLength(2))
 
     var body: some View {
-        let sortedTrades = JournalFilter.all.trades(in: store.trades)
+        let sortedTrades = store.cachedSortedAllTrades
         NavigationStack(path: $navPath) {
             List {
                 if let error = store.serverSyncError {
@@ -655,7 +911,20 @@ struct TradesJournalView: View {
                     }
                     .accessibilityLabel("قوانین معامله")
                 }
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        showResetConfirm = true
+                    } label: {
+                        if store.isResetting {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Image(systemName: "arrow.counterclockwise")
+                        }
+                    }
+                    .disabled((store.trades.isEmpty && lbankStore.recordsBySignalID.isEmpty) || store.isResetting)
+                    .accessibilityLabel("ریست فوروارد تست")
+
                     Button("خروجی CSV", systemImage: "square.and.arrow.up") {
                         Task {
                             isExporting = true
@@ -687,6 +956,26 @@ struct TradesJournalView: View {
                           contentType: .commaSeparatedText, defaultFilename: "Structura-Forward") { result in
                 if case .failure(let error) = result { exportError = error.localizedDescription }
             }
+            .confirmationDialog("ریست فوروارد تست؟", isPresented: $showResetConfirm, titleVisibility: .visible) {
+                if !store.trades.isEmpty {
+                    Button("صفر کردن معاملات فوروارد تست", role: .destructive) {
+                        Task {
+                            resetError = await store.resetAll(onTradeDeleted: onTradeDeleted)
+                        }
+                    }
+                }
+                if !lbankStore.recordsBySignalID.isEmpty {
+                    Button("ریست کامل (فوروارد تست + سوابق LBank)", role: .destructive) {
+                        Task {
+                            resetError = await store.resetAll(onTradeDeleted: onTradeDeleted)
+                            lbankStore.clearAllRecords()
+                        }
+                    }
+                }
+                Button("انصراف", role: .cancel) {}
+            } message: {
+                Text("تمام معاملات ثبت‌شده از ژورنال سرور حذف و سیگنال‌های مرتبط به حالت انتظار برگردانده می‌شوند.")
+            }
             .confirmationDialog("حذف معامله از فوروارد تست؟", isPresented: Binding(
                 get: { tradeToDelete != nil },
                 set: { if !$0 { tradeToDelete = nil } }
@@ -705,7 +994,15 @@ struct TradesJournalView: View {
                 }
                 Button("انصراف", role: .cancel) { tradeToDelete = nil }
             } message: {
-                Text("معامله از ژورنال حذف و وضعیت سیگنال به انتظار برگردانده می‌شود؛ پیام تلگرام حذف نمی‌شود.")
+                Text("معامله از ژورنال حذف و وضعیت سیگنال به انتظار برگردانده می‌شود.")
+            }
+            .alert("خطا در ریست فوروارد تست", isPresented: Binding(
+                get: { resetError != nil },
+                set: { if !$0 { resetError = nil } }
+            )) {
+                Button("باشه") { resetError = nil }
+            } message: {
+                Text(resetError ?? "")
             }
             .alert("وضعیت حذف معامله", isPresented: Binding(
                 get: { deleteError != nil },
@@ -750,72 +1047,11 @@ struct TradesJournalView: View {
     }
 
     private var statisticsCard: some View {
-        var openCount = 0
-        var targetTrades: [ConfirmedTrade] = []
-        var stopCount = 0
-        var reviewCount = 0
-        for trade in store.trades {
-            if trade.serverStatus == "unresolved" {
-                reviewCount += 1
-            } else {
-                switch trade.status {
-                case .open: openCount += 1
-                case .target: targetTrades.append(trade)
-                case .stop: stopCount += 1
-                }
-            }
-        }
-        let resolvedCount = targetTrades.count + stopCount
-        let winRate = resolvedCount == 0 ? "—" : (Double(targetTrades.count) / Double(resolvedCount)).formatted(.percent.precision(.fractionLength(1)))
-        let grossWinR = targetTrades.reduce(0.0) { $0 + $1.rrRatio }
-        let grossLossR = Double(stopCount)
-        let totalR = grossWinR - grossLossR
-        let profitFactorText: String = {
-            guard resolvedCount > 0 else { return "—" }
-            if grossLossR == 0 { return grossWinR > 0 ? "∞" : "—" }
-            return (grossWinR / grossLossR).formatted(.number.precision(.fractionLength(2)))
-        }()
-        let resolvedChronological = store.trades
-            .filter { $0.serverStatus != "unresolved" && ($0.status == .target || $0.status == .stop) }
-            .sorted { ($0.serverCandleAt ?? $0.confirmedAt) < ($1.serverCandleAt ?? $1.confirmedAt) }
-        var equity = 0.0
-        var peak = 0.0
-        var maxDrawdown = 0.0
-        var equityPoints: [Double] = [0.0]
-        var rBySymbol: [String: Double] = [:]
-        for trade in resolvedChronological {
-            let delta = trade.status == .target ? trade.rrRatio : -1.0
-            equity += delta
-            peak = max(peak, equity)
-            maxDrawdown = max(maxDrawdown, peak - equity)
-            equityPoints.append(equity)
-            rBySymbol[trade.ticker, default: 0] += delta
-        }
-        let expectancyText: String = {
-            guard resolvedCount > 0 else { return "—" }
-            let exp = totalR / Double(resolvedCount)
-            return "\(exp >= 0 ? "+" : "")\(exp.formatted(.number.precision(.fractionLength(2))))R"
-        }()
-        let bestSymbol = rBySymbol.max(by: { $0.value < $1.value })
-        let worstSymbol = rBySymbol.min(by: { $0.value < $1.value })
-        func strategyMetrics(matching token: String) -> (count: Int, wins: Int, netR: Double) {
-            var count = 0
-            var wins = 0
-            var netR = 0.0
-            for trade in resolvedChronological where trade.label.localizedCaseInsensitiveContains(token) {
-                count += 1
-                if trade.status == .target {
-                    wins += 1
-                    netR += trade.rrRatio
-                } else {
-                    netR -= 1.0
-                }
-            }
-            return (count, wins, netR)
-        }
-        let bosStats = strategyMetrics(matching: "BOS")
-        let chochStats = strategyMetrics(matching: "CHoCH")
-        let rColor: Color = totalR > 0 ? ChartPalette.up : (totalR < 0 ? ChartPalette.down : .primary)
+        let stats = store.cachedStatistics
+        let rColor: Color = stats.totalR > 0 ? ChartPalette.up : (stats.totalR < 0 ? ChartPalette.down : .primary)
+        let submittedIDs = Set(lbankStore.recordsBySignalID.values.lazy.filter { $0.status == "submitted" }.map(\.signalId))
+        let lbankCount = submittedIDs.intersection(store.tradeIDSet).count
+        let telegramOnlyCount = max(0, stats.totalCount - lbankCount)
 
         return VStack(spacing: 10) {
             HStack(spacing: 10) {
@@ -826,11 +1062,11 @@ struct TradesJournalView: View {
                         Text("وین‌ریت")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        Text(winRate)
+                        Text(stats.winRateText)
                             .font(.title2.bold().monospacedDigit())
                             .foregroundStyle(.primary)
                             .environment(\.layoutDirection, .leftToRight)
-                        Text("\(resolvedCount.formatted()) بسته")
+                        Text("\(stats.resolvedCount.formatted()) بسته")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -848,7 +1084,7 @@ struct TradesJournalView: View {
                         Text("مجموع R")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        Text((totalR > 0 ? "+" : "") + totalR.formatted(.number.precision(.fractionLength(2))))
+                        Text(stats.totalRText)
                             .font(.title2.bold().monospacedDigit())
                             .foregroundStyle(rColor)
                             .environment(\.layoutDirection, .leftToRight)
@@ -865,52 +1101,48 @@ struct TradesJournalView: View {
             }
 
             HStack(spacing: 8) {
-                filterChip("کل", value: store.trades.count.formatted(), tint: .primary, filter: .all)
-                filterChip("باز", value: openCount.formatted(), tint: .blue, filter: .open)
-                filterChip("سود", value: targetTrades.count.formatted(), tint: ChartPalette.up, filter: .target)
-                filterChip("ضرر", value: stopCount.formatted(), tint: ChartPalette.down, filter: .stop)
+                filterChip("کل", value: stats.totalCount.formatted(), tint: .primary, filter: .all)
+                filterChip("باز", value: stats.openCount.formatted(), tint: .blue, filter: .open)
+                filterChip("سود", value: stats.targetCount.formatted(), tint: ChartPalette.up, filter: .target)
+                filterChip("ضرر", value: stats.stopCount.formatted(), tint: ChartPalette.down, filter: .stop)
             }
 
-            let lbankCount = store.trades.filter { lbankStore.submittedRecord(for: $0.signalId) != nil }.count
-            let telegramOnlyCount = max(0, store.trades.count - lbankCount)
             HStack(spacing: 8) {
                 filterChip("معامله LBank", value: lbankCount.formatted(), tint: .indigo, filter: .lbankOnly)
-                filterChip("فقط تأیید تلگرام", value: telegramOnlyCount.formatted(), tint: .secondary, filter: .telegramOnly)
+                filterChip("تأیید دستی (بدون LBank)", value: telegramOnlyCount.formatted(), tint: .secondary, filter: .telegramOnly)
             }
 
-            if resolvedCount > 0 {
-                if equityPoints.count >= 3 {
-                    equityCurveCard(points: equityPoints, totalR: totalR)
+            if stats.resolvedCount > 0 {
+                if stats.equityPoints.count >= 3 {
+                    equityCurveCard(points: stats.equityPoints, totalR: stats.totalR)
                 }
                 let columns = [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)]
                 LazyVGrid(columns: columns, spacing: 8) {
-                    metricPill("ضریب سود (PF)", value: profitFactorText, tint: .primary)
-                    metricPill("حداکثر افت (DD)", value: maxDrawdown > 0 ? "−\(maxDrawdown.formatted(.number.precision(.fractionLength(2))))R" : "0.00R", tint: maxDrawdown > 0 ? ChartPalette.down : .secondary)
-                    metricPill("امید ریاضی", value: expectancyText, tint: totalR >= 0 ? ChartPalette.up : ChartPalette.down)
-                    if let bestSymbol, bestSymbol.value > 0 {
-                        metricPill("بهترین نماد", value: "\(bestSymbol.key) +\(bestSymbol.value.formatted(.number.precision(.fractionLength(1))))R", tint: ChartPalette.up)
-                    } else if let worstSymbol, worstSymbol.value < 0 {
-                        metricPill("ضعیف‌ترین نماد", value: "\(worstSymbol.key) \(worstSymbol.value.formatted(.number.precision(.fractionLength(1))))R", tint: ChartPalette.down)
+                    metricPill("ضریب سود (PF)", value: stats.profitFactorText, tint: .primary)
+                    metricPill("حداکثر افت (DD)", value: stats.maxDrawdownText, tint: stats.maxDrawdown > 0 ? ChartPalette.down : .secondary)
+                    metricPill("امید ریاضی", value: stats.expectancyText, tint: stats.totalR >= 0 ? ChartPalette.up : ChartPalette.down)
+                    if let bestLabel = stats.bestSymbolLabel {
+                        metricPill("بهترین نماد", value: bestLabel, tint: ChartPalette.up)
+                    } else if let worstLabel = stats.worstSymbolLabel {
+                        metricPill("ضعیف‌ترین نماد", value: worstLabel, tint: ChartPalette.down)
                     }
-                    if bosStats.count > 0 {
-                        let wr = Int((Double(bosStats.wins) / Double(bosStats.count) * 100).rounded())
-                        metricPill("BOS · \(bosStats.count) معامله", value: "\(wr)٪ | \(bosStats.netR >= 0 ? "+" : "")\(bosStats.netR.formatted(.number.precision(.fractionLength(1))))R", tint: bosStats.netR >= 0 ? ChartPalette.up : ChartPalette.down)
+                    if stats.bosCount > 0 {
+                        metricPill("BOS · \(stats.bosCount) معامله", value: stats.bosValueText, tint: stats.bosNetR >= 0 ? ChartPalette.up : ChartPalette.down)
                     }
-                    if chochStats.count > 0 {
-                        let wr = Int((Double(chochStats.wins) / Double(chochStats.count) * 100).rounded())
-                        metricPill("CHoCH · \(chochStats.count) معامله", value: "\(wr)٪ | \(chochStats.netR >= 0 ? "+" : "")\(chochStats.netR.formatted(.number.precision(.fractionLength(1))))R", tint: chochStats.netR >= 0 ? ChartPalette.up : ChartPalette.down)
+                    if stats.chochCount > 0 {
+                        metricPill("CHoCH · \(stats.chochCount) معامله", value: stats.chochValueText, tint: stats.chochNetR >= 0 ? ChartPalette.up : ChartPalette.down)
                     }
                 }
             }
 
-            if reviewCount > 0 {
+            if stats.reviewCount > 0 {
                 Button {
                     navPath = [.filter(.review)]
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "exclamationmark.circle.fill")
                             .foregroundStyle(.orange)
-                        Text("\(reviewCount.formatted()) معامله نیاز به بررسی دارد")
+                        Text("\(stats.reviewCount.formatted()) معامله نیاز به بررسی دارد")
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.orange)
                         Spacer()
@@ -1151,12 +1383,12 @@ struct TradesJournalView: View {
             }
 
             HStack(spacing: 8) {
-                Text("R:R 1:\(trade.rrRatio.formatted(.number.precision(.fractionLength(0...2))))")
+                Text("R:R 1:\(trade.rrRatio.formatted(Self.rrRatioStyle))")
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
                     .environment(\.layoutDirection, .leftToRight)
                 if trade.status != .open && !isUnresolved {
-                    Text((realizedR > 0 ? "+" : "") + realizedR.formatted(.number.precision(.fractionLength(2))) + "R")
+                    Text((realizedR > 0 ? "+" : "") + realizedR.formatted(Self.rDeltaStyle) + "R")
                         .font(.caption2.weight(.bold).monospacedDigit())
                         .foregroundStyle(realizedR >= 0 ? ChartPalette.up : ChartPalette.down)
                         .environment(\.layoutDirection, .leftToRight)
@@ -1209,7 +1441,7 @@ struct TradesJournalView: View {
             case .stop: "ضررها"
             case .review: "نیاز به بررسی"
             case .lbankOnly: "معامله‌های اجراشده در LBank"
-            case .telegramOnly: "فقط تأیید تلگرام (بدون معامله LBank)"
+            case .telegramOnly: "تأیید دستی (بدون معامله LBank)"
             }
         }
 
