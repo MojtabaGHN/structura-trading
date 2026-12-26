@@ -1028,7 +1028,7 @@ nonisolated func drawSignalAnalysis(_ context: inout GraphicsContext, geometry: 
             let ring = Path(ellipseIn: CGRect(x: cx - anchorRadius, y: cy - anchorRadius, width: anchorRadius * 2, height: anchorRadius * 2))
             clipped.fill(ring, with: .color(.white))
             clipped.stroke(ring, with: .color(color), lineWidth: serverStyle ? 2 : 1.2)
-            if let label = anchor.badgeText {
+            if serverStyle, let label = anchor.badgeText {
                 let above = isOrigin ? originIsHigh : !originIsHigh
                 drawPill(&clipped, label, at: CGPoint(x: cx, y: cy + (above ? -anchorOffset : anchorOffset)), textColor: .white,
                          fill: color, border: nil, size: pillSize, compact: compact, within: plot, avoiding: &occupiedLabels)
@@ -1036,15 +1036,17 @@ nonisolated func drawSignalAnalysis(_ context: inout GraphicsContext, geometry: 
         }
     }
 
-    // Impulse / pullback power callouts, coloured by the server.
-    for callout in [geometry.powerCallouts?.impulse, geometry.powerCallouts?.pullback].compactMap({ $0 }) {
-        guard let start = x(callout.startTime), let end = x(callout.endTime) else { continue }
-        let border = analysisColor(callout.borderHex, fallback: .secondary)
-        drawPill(&clipped, callout.label,
-                 at: CGPoint(x: (start + end) / 2, y: (priceY(callout.startPrice) + priceY(callout.endPrice)) / 2),
-                 textColor: analysisColor(callout.textHex, fallback: .primary),
-                 fill: analysisColor(callout.bgHex, fallback: pillFill), border: border,
-                 size: pillSize, compact: compact, within: plot, avoiding: &occupiedLabels)
+    // Impulse / pullback power callouts: shown on full server charts; hidden on compact mobile charts to reduce clutter.
+    if serverStyle {
+        for callout in [geometry.powerCallouts?.impulse, geometry.powerCallouts?.pullback].compactMap({ $0 }) {
+            guard let start = x(callout.startTime), let end = x(callout.endTime) else { continue }
+            let border = analysisColor(callout.borderHex, fallback: .secondary)
+            drawPill(&clipped, callout.label,
+                     at: CGPoint(x: (start + end) / 2, y: (priceY(callout.startPrice) + priceY(callout.endPrice)) / 2),
+                     textColor: analysisColor(callout.textHex, fallback: .primary),
+                     fill: analysisColor(callout.bgHex, fallback: pillFill), border: border,
+                     size: pillSize, compact: compact, within: plot, avoiding: &occupiedLabels)
+        }
     }
 
     // Break labels: trigger break badge first, then supporting structural breaks.

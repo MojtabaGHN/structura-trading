@@ -2418,12 +2418,29 @@ struct CandleChartCanvas: View {
         let plotWidth = plot.width
         let plotHeight = plot.height
         guard plotWidth > 0, plotHeight > 0, point.x >= 0, point.x <= plotWidth,
-              point.y >= 0, point.y <= plotHeight else { return nil }
-        let step = plotWidth / CGFloat(layout.slots)
-        let index = Int((Double(point.x / step) - layout.pad).rounded(.down))
-        guard layout.slice.indices.contains(index) else { return nil }
+              point.y >= 0, point.y <= plotHeight,
+              layout.slice.count >= 2 else { return nil }
+        let step = plotWidth / CGFloat(max(layout.slots, 1))
+        let fractionalIndex = Double(point.x / step) - layout.pad - 0.5
+        let slice = layout.slice
+        let lastIndex = slice.count - 1
+
+        let time: Double
+        if fractionalIndex <= 0 {
+            let dt = max(slice[1].time - slice[0].time, 1)
+            time = slice[0].time + fractionalIndex * dt
+        } else if fractionalIndex >= Double(lastIndex) {
+            let dt = max(slice[lastIndex].time - slice[lastIndex - 1].time, 1)
+            time = slice[lastIndex].time + (fractionalIndex - Double(lastIndex)) * dt
+        } else {
+            let lower = Int(fractionalIndex.rounded(.down))
+            let upper = min(lower + 1, lastIndex)
+            let frac = fractionalIndex - Double(lower)
+            time = slice[lower].time + frac * (slice[upper].time - slice[lower].time)
+        }
+
         let price = layout.price(atYFraction: Double(point.y / plotHeight))
-        return DrawingAnchor(time: layout.slice[index].time, price: price)
+        return DrawingAnchor(time: time, price: price)
     }
 
     private func addAnchor(at point: CGPoint, plot: CGSize, layout: ChartLayout) {

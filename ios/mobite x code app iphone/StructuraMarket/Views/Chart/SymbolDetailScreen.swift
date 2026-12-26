@@ -48,6 +48,18 @@ struct MarketSymbolDetailScreen: View {
                         .padding(.horizontal, 16)
                         .padding(.top, 10)
                         .padding(.bottom, 10)
+                        .contentShape(Rectangle())
+                        .gesture(
+                            DragGesture(minimumDistance: 24)
+                                .onEnded { value in
+                                    guard abs(value.translation.width) > abs(value.translation.height) * 1.3,
+                                          abs(value.translation.width) > 45 else { return }
+                                    let delta = value.translation.width < 0 ? 1 : -1
+                                    if let next = adjacentSymbol(delta: delta) {
+                                        onSwitchSymbol?(next)
+                                    }
+                                }
+                        )
 
                     // Isolated observer for ChartStore so async candle loads ALWAYS repaint.
                     ChartSectionView(
@@ -104,6 +116,36 @@ struct MarketSymbolDetailScreen: View {
         .toolbar(.hidden, for: .navigationBar)
         .onAppear { vm.onAppear() }
         .onDisappear { vm.onDisappear() }
+        .overlay(alignment: .leading) {
+            Color.clear
+                .frame(width: 22)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 16)
+                        .onEnded { value in
+                            guard !isChartInteracting else { return }
+                            if abs(value.translation.width) > 55,
+                               abs(value.translation.width) > abs(value.translation.height) * 1.2 {
+                                dismiss()
+                            }
+                        }
+                )
+        }
+        .overlay(alignment: .trailing) {
+            Color.clear
+                .frame(width: 22)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 16)
+                        .onEnded { value in
+                            guard !isChartInteracting else { return }
+                            if abs(value.translation.width) > 55,
+                               abs(value.translation.width) > abs(value.translation.height) * 1.2 {
+                                dismiss()
+                            }
+                        }
+                )
+        }
         .fullScreenCover(isPresented: $isFullscreen) {
             MarketFullscreenChartScreen(symbol: vm.symbol, range: vm.range, chart: vm.chart, onRetry: { vm.retry() })
         }
@@ -112,6 +154,14 @@ struct MarketSymbolDetailScreen: View {
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }
+    }
+
+    private func adjacentSymbol(delta: Int) -> MarketSymbol? {
+        guard switcherSymbols.count > 1,
+              let idx = switcherSymbols.firstIndex(where: { $0.id == vm.symbol.id }) else { return nil }
+        let nextIdx = (idx + delta + switcherSymbols.count) % switcherSymbols.count
+        let target = switcherSymbols[nextIdx]
+        return target.id == vm.symbol.id ? nil : target
     }
 
     // MARK: Header
@@ -163,6 +213,30 @@ struct MarketSymbolDetailScreen: View {
             .environment(\.layoutDirection, vm.symbol.isIranStock ? .rightToLeft : .leftToRight)
 
             Spacer()
+
+            if switcherSymbols.count > 1 {
+                HStack(spacing: 2) {
+                    Button {
+                        if let prev = adjacentSymbol(delta: -1) { onSwitchSymbol?(prev) }
+                    } label: {
+                        Image(systemName: "chevron.up")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(MarketTheme.secondaryText)
+                            .frame(width: 28, height: 30)
+                    }
+                    .accessibilityLabel("نماد قبلی")
+
+                    Button {
+                        if let next = adjacentSymbol(delta: 1) { onSwitchSymbol?(next) }
+                    } label: {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(MarketTheme.secondaryText)
+                            .frame(width: 28, height: 30)
+                    }
+                    .accessibilityLabel("نماد بعدی")
+                }
+            }
 
             SymbolDetailAlertBellButton(symbolID: vm.symbol.id) {
                 showAlertsSheet = true

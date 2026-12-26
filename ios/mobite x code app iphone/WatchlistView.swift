@@ -421,9 +421,9 @@ private struct WatchlistLogoMark: View {
 
             switch kind {
             case .bitcoin:
-                drawBitcoinMark(context, transform: t, rotation: 0)
-            case .bitcoinCash:
                 drawBitcoinMark(context, transform: t, rotation: 14)
+            case .bitcoinCash:
+                drawBitcoinMark(context, transform: t, rotation: -14)
             case .ethereum, .ethereumClassic:
                 let top = wlPoly([(50, 6), (80, 50), (50, 62), (20, 50)])
                 let low = wlPoly([(50, 70), (78, 56), (50, 94), (22, 56)])
@@ -653,15 +653,17 @@ private func drawBitcoinMark(_ context: GraphicsContext, transform t: CGAffineTr
     var body = wlRound(31, 20, 16, 60, 5)
     body.addPath(wlRound(31, 20, 38, 28, 14))
     body.addPath(wlRound(31, 50, 44, 30, 15))
+    body.addPath(wlRound(38, 10, 7, 14, 3))
+    body.addPath(wlRound(52, 10, 7, 14, 3))
+    body.addPath(wlRound(38, 76, 7, 14, 3))
+    body.addPath(wlRound(52, 76, 7, 14, 3))
+    context.fill(body.applying(rot), with: .color(.white))
+
     var holes = wlRound(47, 28, 14, 12, 4)
     holes.addPath(wlRound(47, 58, 18, 12, 4))
-    body.addPath(holes)
-    context.fill(body.applying(rot), with: .color(.white), style: FillStyle(eoFill: true))
-    var ticks = wlRound(38, 10, 7, 14, 3)
-    ticks.addPath(wlRound(52, 10, 7, 14, 3))
-    ticks.addPath(wlRound(38, 76, 7, 14, 3))
-    ticks.addPath(wlRound(52, 76, 7, 14, 3))
-    context.fill(ticks.applying(rot), with: .color(.white))
+    var cutCtx = context
+    cutCtx.blendMode = .destinationOut
+    cutCtx.fill(holes.applying(rot), with: .color(.white))
 }
 
 // MARK: Forex Pair Logo (two overlapping vector flags)

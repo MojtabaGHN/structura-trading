@@ -40,7 +40,7 @@ struct MarketWatchlistRow: View {
 
                 VStack(alignment: .leading, spacing: 3) {
                     Text(symbol.ticker)
-                        .font(.marketText(16.5, weight: symbol.isIranStock ? .bold : .semibold))
+                        .font(.marketText(17, weight: symbol.isIranStock ? .bold : .semibold))
                         .foregroundStyle(MarketTheme.text)
                         .lineLimit(1)
                         .minimumScaleFactor(0.85)
@@ -100,7 +100,7 @@ private struct PriceCell: View {
         VStack(alignment: .trailing, spacing: 3) {
             if let quote = cell.quote {
                 Text(MarketFormat.price(quote.price, symbol: symbol))
-                    .font(.marketPrice(17, weight: .semibold))
+                    .font(.marketPrice(18.5, weight: .bold))
                     .foregroundStyle(MarketTheme.text)
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
@@ -110,17 +110,17 @@ private struct PriceCell: View {
                     Text(MarketFormat.signed(quote.change, symbol: symbol))
                     Text(MarketFormat.percent(quote.changePercent))
                 }
-                .font(.marketPrice(13, weight: .medium))
+                .font(.marketPrice(14, weight: .medium))
                 .foregroundStyle(quote.isPositive ? MarketTheme.bullish : MarketTheme.bearish)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
                 .environment(\.layoutDirection, .leftToRight)
             } else {
                 Text("—")
-                    .font(.marketPrice(17, weight: .semibold))
+                    .font(.marketPrice(18.5, weight: .bold))
                     .foregroundStyle(MarketTheme.tertiaryText)
                 Text(" ")
-                    .font(.marketPrice(13))
+                    .font(.marketPrice(14))
             }
         }
         .frame(minWidth: 112, alignment: .trailing)
