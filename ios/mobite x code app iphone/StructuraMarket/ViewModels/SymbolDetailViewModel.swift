@@ -7,7 +7,6 @@ nonisolated enum MarketDetailTab: String, CaseIterable, Identifiable {
     case overview = "Overview"
     case signals = "Signals"
     case journal = "Journal"
-    case stats = "Stats"
     var id: String { rawValue }
 
     /// Persian tab title shown in the detail screen.
@@ -16,7 +15,6 @@ nonisolated enum MarketDetailTab: String, CaseIterable, Identifiable {
         case .overview: return "نمای کلی"
         case .signals: return "سیگنال‌ها"
         case .journal: return "ژورنال"
-        case .stats: return "آمار"
         }
     }
 }

@@ -1,6 +1,21 @@
 import SwiftUI
 import UserNotifications
 
+/// Shared HTTP/2-capable REST session so AI Studio & market calls reuse TLS connections
+/// across tabs instead of opening separate connection pools per service.
+/// WebSocket providers and ephemeral auth clients keep their own isolated sessions.
+nonisolated enum AppNetwork {
+    static let session: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 25
+        config.timeoutIntervalForResource = 50
+        config.waitsForConnectivity = true
+        config.httpMaximumConnectionsPerHost = 8
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: config)
+    }()
+}
+
 final class AppNotificationDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
     private(set) static var receivesForwardPush = false
 

@@ -67,8 +67,9 @@ struct MarketSkeletonBar: View {
 /// deterministic wave of soft candle silhouettes (wick + body) that read as
 /// "chart loading" rather than a volume histogram.
 struct MarketChartSkeleton: View {
+    var priceAxisOnLeading: Bool = false
     /// Matches `MarketCandleChartView` layout so the skeleton → chart swap is seamless.
-    private let axisWidth: CGFloat = 62
+    private let axisWidth: CGFloat = 68
     private let timeAxisHeight: CGFloat = 24
 
     var body: some View {
@@ -76,29 +77,32 @@ struct MarketChartSkeleton: View {
             let size = proxy.size
             let plotW = max(size.width - axisWidth, 0)
             let plotH = max(size.height - timeAxisHeight, 0)
+            let plotMinX: CGFloat = priceAxisOnLeading ? axisWidth : 0
+            let axisDividerX: CGFloat = priceAxisOnLeading ? plotMinX : plotW
 
             Canvas { context, _ in
                 guard plotW > 12, plotH > 12 else { return }
 
-                // Horizontal gridlines + right price-axis placeholder pills.
+                // Horizontal gridlines + price-axis placeholder pills.
                 let gridRows = 5
                 var gridPath = Path()
                 for row in 0...gridRows {
                     let y = plotH * CGFloat(row) / CGFloat(gridRows)
-                    gridPath.move(to: CGPoint(x: 0, y: y))
-                    gridPath.addLine(to: CGPoint(x: plotW, y: y))
+                    gridPath.move(to: CGPoint(x: plotMinX, y: y))
+                    gridPath.addLine(to: CGPoint(x: plotMinX + plotW, y: y))
                     let pillY = min(max(y - 4, 2), plotH - 8)
-                    let pill = CGRect(x: plotW + 8, y: pillY, width: 36, height: 8)
+                    let pillX: CGFloat = priceAxisOnLeading ? 12 : (plotW + 8)
+                    let pill = CGRect(x: pillX, y: pillY, width: 42, height: 8)
                     context.fill(Path(roundedRect: pill, cornerRadius: 4), with: .color(MarketTheme.chip))
                 }
                 context.stroke(gridPath, with: .color(MarketTheme.gridLine), lineWidth: 1)
 
                 // Axis divider lines.
                 var divider = Path()
-                divider.move(to: CGPoint(x: plotW, y: 0))
-                divider.addLine(to: CGPoint(x: plotW, y: plotH))
-                divider.move(to: CGPoint(x: 0, y: plotH))
-                divider.addLine(to: CGPoint(x: plotW, y: plotH))
+                divider.move(to: CGPoint(x: axisDividerX, y: 0))
+                divider.addLine(to: CGPoint(x: axisDividerX, y: plotH))
+                divider.move(to: CGPoint(x: plotMinX, y: plotH))
+                divider.addLine(to: CGPoint(x: plotMinX + plotW, y: plotH))
                 context.stroke(divider, with: .color(MarketTheme.hairline), lineWidth: 0.75)
 
                 // Candle silhouettes with wicks, arranged along a gentle wave.
@@ -116,7 +120,7 @@ struct MarketChartSkeleton: View {
                     let centerFrac = min(max(wave, 0.20), 0.80)
                     let bodyFrac = 0.05 + abs(sin(t * 1.9 + 0.3)) * 0.09
                     let bodyHeight = max(bodyFrac * plotH, 5)
-                    let centerX = (CGFloat(i) + 0.5) * slot
+                    let centerX = plotMinX + (CGFloat(i) + 0.5) * slot
                     let centerY = plotH * (1 - CGFloat(centerFrac))
                     let wickReach = bodyHeight * (0.30 + 0.28 * abs(cos(t * 2.4)))
 
@@ -143,7 +147,7 @@ struct MarketChartSkeleton: View {
                 let timePillCount = 4
                 for i in 0..<timePillCount {
                     let progress = CGFloat(i) / CGFloat(max(timePillCount - 1, 1))
-                    let pillX = min(max(progress * (plotW - 28), 2), max(plotW - 28, 2))
+                    let pillX = plotMinX + min(max(progress * (plotW - 28), 2), max(plotW - 28, 2))
                     let pill = CGRect(x: pillX, y: plotH + 9, width: 26, height: 6)
                     context.fill(Path(roundedRect: pill, cornerRadius: 3), with: .color(MarketTheme.chip))
                 }

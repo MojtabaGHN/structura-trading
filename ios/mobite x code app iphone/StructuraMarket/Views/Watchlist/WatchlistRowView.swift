@@ -20,15 +20,15 @@ struct MarketWatchlistRow: View {
     var body: some View {
         Button(action: onTap) {
             HStack(spacing: 12) {
-                WatchlistAssetLogoView(symbolID: symbol.id, category: symbol.assetClass.catalogCategory, size: 36)
+                WatchlistAssetLogoView(symbolID: symbol.id, category: symbol.assetClass.catalogCategory, size: 40)
                     .overlay(alignment: .bottomTrailing) {
                         if hasLiveSignal {
                             Circle()
                                 .fill(MarketTheme.bullish)
-                                .frame(width: 11, height: 11)
+                                .frame(width: 12, height: 12)
                                 .overlay(
                                     Image(systemName: "bolt.fill")
-                                        .font(.system(size: 5.5, weight: .bold))
+                                        .font(.system(size: 6, weight: .bold))
                                         .foregroundStyle(.white)
                                 )
                                 .overlay(Circle().stroke(MarketTheme.canvas, lineWidth: 1.5))
@@ -36,26 +36,25 @@ struct MarketWatchlistRow: View {
                         }
                     }
 
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 3) {
                     Text(symbol.ticker)
-                        .font(.marketText(15, weight: symbol.isIranStock ? .bold : .semibold))
+                        .font(.marketText(17, weight: symbol.isIranStock ? .bold : .semibold))
                         .foregroundStyle(MarketTheme.text)
                         .lineLimit(1)
                         .minimumScaleFactor(0.85)
-                        .environment(\.layoutDirection, symbol.isIranStock ? .rightToLeft : .leftToRight)
                     Text(subtitle)
-                        .font(.marketText(12))
+                        .font(.marketText(13.5))
                         .foregroundStyle(MarketTheme.secondaryText)
                         .lineLimit(1)
-                        .environment(\.layoutDirection, symbol.isIranStock ? .rightToLeft : .leftToRight)
                 }
 
-                Spacer(minLength: 8)
+                Spacer(minLength: 10)
 
                 PriceCell(cell: cell, symbol: symbol)
             }
+            .environment(\.layoutDirection, symbol.isIranStock ? .rightToLeft : .leftToRight)
             .padding(.horizontal, 16)
-            .padding(.vertical, 9)
+            .padding(.vertical, 11)
             .contentShape(Rectangle())
         }
         .buttonStyle(WatchlistRowButtonStyle())
@@ -87,46 +86,39 @@ struct MarketWatchlistRow: View {
     }
 }
 
-/// Isolated price + sparkline + delta cell so ticks repaint only this cell.
+/// Isolated price + delta cell (TradingView-style: crisp price, signed change + percent).
 private struct PriceCell: View {
     @ObservedObject var cell: MarketDataService.SymbolQuoteCell
     let symbol: MarketSymbol
 
     var body: some View {
-        HStack(spacing: 10) {
-            if let quote = cell.quote, quote.sparkline.count >= 2 {
-                MarketSparkline(
-                    values: quote.sparkline,
-                    color: quote.isPositive ? MarketTheme.bullish : MarketTheme.bearish,
-                    lineWidth: 1.35,
-                    filled: true
-                )
-                .frame(width: 44, height: 22)
-                .accessibilityHidden(true)
-            }
+        VStack(alignment: .trailing, spacing: 3) {
+            if let quote = cell.quote {
+                Text(MarketFormat.price(quote.price, symbol: symbol))
+                    .font(.marketPrice(17, weight: .semibold))
+                    .foregroundStyle(MarketTheme.text)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                    .marketPriceFlash(token: cell.flashToken, direction: cell.lastTickDirection)
 
-            VStack(alignment: .trailing, spacing: 2) {
-                if let quote = cell.quote {
-                    Text(MarketFormat.price(quote.price, symbol: symbol))
-                        .font(.marketPrice(15, weight: .semibold))
-                        .foregroundStyle(MarketTheme.text)
-                        .lineLimit(1)
-                        .marketPriceFlash(token: cell.flashToken, direction: cell.lastTickDirection)
-
+                HStack(spacing: 5) {
+                    Text(MarketFormat.signed(quote.change, symbol: symbol))
                     Text(MarketFormat.percent(quote.changePercent))
-                        .font(.marketPrice(12, weight: .medium))
-                        .foregroundStyle(quote.isPositive ? MarketTheme.bullish : MarketTheme.bearish)
-                        .lineLimit(1)
-                } else {
-                    Text("—")
-                        .font(.marketPrice(15, weight: .semibold))
-                        .foregroundStyle(MarketTheme.tertiaryText)
-                    Text(" ")
-                        .font(.marketPrice(12))
                 }
+                .font(.marketPrice(13, weight: .medium))
+                .foregroundStyle(quote.isPositive ? MarketTheme.bullish : MarketTheme.bearish)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .environment(\.layoutDirection, .leftToRight)
+            } else {
+                Text("—")
+                    .font(.marketPrice(17, weight: .semibold))
+                    .foregroundStyle(MarketTheme.tertiaryText)
+                Text(" ")
+                    .font(.marketPrice(13))
             }
-            .frame(minWidth: 80, alignment: .trailing)
         }
+        .frame(minWidth: 112, alignment: .trailing)
     }
 }
 

@@ -391,13 +391,18 @@ struct NotifyHitResponse: Codable {
 }
 
 enum SignalFilter: String, CaseIterable, Identifiable {
-    case alerts = "اعلان‌ها"
     case pending = "در انتظار"
     case confirm = "تأیید شده"
     case reject = "رد شده"
     case all = "همه"
+    case alerts = "تلگرام"
 
     var id: String { rawValue }
+
+    /// Long, explicit name used for captions and accessibility.
+    var explanationTitle: String {
+        self == .alerts ? "اعلان‌های ارسال‌شده به تلگرام" : rawValue
+    }
 }
 
 struct ChartNavigationTarget: Equatable {
@@ -442,7 +447,7 @@ final class SignalsViewModel: ObservableObject {
     @Published var listSyncWarning: String?
     @Published var lastUpdated: Date?
     @Published var alertsLastUpdated: Date?
-    @Published var selectedFilter: SignalFilter = .all {
+    @Published var selectedFilter: SignalFilter = .pending {
         didSet { if oldValue != selectedFilter { recomputeDerivedFilters() } }
     }
     @Published var selectedMarketGroup: MarketSignalCounts.Group? = nil {
@@ -458,6 +463,8 @@ final class SignalsViewModel: ObservableObject {
     private var isAlertsFetchInFlight = false
     private var lastAlertsFetchAttempt: Date?
     private var lastSnapshotVersion: Int?
+    private var consecutiveNotModifiedCount = 0
+    private var consecutiveFetchErrors = 0
     private(set) var hasSyncedLiveFeed = false
     private var hasLoadedAlerts = false
     private var signalDecisionRevision = 0
@@ -471,15 +478,23 @@ final class SignalsViewModel: ObservableObject {
     private var signalsByDedupeKey: [String: OteSignal] = [:]
     private var activeSignalsBySymbol: [String: [OteSignal]] = [:]
 
-    private static let networkSession: URLSession = {
-        let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 25
-        config.timeoutIntervalForResource = 50
-        config.waitsForConnectivity = true
-        config.httpMaximumConnectionsPerHost = 6
-        config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        return URLSession(configuration: config)
-    }()
+    private static let networkSession: URLSession = AppNetwork.session
+
+    /// Adaptive polling delay: stays at `baseInterval` when data is active, gently backs off
+    /// when the server reports `notModified` repeatedly or returns errors.
+    func nextSyncDelaySeconds(baseInterval: Int) -> Int {
+        if consecutiveFetchErrors > 0 {
+            let backoff = baseInterval * (1 << min(consecutiveFetchErrors, 3))
+            return min(backoff, 30)
+        }
+        if consecutiveNotModifiedCount >= 6 {
+            return min(baseInterval * 3, 40)
+        }
+        if consecutiveNotModifiedCount >= 3 {
+            return min(baseInterval * 2, 30)
+        }
+        return baseInterval
+    }
 
     private nonisolated struct CachedSignalsPayload: Codable {
         let baseURL: String
@@ -587,11 +602,19 @@ final class SignalsViewModel: ObservableObject {
     }
 
     func recordWitnessPower(for signalID: String, signalDirection: String, witness: AnalysisWitness?) {
+        guard applyWitnessPower(for: signalID, signalDirection: signalDirection, witness: witness) else {
+            return
+        }
+        recomputeDerivedFilters()
+    }
+
+    @discardableResult
+    private func applyWitnessPower(for signalID: String, signalDirection: String, witness: AnalysisWitness?) -> Bool {
         guard let witness,
               let cmp = witness.geometry?.powerComparison,
               let imp = cmp.impulsePower,
               let pb = cmp.pullbackPower else {
-            return
+            return false
         }
         let metrics = PairedPowerMetrics(impulse: imp, pullback: pb)
         if pairedPowerMetricsBySignalID[signalID] != metrics {
@@ -600,8 +623,9 @@ final class SignalsViewModel: ObservableObject {
         let verified = witness.status == "in_ote" && witness.actualDirection == signalDirection && imp > pb
         if pairedPowerVerifiedBySignalID[signalID] != verified {
             pairedPowerVerifiedBySignalID[signalID] = verified
-            recomputeDerivedFilters()
+            return true
         }
+        return false
     }
 
     func isGoldenPairSignal(_ signal: OteSignal) -> Bool {
@@ -646,20 +670,45 @@ final class SignalsViewModel: ObservableObject {
         }
         guard !candidates.isEmpty else { return }
         strongWitnessVerifyTask?.cancel()
+        let limitedCandidates = Array(candidates.prefix(8))
         strongWitnessVerifyTask = Task(priority: .utility) {
-            for sig in candidates.prefix(8) {
+            let maxConcurrency = 3
+            for chunkStart in stride(from: 0, to: limitedCandidates.count, by: maxConcurrency) {
                 if Task.isCancelled { return }
-                if let cached = await SignalAnalysisService.cachedLive(baseURL: baseURL, signalID: sig.id, wide: false) {
-                    recordWitnessPower(for: sig.id, signalDirection: sig.direction, witness: cached.witness)
+                let chunk = Array(limitedCandidates[chunkStart..<min(chunkStart + maxConcurrency, limitedCandidates.count)])
+                let results = await withTaskGroup(of: (String, String, AnalysisWitness?, AnalysisWitness?).self) { group in
+                    for sig in chunk {
+                        group.addTask {
+                            if Task.isCancelled { return (sig.id, sig.direction, nil, nil) }
+                            let cached = await SignalAnalysisService.cachedLive(baseURL: baseURL, signalID: sig.id, wide: false)
+                            if Task.isCancelled { return (sig.id, sig.direction, cached?.witness, nil) }
+                            let fresh = try? await SignalAnalysisService.loadLive(
+                                baseURL: baseURL,
+                                signalID: sig.id,
+                                symbol: sig.symbol,
+                                timeframe: sig.timeframe,
+                                wide: false
+                            )
+                            return (sig.id, sig.direction, cached?.witness, fresh?.witness)
+                        }
+                    }
+                    var collected: [(String, String, AnalysisWitness?, AnalysisWitness?)] = []
+                    for await item in group {
+                        collected.append(item)
+                    }
+                    return collected
                 }
-                if let fresh = try? await SignalAnalysisService.loadLive(
-                    baseURL: baseURL,
-                    signalID: sig.id,
-                    symbol: sig.symbol,
-                    timeframe: sig.timeframe,
-                    wide: false
-                ), !Task.isCancelled {
-                    recordWitnessPower(for: sig.id, signalDirection: sig.direction, witness: fresh.witness)
+                if Task.isCancelled { return }
+                var needsFilterRecompute = false
+                for (signalID, direction, cachedWitness, freshWitness) in results {
+                    if let witness = freshWitness ?? cachedWitness {
+                        if applyWitnessPower(for: signalID, signalDirection: direction, witness: witness) {
+                            needsFilterRecompute = true
+                        }
+                    }
+                }
+                if needsFilterRecompute {
+                    recomputeDerivedFilters()
                 }
             }
         }
@@ -1143,6 +1192,8 @@ final class SignalsViewModel: ObservableObject {
 
                 let tsMs = decoded.lastScanAtMs ?? decoded.updatedAtMs
                 if decoded.notModified == true {
+                    consecutiveFetchErrors = 0
+                    consecutiveNotModifiedCount += 1
                     if let version = decoded.snapshotVersion { lastSnapshotVersion = version }
                     if errorMessage != nil { errorMessage = nil }
                     if listSyncWarning != nil { listSyncWarning = nil }
@@ -1155,6 +1206,8 @@ final class SignalsViewModel: ObservableObject {
                 }
 
                 if let items = decoded.items {
+                    consecutiveFetchErrors = 0
+                    consecutiveNotModifiedCount = 0
                     applySignals(items)
                     lastSnapshotVersion = decoded.snapshotVersion
                     hasSyncedLiveFeed = true
@@ -1170,6 +1223,7 @@ final class SignalsViewModel: ObservableObject {
                     return
                 }
             } else if http.statusCode != 404 && http.statusCode != 405 {
+                consecutiveFetchErrors += 1
                 errorMessage = "خطای سرور (کد \(http.statusCode)) — مطمئن شوید آدرس سرور در دسترس است."
                 return
             }
@@ -1180,6 +1234,7 @@ final class SignalsViewModel: ObservableObject {
             return
         } catch {
             if Task.isCancelled { return }
+            consecutiveFetchErrors += 1
             errorMessage = "خطای ارتباط با سرور: \(error.localizedDescription)"
             return
         }
@@ -1247,7 +1302,7 @@ final class SignalsViewModel: ObservableObject {
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue("no-cache, no-store", forHTTPHeaderField: "Cache-Control")
         request.setValue("no-cache", forHTTPHeaderField: "Pragma")
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
+        guard let (data, response) = try? await AppNetwork.session.data(for: request),
               let http = response as? HTTPURLResponse,
               (200...299).contains(http.statusCode),
               let decoded = try? JSONDecoder().decode(MainPageSyncResponse.self, from: data) else {
@@ -1685,6 +1740,8 @@ struct SignalsListView: View {
                             )
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel(filter.explanationTitle)
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
                     }
                 }
                 .padding(3)
@@ -1700,7 +1757,7 @@ struct SignalsListView: View {
                         .frame(width: 7, height: 7)
                     Text(
                         isAlertsMode
-                            ? (vm.isLoadingAlerts && vm.telegramAlerts.isEmpty ? "در حال دریافت اعلان‌ها..." : "تاریخچه اعلان‌های تلگرام")
+                            ? (vm.isLoadingAlerts && vm.telegramAlerts.isEmpty ? "در حال دریافت اعلان‌ها..." : "اعلان‌های ارسال‌شده به تلگرام")
                             : (vm.isServerScanning
                                 ? "سرور در حال اسکن..."
                                 : (vm.isLoading && vm.signals.isEmpty ? "در حال همگام‌سازی..." : "سینک زنده (هر ۵ ثانیه)"))
@@ -1708,7 +1765,7 @@ struct SignalsListView: View {
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Text("\(vm.selectedFilter.rawValue): \(vm.count(for: vm.selectedFilter))")
+                    Text("\(vm.selectedFilter.explanationTitle): \(vm.count(for: vm.selectedFilter))")
                         .font(.caption2.bold())
                         .foregroundStyle(.secondary)
                     if let updated = isAlertsMode ? vm.alertsLastUpdated : vm.lastUpdated {
@@ -1802,7 +1859,7 @@ struct SignalsListView: View {
                                 systemImage: "bell.slash"
                             )
                         } description: {
-                            Text("اعلان‌های ارسال‌شده در تلگرام اینجا ذخیره می‌شوند، حتی اگر از ناحیهٔ OTE خارج شوند.")
+                            Text("اعلان‌های تلگرامی که سرور ارسال کرده اینجا می‌مانند، حتی اگر از ناحیهٔ OTE خارج شوند.")
                         } actions: {
                             if vm.selectedMarketGroup != nil, vm.otherMarketMatchesCount > 0 {
                                 Button("نمایش همهٔ بازارها (\(vm.otherMarketMatchesCount) مورد)") {
@@ -1860,7 +1917,7 @@ struct SignalsListView: View {
                         Text(
                             vm.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                                 ? "برای اسکن مجدد صفحه را به پایین بکشید."
-                                : "اگر سیگنال از ناحیهٔ OTE خارج شده، تب «اعلان‌ها» را بررسی کنید."
+                                : "اگر سیگنال از ناحیهٔ OTE خارج شده، تب «تلگرام» را بررسی کنید."
                         )
                     } actions: {
                         if vm.selectedMarketGroup != nil, vm.otherMarketMatchesCount > 0 {
@@ -2019,7 +2076,8 @@ struct ContentView: View {
                 await vm.fetchSignals(forceScan: false)
             }
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(interval))
+                let nextDelay = vm.nextSyncDelaySeconds(baseInterval: interval)
+                try? await Task.sleep(for: .seconds(nextDelay))
                 guard !Task.isCancelled else { break }
                 async let signalsTask: () = vm.fetchSignals(forceScan: false)
                 async let alertsTask: () = vm.fetchTelegramAlerts(force: false)
@@ -2686,15 +2744,7 @@ final class SignalChartCache {
     private let entries = NSCache<NSURL, Entry>()
     private var inFlight: [String: Task<UIImage, Error>] = [:]
     private var writesSincePrune = 0
-    private static let session: URLSession = {
-        let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 25
-        config.timeoutIntervalForResource = 40
-        config.waitsForConnectivity = true
-        config.httpMaximumConnectionsPerHost = 6
-        config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        return URLSession(configuration: config)
-    }()
+    private static let session: URLSession = AppNetwork.session
 
     private init() {
         entries.countLimit = 20
@@ -3029,6 +3079,7 @@ struct SignalDetailSheet: View {
                             pair: pair,
                             timeframe: signal.timeframe,
                             mainDirection: signal.direction,
+                            mainSymbol: signal.symbol,
                             witness: pairedAnalysis,
                             signals: vm.signals,
                             compact: true,
@@ -3038,6 +3089,16 @@ struct SignalDetailSheet: View {
                     }
 
                     signalSpecsCard(levels: levels)
+
+                    if let levels {
+                        LBankTradeCard(
+                            signal: signal,
+                            entryPrice: levels.entry,
+                            stopLoss: levels.stop,
+                            rrRatio: rrRatio,
+                            onOrderSubmitted: nil
+                        )
+                    }
 
                     if levels == nil, case .failure(let error) = preview {
                         Text(error.localizedDescription).font(.footnote).foregroundStyle(.red)
@@ -3267,47 +3328,81 @@ struct SignalDetailSheet: View {
 
     @ViewBuilder
     private func signalSpecsCard(levels: TradePositionLevels?) -> some View {
-        let hasSpecs = levels != nil || signal.displayPriceText != nil || signal.retracementPct != nil || signal.fib618 != nil || signal.impulsePower != nil
-        if hasSpecs {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Label("سطوح کلیدی معامله", systemImage: "slider.horizontal.3")
-                        .font(.caption.bold())
-                        .foregroundStyle(.primary)
-                    Spacer()
-                    if let levels {
-                        Text("R:R 1 : \(levels.ratio.formatted(.number.precision(.fractionLength(0...2))))")
-                            .font(.system(size: 11, weight: .bold, design: .monospaced))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(Color.accentColor.opacity(0.12), in: Capsule())
-                            .foregroundStyle(Color.accentColor)
-                            .environment(\.layoutDirection, .leftToRight)
-                    }
-                }
-
-                LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
-                    if let levels {
-                        metricTile("نقطه ورود", PriceFormatterHelper.format(levels.entry, reference: signal.priceFormatted), tint: .blue, monospaced: true)
-                        metricTile("اصلاح OTE", signal.retracementPct.map { "\(Int($0.rounded()))٪" } ?? "—", tint: .blue)
-                        metricTile("حد ضرر (SL)", PriceFormatterHelper.format(levels.stop, reference: signal.priceFormatted), tint: .red, monospaced: true)
-                        metricTile("تارگت (TP)", PriceFormatterHelper.format(levels.target, reference: signal.priceFormatted), tint: .green, monospaced: true)
-                    } else if let priceStr = signal.displayPriceText {
-                        metricTile("قیمت لحظه سیگنال", priceStr, monospaced: true)
-                        if let pct = signal.retracementPct {
-                            metricTile("اصلاح OTE", "\(Int(pct.rounded()))٪", tint: .blue)
+        let hasTradeLevels = levels != nil || signal.displayPriceText != nil
+        let hasWaveSection = (signal.impulsePower != nil && signal.pullbackPower != nil)
+            || signal.retracementPct != nil
+            || (signal.fib618 != nil && signal.fib786 != nil)
+        if hasTradeLevels || hasWaveSection {
+            VStack(alignment: .leading, spacing: 12) {
+                if hasTradeLevels {
+                    HStack(alignment: .center) {
+                        Label("سطوح کلیدی معامله", systemImage: "slider.horizontal.3")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        if let levels {
+                            Text("R:R 1 : \(levels.ratio.formatted(.number.precision(.fractionLength(0...2))))")
+                                .font(.system(size: 12, weight: .bold, design: .monospaced))
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(Color.accentColor.opacity(0.14), in: Capsule())
+                                .foregroundStyle(Color.accentColor)
+                                .environment(\.layoutDirection, .leftToRight)
                         }
                     }
 
-                    if let f618 = signal.fib618, let f786 = signal.fib786 {
-                        let lo = PriceFormatterHelper.format(min(f618, f786), reference: signal.priceFormatted)
-                        let hi = PriceFormatterHelper.format(max(f618, f786), reference: signal.priceFormatted)
-                        metricTile("بازه ۶۱.۸٪ تا ۷۸.۶٪", "\(lo) – \(hi)", monospaced: true)
+                    if let levels {
+                        HStack(spacing: 8) {
+                            priceLevelTile("نقطه ورود", PriceFormatterHelper.format(levels.entry, reference: signal.priceFormatted), tint: .blue)
+                            priceLevelTile("حد ضرر SL", PriceFormatterHelper.format(levels.stop, reference: signal.priceFormatted), tint: .red)
+                            priceLevelTile("تارگت TP", PriceFormatterHelper.format(levels.target, reference: signal.priceFormatted), tint: .green)
+                        }
+                    } else if let priceStr = signal.displayPriceText {
+                        metricTile("قیمت لحظهٔ سیگنال", priceStr, monospaced: true)
                     }
-                    if let imp = signal.impulsePower, let pb = signal.pullbackPower {
-                        let ratio = signal.powerRatio.map { String(format: " (%.2fx)", $0) } ?? ""
-                        metricTile("قدرت موج", String(format: "%.1f > %.1f%@", imp, pb, ratio), tint: imp > pb ? .green : .secondary)
+                }
+
+                if hasWaveSection {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Label("قدرت موج و ناحیه OTE", systemImage: "waveform.path")
+                                .font(.footnote.weight(.bold))
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            if let pct = signal.retracementPct {
+                                Text("اصلاح \(Int(pct.rounded()))٪")
+                                    .font(.caption.weight(.semibold))
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2.5)
+                                    .background(Color.blue.opacity(0.12), in: Capsule())
+                                    .foregroundStyle(.blue)
+                            }
+                        }
+                        if let imp = signal.impulsePower, let pb = signal.pullbackPower {
+                            wavePowerView(impulse: imp, pullback: pb, ratio: signal.powerRatio)
+                        }
+                        if let f618 = signal.fib618, let f786 = signal.fib786 {
+                            let lo = PriceFormatterHelper.format(min(f618, f786), reference: signal.priceFormatted)
+                            let hi = PriceFormatterHelper.format(max(f618, f786), reference: signal.priceFormatted)
+                            HStack {
+                                Text("ناحیه OTE (۶۱.۸٪ تا ۷۸.۶٪)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Spacer(minLength: 6)
+                                Text("\(lo) – \(hi)")
+                                    .font(.system(size: 12, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.7)
+                                    .environment(\.layoutDirection, .leftToRight)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .background(Color(.systemBackground).opacity(0.65), in: RoundedRectangle(cornerRadius: 8))
+                        }
                     }
+                    .padding(10)
+                    .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
                 }
 
                 let hasExtraNotes = (signal.signalReason?.summary?.isEmpty == false)
@@ -3340,6 +3435,75 @@ struct SignalDetailSheet: View {
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+        }
+    }
+
+    private func priceLevelTile(_ title: String, _ value: String, tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 4) {
+                Circle()
+                    .fill(tint)
+                    .frame(width: 6, height: 6)
+                Text(title)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+            }
+            Text(value)
+                .font(.system(size: 13, weight: .bold, design: .monospaced))
+                .foregroundStyle(tint)
+                .lineLimit(1)
+                .minimumScaleFactor(0.6)
+                .environment(\.layoutDirection, .leftToRight)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(.systemBackground).opacity(0.7), in: RoundedRectangle(cornerRadius: 9))
+    }
+
+    private func wavePowerView(impulse: Double, pullback: Double, ratio: Double?) -> some View {
+        let maxValue = max(impulse, pullback, 0.001)
+        let isStrong = impulse > pullback
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(isStrong ? "اصلاح ضعیف‌تر از ایمپالس (تأیید موج)" : "اصلاح قوی‌تر از ایمپالس")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(isStrong ? .green : .orange)
+                Spacer(minLength: 4)
+                if let ratio {
+                    Text("نسبت \(String(format: "%.2fx", ratio))")
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .environment(\.layoutDirection, .leftToRight)
+                }
+            }
+            waveBar(title: "ایمپالس", value: impulse, maxValue: maxValue, color: .green)
+            waveBar(title: "اصلاح", value: pullback, maxValue: maxValue, color: .orange)
+        }
+    }
+
+    private func waveBar(title: String, value: Double, maxValue: Double, color: Color) -> some View {
+        HStack(spacing: 8) {
+            Text(title)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .frame(width: 44, alignment: .leading)
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.secondary.opacity(0.14))
+                    Capsule()
+                        .fill(color.opacity(0.85))
+                        .frame(width: max(4, geo.size.width * min(max(value / maxValue, 0), 1)))
+                }
+            }
+            .frame(height: 6)
+            Text(String(format: "%.1f", value))
+                .font(.system(size: 12, weight: .bold, design: .monospaced))
+                .foregroundStyle(.primary)
+                .frame(width: 36, alignment: .trailing)
+                .environment(\.layoutDirection, .leftToRight)
         }
     }
 
@@ -3662,19 +3826,22 @@ struct WitnessCompactBar: View {
 
     var body: some View {
         let pairLabel = confluence.pairTicker ?? confluence.pairSymbol ?? ""
-        let pairText: String? = switch confluence.status {
-        case "strong_ote":
-            pairLabel.isEmpty ? "🔥 جفت هم‌سو" : "🔥 \(pairLabel) هم‌سو"
-        case "conflict":
-            pairLabel.isEmpty ? "⚠️ تضاد جفت" : "⚠️ تضاد \(pairLabel)"
-        case "waiting_ote":
-            pairLabel.isEmpty ? "⏳ جفت در انتظار OTE" : "⏳ \(pairLabel) در انتظار"
-        default:
-            pairLabel.isEmpty ? nil : "\(pairLabel) · بدون OTE"
+        let pairIcon: String = switch confluence.status {
+        case "strong_ote": "checkmark.seal.fill"
+        case "conflict": "exclamationmark.triangle.fill"
+        case "waiting_ote": "clock.fill"
+        default: "minus.circle"
+        }
+        let pairText: String = switch confluence.status {
+        case "strong_ote": "\(pairLabel.isEmpty ? "جفت‌ارز" : pairLabel) · هم‌سو با سیگنال"
+        case "conflict": "\(pairLabel.isEmpty ? "جفت‌ارز" : pairLabel) · تضاد با سیگنال"
+        case "waiting_ote": "\(pairLabel.isEmpty ? "جفت‌ارز" : pairLabel) · در انتظار OTE"
+        default: "\(pairLabel.isEmpty ? "جفت‌ارز" : pairLabel) · خارج از OTE"
         }
         let pairColor: Color = switch confluence.status {
         case "strong_ote": .green
         case "conflict": .orange
+        case "waiting_ote": .blue
         default: .secondary
         }
         let total = confluence.totalLeaders ?? 0
@@ -3684,48 +3851,62 @@ struct WitnessCompactBar: View {
             .filter { $0.status == "aligned_ote" }
             .map { cleanLeaderName($0.symbol) }
             .joined(separator: " · ")
+        let marketColor: Color = aligned > 0 ? .green : .secondary
 
-        if pairText != nil || total > 0 {
-            VStack(alignment: .leading, spacing: 6) {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        if let pairText {
-                            Text(pairText)
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(pairColor)
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 5)
-                                .background(pairColor.opacity(0.12), in: Capsule())
+        if confluence.pairSymbol != nil || confluence.pairTicker != nil || total > 0 {
+            VStack(alignment: .leading, spacing: 8) {
+                // Row 1: pair alignment with the primary signal.
+                HStack(spacing: 6) {
+                    Image(systemName: pairIcon)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(pairColor)
+                    Text(pairText)
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(pairColor)
+                        .lineLimit(2)
+                    Spacer(minLength: 0)
+                }
+
+                // Row 2: market-index alignment summary (tap for details).
+                if total > 0 {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            showExplanation.toggle()
                         }
-                        if total > 0 {
-                            let marketText = aligned > 0
-                                ? (alignedNames.isEmpty ? "✅ هم‌سویی شاخص‌ها: \(aligned) از \(total)" : "✅ شاخص‌های هم‌سو: \(aligned) از \(total) (\(alignedNames))")
-                                : "هم‌سویی شاخص‌ها: ۰ از \(total)"
-                            let marketColor: Color = aligned > 0 ? .green : .secondary
-                            Button {
-                                withAnimation(.easeInOut(duration: 0.18)) {
-                                    showExplanation.toggle()
-                                }
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Text(marketText)
-                                    Image(systemName: showExplanation ? "chevron.up.circle.fill" : "info.circle")
-                                        .font(.caption2)
-                                }
-                                .font(.caption.weight(.semibold))
+                    } label: {
+                        HStack(alignment: .center, spacing: 8) {
+                            Image(systemName: aligned > 0 ? "checkmark.circle.fill" : "circle.dashed")
+                                .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(marketColor)
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 5)
-                                .background(marketColor.opacity(0.12), in: Capsule())
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("همسویی شاخص‌های بازار")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                Text(aligned > 0
+                                     ? (alignedNames.isEmpty ? "\(aligned) از \(total) شاخص هم‌سو" : "\(aligned) از \(total) هم‌سو · \(alignedNames)")
+                                     : "۰ از \(total) شاخص هم‌سو")
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundStyle(aligned > 0 ? .primary : .secondary)
+                                    .multilineTextAlignment(.leading)
+                                    .lineLimit(2)
                             }
-                            .buttonStyle(.plain)
+                            Spacer(minLength: 4)
+                            Text("\(aligned)/\(total)")
+                                .font(.footnote.bold().monospacedDigit())
+                                .foregroundStyle(marketColor)
+                                .environment(\.layoutDirection, .leftToRight)
+                            Image(systemName: showExplanation ? "chevron.up" : "chevron.down")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(.secondary)
                         }
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
                 }
 
                 if showExplanation, total > 0 {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("نشان می‌دهد چند نماد مرجع بازار (از \(total) شاخص اصلی مثل بیت‌کوین و لیدرها) هم‌اکنون در همین جهت وارد محدودهٔ OTE شده‌اند.")
+                        Text("تعداد نمادهای مرجع بازار (از \(total) شاخص اصلی مثل بیت‌کوین و لیدرها) که اکنون در همین جهت داخل محدودهٔ OTE هستند.")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
 
@@ -3741,30 +3922,32 @@ struct WitnessCompactBar: View {
                         }
 
                         if !witnesses.isEmpty {
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 6) {
-                                    ForEach(witnesses, id: \.symbol) { item in
-                                        let info = statusLabel(item.status)
-                                        HStack(spacing: 4) {
-                                            Text(cleanLeaderName(item.symbol))
-                                                .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                            Text("· \(info.0)")
-                                                .font(.caption2)
-                                        }
-                                        .foregroundStyle(info.1)
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 3)
-                                        .background(info.1.opacity(0.12), in: Capsule())
+                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 110), spacing: 6)], alignment: .leading, spacing: 6) {
+                                ForEach(witnesses, id: \.symbol) { item in
+                                    let info = statusLabel(item.status)
+                                    HStack(spacing: 4) {
+                                        Text(cleanLeaderName(item.symbol))
+                                            .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                        Spacer(minLength: 0)
+                                        Text(info.0)
+                                            .font(.caption2.weight(.semibold))
                                     }
+                                    .foregroundStyle(info.1)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(info.1.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
                                 }
                             }
                         }
                     }
                     .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                    .background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 9))
                 }
             }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 11))
         }
     }
 }
@@ -3878,6 +4061,10 @@ private struct PairedSignalChartSheet: View {
     let pair: String
     let timeframe: String
     let mainDirection: String
+    /// The primary signal's symbol (e.g. `OPUSDT`). Used to query the server's
+    /// live confluence for every timeframe so the pair chart always has server
+    /// analysis (OTE zone / trend) even when no active pair signal exists.
+    let mainSymbol: String?
     let witness: AnalysisWitness?
     var signals: [OteSignal] = []
     var compact = false
@@ -3891,6 +4078,9 @@ private struct PairedSignalChartSheet: View {
     @State private var loadedPairAnalysis: SignalAnalysisResponse?
     @State private var didAutoSelectFallback = false
     @State private var autoSwitchedFromMainTf = false
+    @State private var confluenceWitnessesByTf: [String: PairConfluenceWitness] = [:]
+    @State private var confluenceSnapshotsByTf: [String: PairConfluenceSnapshot] = [:]
+    @State private var loadingConfluenceTfs: Set<String> = []
 
     private let timeframes: [(id: String, label: String)] = [
         ("5m", "5m"), ("15m", "15m"), ("30m", "30m"), ("4h", "4H"), ("1d", "1D")
@@ -3901,6 +4091,7 @@ private struct PairedSignalChartSheet: View {
         pair: String,
         timeframe: String,
         mainDirection: String,
+        mainSymbol: String? = nil,
         witness: AnalysisWitness?,
         signals: [OteSignal] = [],
         compact: Bool = false,
@@ -3912,6 +4103,7 @@ private struct PairedSignalChartSheet: View {
         self.pair = pair
         self.timeframe = timeframe
         self.mainDirection = mainDirection
+        self.mainSymbol = mainSymbol
         self.witness = witness
         self.signals = signals
         self.compact = compact
@@ -3923,6 +4115,33 @@ private struct PairedSignalChartSheet: View {
 
     private var activeInterval: String {
         selectedTimeframe
+    }
+
+    private var activeConfluenceWitness: PairConfluenceWitness? {
+        confluenceWitnessesByTf[activeInterval]
+    }
+
+    private var activeConfluenceOverlay: ChartOverlay? {
+        guard let witness = activeConfluenceWitness else { return nil }
+        return (witness.ote ?? witness.pendingOte)?.chartOverlay
+    }
+
+    private var activeConfluenceHasOte: Bool {
+        guard let witness = activeConfluenceWitness else { return false }
+        return witness.ote != nil || witness.pendingOte != nil
+    }
+
+    private var activeConfluenceVerdict: String? {
+        guard let witness = activeConfluenceWitness else { return nil }
+        if let verdict = witness.verdictFa, !verdict.isEmpty { return verdict }
+        guard let trend = witness.trend, !trend.isEmpty else { return nil }
+        let trendFa: String
+        switch trend.lowercased() {
+        case "bullish": trendFa = "صعودی"
+        case "bearish": trendFa = "نزولی"
+        default: trendFa = "خنثی"
+        }
+        return "روند تایم‌فریم: \(trendFa)"
     }
 
     private func activePairSignal(for tf: String) -> OteSignal? {
@@ -4025,6 +4244,12 @@ private struct PairedSignalChartSheet: View {
         if let summaryOverlay = witnessZoneSummary(for: tf)?.chartOverlay {
             return summaryOverlay
         }
+        // Server live confluence joined for this exactly selected timeframe.
+        if tf == activeInterval,
+           let conflict = activeConfluenceWitness,
+           let overlay = conflict.ote?.chartOverlay ?? conflict.pendingOte?.chartOverlay {
+            return overlay
+        }
         return nil
     }
 
@@ -4034,21 +4259,29 @@ private struct PairedSignalChartSheet: View {
             pendingOverlay(for: tf) != nil
     }
 
+    private func confluenceHasOte(for tf: String) -> Bool {
+        guard let witness = confluenceWitnessesByTf[tf] else { return false }
+        return witness.ote != nil || witness.pendingOte != nil
+    }
+
     private var chartContent: some View {
         let matchedSignal = activePairSignal(for: activeInterval)
         let geometry = resolvedGeometry
         let activeOverlay = pendingOverlay(for: activeInterval)
         let summaryZone = witnessZoneSummary(for: activeInterval)
+        let confluence = activeConfluenceWitness
+        let confluenceZone = confluence?.ote ?? confluence?.pendingOte
         let isBaseTf = activeInterval == timeframe
         let headerTicker = matchedSignal?.ticker ?? (isBaseTf ? witness?.ticker : nil) ?? ChartSymbolCatalog.displayTicker(for: pair)
         let headerLabel = geometry?.oteZone?.label
             ?? matchedSignal?.label
             ?? summaryZone?.label
+            ?? confluenceZone?.label
             ?? (isBaseTf ? witness?.pendingOte?.label : nil)
             ?? ""
         let headerDirection = geometry != nil
             ? (loadedPairAnalysis?.signal.direction ?? matchedSignal?.direction ?? summaryZone?.direction ?? (isBaseTf ? witness?.actualDirection : nil) ?? "")
-            : (matchedSignal?.direction ?? summaryZone?.direction ?? (isBaseTf ? witness?.pendingOte?.direction : nil) ?? "")
+            : (matchedSignal?.direction ?? summaryZone?.direction ?? confluenceZone?.direction ?? (isBaseTf ? witness?.pendingOte?.direction : nil) ?? "")
         let priceRef = matchedSignal?.priceFormatted ?? (isBaseTf ? witness?.priceFormatted : nil)
         let otherActiveTf = timeframes.first { $0.id != activeInterval && activePairSignal(for: $0.id) != nil }
 
@@ -4056,7 +4289,7 @@ private struct PairedSignalChartSheet: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: compact ? 6 : 8) {
                     ForEach(timeframes, id: \.id) { item in
-                        let hasSignal = hasAnyOteContext(for: item.id)
+                        let hasSignal = hasAnyOteContext(for: item.id) || confluenceHasOte(for: item.id)
                         Button {
                             autoSwitchedFromMainTf = false
                             selectedTimeframe = item.id
@@ -4105,6 +4338,38 @@ private struct PairedSignalChartSheet: View {
             )
             .id("\(pair)|\(activeInterval)")
 
+            if let cw = confluence {
+                HStack(spacing: 6) {
+                    Image(systemName: cw.strongOte == true ? "checkmark.seal.fill" : (cw.aligned == true ? "checkmark.circle.fill" : "info.circle"))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(cw.aligned == true ? .green : .secondary)
+                    Text(cw.verdictFa?.isEmpty == false ? cw.verdictFa! : "تحلیل زندهٔ سرور برای \(chartIntervalLabel(activeInterval))")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                        .minimumScaleFactor(0.82)
+                    Spacer(minLength: 4)
+                    if let label = confluenceZone?.label, !label.isEmpty {
+                        Text(label)
+                            .font(.caption2.bold())
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.accentColor.opacity(0.12), in: Capsule())
+                            .foregroundStyle(Color.accentColor)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+            } else if loadingConfluenceTfs.contains(activeInterval), !(mainSymbol ?? "").isEmpty {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.mini)
+                    Text("در حال دریافت تحلیل \(chartIntervalLabel(activeInterval)) از سرور…")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
             if geometry != nil,
                ["bullish", "bearish"].contains(headerDirection),
                ["bullish", "bearish"].contains(mainDirection) {
@@ -4114,8 +4379,10 @@ private struct PairedSignalChartSheet: View {
             } else if geometry == nil {
                 HStack(spacing: 8) {
                     Text(activeOverlay != nil
-                         ? "⏳ در انتظار OTE — محدودهٔ فیبوناچی روی چارت زنده نمایش داده می‌شود"
-                         : "روی تایم‌فریم \(chartIntervalLabel(activeInterval)) تحلیل فعالی ثبت نشده است")
+                         ? "ناحیهٔ OTE سرور روی چارت \(chartIntervalLabel(activeInterval)) نمایش داده می‌شود"
+                         : (confluence != nil
+                            ? "تحلیل زندهٔ سرور برای \(chartIntervalLabel(activeInterval)) دریافت شد؛ قیمت خارج از ناحیهٔ ورود است."
+                            : (activeConfluenceVerdict ?? "روی تایم‌فریم \(chartIntervalLabel(activeInterval)) تحلیل فعالی ثبت نشده است")))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     if let otherActiveTf {
@@ -4176,10 +4443,34 @@ private struct PairedSignalChartSheet: View {
         .onAppear {
             guard !didAutoSelectFallback else { return }
             didAutoSelectFallback = true
-            if !hasAnyOteContext(for: selectedTimeframe),
+            // When the primary symbol is known, server confluence fills every
+            // timeframe; keep the requested timeframe instead of jumping away.
+            if (mainSymbol ?? "").isEmpty,
+               !hasAnyOteContext(for: selectedTimeframe),
                let fallbackTf = bestFallbackTimeframe(excluding: selectedTimeframe) {
                 autoSwitchedFromMainTf = true
                 selectedTimeframe = fallbackTf
+            }
+        }
+        .task(id: "\(scenePhase == .active)|\(baseURL)|\(mainSymbol ?? "")|\(pair)|\(timeframe)") {
+            guard scenePhase == .active, let mainSymbol, !mainSymbol.isEmpty else { return }
+            let tfs = timeframes.map(\.id)
+            for tf in tfs { loadingConfluenceTfs.insert(tf) }
+            await withTaskGroup(of: (String, PairConfluenceSnapshot?).self) { group in
+                for tf in tfs {
+                    group.addTask {
+                        (tf, await PairConfluenceService.fetch(baseURL: baseURL, symbol: mainSymbol, timeframe: tf))
+                    }
+                }
+                for await (tf, snapshot) in group {
+                    if Task.isCancelled { return }
+                    loadingConfluenceTfs.remove(tf)
+                    guard let snapshot else { continue }
+                    confluenceSnapshotsByTf[tf] = snapshot
+                    let matched = snapshot.witnesses.first { $0.symbol.uppercased() == pair.uppercased() }
+                        ?? snapshot.witnesses.first { $0.role == "pair" }
+                    confluenceWitnessesByTf[tf] = matched
+                }
             }
         }
         .task(id: "\(scenePhase == .active)|\(baseURL)|\(pair)|\(activeInterval)|\(matchedSignal?.id ?? "")") {
@@ -4294,6 +4585,7 @@ struct StrategySettingsView: View {
 struct SettingsSheet: View {
     @ObservedObject var vm: SignalsViewModel
     @ObservedObject private var wsConnection = MarketDataService.shared.connection
+    @ObservedObject private var lbankStore = LBankExecutionStore.shared
     @AppStorage("forward_cloud_credential_revision") private var journalCredentialRevision = 0
     @State private var forwardToken = ""
     @State private var forwardSettingsError: String?
@@ -4319,6 +4611,29 @@ struct SettingsSheet: View {
                                 .foregroundStyle(.secondary)
                         } label: {
                             Label("قوانین معامله (R:R و حد ضرر)", systemImage: "slider.horizontal.3")
+                        }
+                    }
+                    NavigationLink {
+                        LBankSettingsView()
+                    } label: {
+                        LabeledContent {
+                            let label: String = {
+                                if !LBankCredentials.isConfigured { return "تنظیم نشده" }
+                                if let ok = lbankStore.isConnected {
+                                    return ok ? "متصل" : "خطای اتصال"
+                                }
+                                return "آماده تست"
+                            }()
+                            let color: Color = {
+                                if !LBankCredentials.isConfigured { return .secondary }
+                                if let ok = lbankStore.isConnected { return ok ? .green : .red }
+                                return .orange
+                            }()
+                            Text(label)
+                                .font(.caption.bold())
+                                .foregroundStyle(color)
+                        } label: {
+                            Label("اتصال LBank (فیوچرز و تست API)", systemImage: "bolt.shield.fill")
                         }
                     }
                 }

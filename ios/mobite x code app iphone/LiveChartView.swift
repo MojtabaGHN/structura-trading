@@ -143,15 +143,7 @@ final class CandleFeed: ObservableObject {
     private static var recentCandles: [String: CachedCandles] = [:]
     private static var inFlightLoads: [String: Task<Result<[Candle], CandleLoadFailure>, Never>] = [:]
     private static var lastPrefetchAttempt: [String: Date] = [:]
-    nonisolated private static let session: URLSession = {
-        let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 20
-        config.timeoutIntervalForResource = 35
-        config.waitsForConnectivity = true
-        config.httpMaximumConnectionsPerHost = 6
-        config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        return URLSession(configuration: config)
-    }()
+    nonisolated private static let session: URLSession = AppNetwork.session
 
     nonisolated private enum CandleLoadFailure: Error {
         case message(String)
@@ -1541,7 +1533,7 @@ nonisolated struct DrawingAnchor: Codable {
 }
 
 nonisolated enum DrawingTool: String, Codable, CaseIterable {
-    case pan, trend, horizontal, vertical, rectangle, fibonacci, fibonacciExtension
+    case pan, trend, horizontal, vertical, rectangle, fibonacci, fibonacciExtension, brush
 
     var title: LocalizedStringResource {
         switch self {
@@ -1552,6 +1544,7 @@ nonisolated enum DrawingTool: String, Codable, CaseIterable {
         case .rectangle: return "مستطیل"
         case .fibonacci: return "فیبوناچی اصلاحی"
         case .fibonacciExtension: return "فیبوناچی گسترشی"
+        case .brush: return "قلم آزاد (رسم دستی)"
         }
     }
 }
@@ -1561,6 +1554,8 @@ nonisolated struct ChartDrawing: Codable, Identifiable {
     let tool: DrawingTool
     let first: DrawingAnchor
     let second: DrawingAnchor
+    /// Extra trail points for freehand brush strokes (nil for 2-point tools).
+    var points: [DrawingAnchor]? = nil
 }
 
 // MARK: - Interactive Candle Chart (pinch zoom + pan)
@@ -1599,6 +1594,8 @@ struct CandleChartCanvas: View {
         showsLatestCandles ? latestCandles ?? candles : candles
     }
     @State private var drawings: [ChartDrawing] = []
+    @State private var activeBrushPoints: [DrawingAnchor] = []
+    @State private var lastBrushPoint: CGPoint? = nil
     @State private var selectedTool: DrawingTool = .pan
     @State private var firstAnchor: DrawingAnchor?
     private var trailingSlots: Int {
@@ -1733,12 +1730,16 @@ struct CandleChartCanvas: View {
                 crosshairEnabled = false
                 withAnimation(.easeOut(duration: 0.2)) {
                     resetViewport()
+                    pushSynchronizedVisibleBars()
                 }
             }
             .simultaneousGesture(
                 LongPressGesture(minimumDuration: 0.35)
                     .sequenced(before: DragGesture(minimumDistance: 0))
                     .onChanged { value in
+                        // Long-press crosshair is for pan mode only; drawing tools
+                        // (especially the freehand brush) must not be hijacked mid-stroke.
+                        guard selectedTool == .pan || crosshairEnabled else { return }
                         switch value {
                         case .second(true, let drag):
                             if !longPressCrosshairActive {
@@ -1831,7 +1832,11 @@ struct CandleChartCanvas: View {
                                 let clampedOffset = min(max(baseY + deltaPrice, -span * 4), span * 4)
                                 if priceOffset != clampedOffset { priceOffset = clampedOffset }
                             }
-                        case .drawing, .ignored:
+                        case .drawing:
+                            if selectedTool == .brush, let layout {
+                                appendBrushPoint(at: frame.local(value.location), plot: frame.plotSize, layout: layout)
+                            }
+                        case .ignored:
                             break
                         }
                     }
@@ -1840,7 +1845,11 @@ struct CandleChartCanvas: View {
                             ? .crosshair
                             : (activeDrag ?? dragMode(at: value.startLocation, frame: frame))
                         if mode == .drawing, let layout {
-                            addAnchor(at: frame.local(value.location), plot: frame.plotSize, layout: layout)
+                            if selectedTool == .brush {
+                                finishBrushStroke(at: frame.local(value.location), plot: frame.plotSize, layout: layout)
+                            } else {
+                                addAnchor(at: frame.local(value.location), plot: frame.plotSize, layout: layout)
+                            }
                         }
                         if mode != .ignored {
                             onInteractionChange?(false)
@@ -1927,7 +1936,8 @@ struct CandleChartCanvas: View {
                 if position != nil, !viewportAdjusted { resetViewport() }
             }
             .onChange(of: chartCandles.count) { oldCount, newCount in
-                if position != nil, !viewportAdjusted, newCount >= 2, (oldCount < 2 || newCount > oldCount + 10) {
+                if (position != nil || (framesAnalysisViewport && analysis?.viewport != nil)),
+                   !viewportAdjusted, newCount >= 2, (oldCount < 2 || newCount > oldCount + 10) {
                     resetViewport()
                 }
             }
@@ -1958,6 +1968,8 @@ struct CandleChartCanvas: View {
                 dragSpanBase = nil
                 priceScaleBase = nil
                 timeScaleBase = nil
+                activeBrushPoints = []
+                lastBrushPoint = nil
                 if wasInteracting {
                     onInteractionChange?(false)
                 }
@@ -1975,7 +1987,11 @@ struct CandleChartCanvas: View {
                 }
             }
             .onChange(of: storageKey) { loadDrawings() }
-            .onChange(of: selectedTool) { firstAnchor = nil }
+            .onChange(of: selectedTool) {
+                firstAnchor = nil
+                activeBrushPoints = []
+                lastBrushPoint = nil
+            }
         }
     }
 
@@ -2032,27 +2048,32 @@ struct CandleChartCanvas: View {
                 if !crosshairEnabled { crosshairLocation = nil }
             }
             zoomButton("plus.magnifyingglass", title: "بزرگ‌نمایی") {
-                viewportAdjusted = true
-                visibleCount = max(15, visibleCount * (serverStyle ? 0.75 : 0.7))
+                zoomChart(by: serverStyle ? 0.75 : 0.7)
             }
             zoomButton("minus.magnifyingglass", title: "کوچک‌نمایی") {
-                viewportAdjusted = true
-                visibleCount = min(1500, visibleCount * (serverStyle ? 1.32 : 1.4))
+                zoomChart(by: serverStyle ? 1.32 : 1.4)
             }
-            if serverStyle {
-                zoomButton("arrow.counterclockwise", title: "بازنشانی نمای چارت") { resetViewport() }
-            } else {
-                if abs(priceScale - 1) > 0.01 || abs(priceOffset) > 1e-12 {
-                    zoomButton("arrow.up.left.and.arrow.down.right", title: "بازنشانی محور قیمت") {
-                        priceScale = 1
-                        priceOffset = 0
-                    }
-                }
-                if abs(scrollBack) > 0.5 {
-                    zoomButton("forward.end.fill", title: "آخرین کندل") { scrollBack = 0 }
+            zoomButton("arrow.counterclockwise", title: "بازنشانی نمای چارت") {
+                resetViewport()
+                pushSynchronizedVisibleBars()
+            }
+            if !serverStyle && abs(scrollBack) > 0.5 {
+                zoomButton("forward.end.fill", title: "آخرین کندل") {
+                    scrollBack = 0
+                    viewportAdjusted = true
                 }
             }
         }
+    }
+
+    /// Button-driven zoom: rounded, clamped, kept in sync with comparison charts.
+    private func zoomChart(by factor: Double) {
+        viewportAdjusted = true
+        let updated = min(max((visibleCount * factor).rounded(), 15), visibleLimit)
+        guard abs(updated - visibleCount) > 0.01 else { return }
+        visibleCount = updated
+        scrollBack = min(max(scrollBack, -futureLimit), maximumScrollBack)
+        pushSynchronizedVisibleBars()
     }
 
     private var historyControls: some View {
@@ -2166,7 +2187,22 @@ struct CandleChartCanvas: View {
             count = max(count, 100)
         }
         visibleCount = Double(min(1500, max(15, count)))
-        if let snapshotEndTime, let index = chartCandles.lastIndex(where: { $0.time <= snapshotEndTime }) {
+        if snapshotEndTime == nil, focusTime == nil,
+           framesAnalysisViewport, position == nil,
+           let viewport,
+           let toIndex = chartCandles.lastIndex(where: { $0.time <= viewport.toTime }) {
+            // Frame the exact server analysis window (fromTime...toTime) instead
+            // of slamming back to the latest candle, so reset always brings the
+            // OTE zone / wave back into view.
+            if let fromIndex = chartCandles.firstIndex(where: { $0.time >= viewport.fromTime }) {
+                let span = max(1, toIndex - fromIndex + 1)
+                if span > Int(visibleCount) {
+                    visibleCount = Double(min(1500, max(15, span)))
+                }
+            }
+            let desiredBack = max(0, chartCandles.count - toIndex - 1)
+            scrollBack = min(maximumScrollBack, Double(desiredBack))
+        } else if let snapshotEndTime, let index = chartCandles.lastIndex(where: { $0.time <= snapshotEndTime }) {
             scrollBack = min(maximumScrollBack, Double(chartCandles.count - index - 1))
         } else if let focusTime, let index = chartCandles.lastIndex(where: { $0.time <= focusTime }) {
             let afterFocus = serverStyle ? max(8, Int(visibleCount * 0.24)) : 35
@@ -2225,16 +2261,20 @@ struct CandleChartCanvas: View {
         UserDefaults.standard.set(data, forKey: storageKey)
     }
 
-    private func addAnchor(at point: CGPoint, plot: CGSize, layout: ChartLayout) {
+    private func anchor(at point: CGPoint, plot: CGSize, layout: ChartLayout) -> DrawingAnchor? {
         let plotWidth = plot.width
         let plotHeight = plot.height
         guard plotWidth > 0, plotHeight > 0, point.x >= 0, point.x <= plotWidth,
-              point.y >= 0, point.y <= plotHeight else { return }
+              point.y >= 0, point.y <= plotHeight else { return nil }
         let step = plotWidth / CGFloat(layout.slots)
         let index = Int((Double(point.x / step) - layout.pad).rounded(.down))
-        guard layout.slice.indices.contains(index) else { return }
+        guard layout.slice.indices.contains(index) else { return nil }
         let price = layout.price(atYFraction: Double(point.y / plotHeight))
-        let anchor = DrawingAnchor(time: layout.slice[index].time, price: price)
+        return DrawingAnchor(time: layout.slice[index].time, price: price)
+    }
+
+    private func addAnchor(at point: CGPoint, plot: CGSize, layout: ChartLayout) {
+        guard let anchor = anchor(at: point, plot: plot, layout: layout) else { return }
         if selectedTool == .horizontal || selectedTool == .vertical {
             drawings.append(ChartDrawing(tool: selectedTool, first: anchor, second: anchor))
             saveDrawings()
@@ -2245,6 +2285,52 @@ struct CandleChartCanvas: View {
         } else {
             firstAnchor = anchor
         }
+    }
+
+    private func appendBrushPoint(at point: CGPoint, plot: CGSize, layout: ChartLayout) {
+        guard selectedTool == .brush else { return }
+        if let last = lastBrushPoint {
+            let dx = point.x - last.x
+            let dy = point.y - last.y
+            guard dx * dx + dy * dy >= 6 else { return } // sample roughly every 2.5pt
+        }
+        guard let next = anchor(at: point, plot: plot, layout: layout) else { return }
+        if let lastAnchor = activeBrushPoints.last,
+           abs(lastAnchor.price - next.price) < 1e-12, lastAnchor.time == next.time { return }
+        activeBrushPoints.append(next)
+        lastBrushPoint = point
+    }
+
+    private func finishBrushStroke(at point: CGPoint, plot: CGSize, layout: ChartLayout) {
+        appendBrushPoint(at: point, plot: plot, layout: layout)
+        defer {
+            activeBrushPoints = []
+            lastBrushPoint = nil
+        }
+        guard activeBrushPoints.count >= 2,
+              let first = activeBrushPoints.first,
+              let last = activeBrushPoints.last else { return }
+        drawings.append(ChartDrawing(tool: .brush, first: first, second: last, points: activeBrushPoints))
+        saveDrawings()
+    }
+
+    /// Smooth quadratic curve through freehand points.
+    private func smoothStrokePath(_ points: [CGPoint]) -> Path {
+        var path = Path()
+        guard let first = points.first else { return path }
+        path.move(to: first)
+        guard points.count > 2 else {
+            for p in points.dropFirst() { path.addLine(to: p) }
+            return path
+        }
+        for i in 1..<(points.count - 1) {
+            let current = points[i]
+            let next = points[i + 1]
+            let mid = CGPoint(x: (current.x + next.x) / 2, y: (current.y + next.y) / 2)
+            path.addQuadCurve(to: mid, control: current)
+        }
+        if let last = points.last { path.addLine(to: last) }
+        return path
     }
 
     private func drawAnnotations(_ context: inout GraphicsContext, plot: CGSize, layout: ChartLayout) {
@@ -2317,17 +2403,35 @@ struct CandleChartCanvas: View {
                     clipped.draw(Text(level.formatted(.number.precision(.fractionLength(0...3)))).font(.caption2).foregroundColor(.yellow),
                                  at: CGPoint(x: left + 3, y: position - 6), anchor: .leading)
                 }
+            case .brush:
+                let anchors = drawing.points ?? [a, b]
+                let pts = anchors.map { CGPoint(x: x($0.time), y: y($0.price)) }
+                clipped.stroke(
+                    smoothStrokePath(pts),
+                    with: .color(.cyan),
+                    style: StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round)
+                )
             }
+        }
+        // In-progress freehand stroke.
+        if activeBrushPoints.count >= 2 {
+            let pts = activeBrushPoints.map { CGPoint(x: x($0.time), y: y($0.price)) }
+            clipped.stroke(
+                smoothStrokePath(pts),
+                with: .color(.cyan.opacity(0.85)),
+                style: StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round)
+            )
         }
     }
 
     private func zoomButton(_ icon: String, title: LocalizedStringKey, active: Bool = false, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: icon)
-                .font(.system(size: serverStyle ? 13 : 11, weight: .semibold))
+                .font(.system(size: serverStyle ? 13 : 11.5, weight: .semibold))
                 .foregroundStyle(active ? Color.white : .primary)
-                .frame(width: serverStyle ? 30 : 26, height: serverStyle ? 28 : 24)
-                .background(active ? Color.accentColor : Color.primary.opacity(0.12), in: RoundedRectangle(cornerRadius: serverStyle ? 7 : 5))
+                .frame(width: serverStyle ? 32 : 28, height: serverStyle ? 30 : 26)
+                .background(active ? Color.accentColor : Color.primary.opacity(0.12), in: RoundedRectangle(cornerRadius: serverStyle ? 7 : 6))
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(title)
@@ -3077,12 +3181,16 @@ private struct NativeChartsView: View {
     var isActive = true
 
     @Environment(\.scenePhase) private var scenePhase
-    @State private var symbol: String = "BTCUSDT"
-    @State private var interval: String = "1d"
-    @State private var lastNonIranInterval: String = "1d"
+    // Persisted chart state so reopening the chart tab restores the exact symbol,
+    // timeframe and layer settings instead of resetting to defaults.
+    @AppStorage("charts_tab_symbol") private var symbol: String = "BTCUSDT"
+    @AppStorage("charts_tab_interval") private var interval: String = "15m"
+    @AppStorage("charts_tab_last_non_iran_interval") private var lastNonIranInterval: String = "15m"
+    @AppStorage("charts_tab_category") private var selectedCategory: ChartMarketCategory = .crypto
+    @AppStorage("charts_tab_manual_symbol") private var hasManualSymbolSelection = false
+    @AppStorage("chart_show_analysis_layers") private var showAnalysisLayers = true
+    @AppStorage("chart_show_alignment_layers") private var showAlignmentLayers = true
     @State private var selectedSignalID: String?
-    @State private var selectedCategory: ChartMarketCategory = .crypto
-    @State private var hasManualSymbolSelection = false
     @AppStorage("chart_show_quick_strip") private var showQuickStrip = true
     @State private var showSymbolPicker = false
 
@@ -3124,6 +3232,23 @@ private struct NativeChartsView: View {
 
     private var pairedSymbol: String? {
         ChartSymbolCatalog.pairedSymbol(for: symbol)
+    }
+
+    /// Keep persisted symbol/timeframe/category consistent after relaunch.
+    private func sanitizePersistedChartState() {
+        let validIntervals = Set(intervals.map(\.id))
+        if !validIntervals.contains(lastNonIranInterval) {
+            lastNonIranInterval = "15m"
+        }
+        if ChartSymbolCatalog.isIranStock(symbol) {
+            interval = "1d"
+        } else if !validIntervals.contains(interval) {
+            interval = validIntervals.contains(lastNonIranInterval) ? lastNonIranInterval : "15m"
+        }
+        let resolvedCategory = ChartSymbolCatalog.category(for: symbol)
+        if resolvedCategory != selectedCategory {
+            selectedCategory = resolvedCategory
+        }
     }
 
     private func liveSignals(for sym: String) -> [OteSignal] {
@@ -3315,24 +3440,24 @@ private struct NativeChartsView: View {
                     VStack(alignment: .leading, spacing: 5) {
                         controlsHeader
                         activeSignalSummaryBanner(signal: signal)
-                        if let levels {
+                        if showAlignmentLayers, let levels {
                             TradePositionLevelsView(levels: levels, reference: signal.priceFormatted, compact: true)
                         }
                         LiveChartPanel(
                             baseURL: vm.cleanedBaseURL,
                             symbol: symbol,
                             interval: effectiveInterval,
-                            overlay: signal.chartOverlay,
+                            overlay: showAnalysisLayers ? signal.chartOverlay : nil,
                             fixedHeight: 375,
                             isActive: isActive,
-                            analysis: activeAnalysis,
+                            analysis: showAnalysisLayers ? activeAnalysis : nil,
                             signal: signal,
-                            tradeLevels: levels,
+                            tradeLevels: showAlignmentLayers ? levels : nil,
                             registeredTrade: trade,
                             usesServerStyle: false,
                             onChartInteractionChange: { isChartInteracting = $0 }
                         )
-                        if let analysisError {
+                        if showAnalysisLayers, let analysisError {
                             Text(isExpiredOnServer ? analysisError : "\(analysisError) محدودهٔ OTE ثبت‌شده نمایش داده می‌شود.")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
@@ -3364,6 +3489,9 @@ private struct NativeChartsView: View {
                 .padding(.horizontal, 12)
                 .padding(.bottom, 8)
             }
+        }
+        .onAppear {
+            sanitizePersistedChartState()
         }
         .task(id: "\(selectedCategory.rawValue)|\(symbol)|\(isActive)") {
             guard isActive else { return }
@@ -3534,6 +3662,9 @@ private struct NativeChartsView: View {
                 selectedCategory = newCategory
                 hasManualSymbolSelection = false
                 syncSmartDefaultSymbol(in: newCategory, force: true)
+                // Persist the auto-picked symbol/timeframe for this category so the
+                // tab reopens stably instead of jumping on every signal refresh.
+                hasManualSymbolSelection = true
             }
         )
     }
@@ -3611,6 +3742,7 @@ private struct NativeChartsView: View {
                     Menu {
                         ForEach(positionSignals) { signal in
                             Button {
+                                hasManualSymbolSelection = true
                                 selectSymbol(
                                     signal.symbol,
                                     forcedInterval: signal.isIranStock ? "1d" : signal.timeframe,
@@ -3637,6 +3769,27 @@ private struct NativeChartsView: View {
                         .foregroundStyle(.green)
                     }
                 }
+
+                // Layer toggles (persisted): analysis/OTE overlays and alignment/power UI.
+                Menu {
+                    Toggle(isOn: $showAnalysisLayers) {
+                        Label("لایه‌های تحلیل و OTE", systemImage: "chart.xyaxis.line")
+                    }
+                    Toggle(isOn: $showAlignmentLayers) {
+                        Label("همسویی بازار و قدرت موج", systemImage: "waveform.path.ecg")
+                    }
+                } label: {
+                    Image(systemName: "square.3.layers.3d")
+                        .font(.caption.weight(.semibold))
+                        .padding(7)
+                        .background(
+                            Color.secondary.opacity(showAnalysisLayers || showAlignmentLayers ? 0.11 : 0.05),
+                            in: RoundedRectangle(cornerRadius: 10)
+                        )
+                        .foregroundStyle(showAnalysisLayers || showAlignmentLayers ? Color.primary : Color.secondary)
+                }
+                .accessibilityLabel("لایه‌های چارت")
+                .buttonStyle(.plain)
 
                 Button {
                     withAnimation(.easeInOut(duration: 0.18)) {
@@ -3701,6 +3854,7 @@ private struct NativeChartsView: View {
                         guard isEnabled else { return }
                         interval = item.id
                         lastNonIranInterval = item.id
+                        hasManualSymbolSelection = true
                     } label: {
                         HStack(spacing: 4) {
                             Text(item.label)
@@ -3745,6 +3899,7 @@ private struct NativeChartsView: View {
                             ForEach(currentSymbolSignals) { sig in
                                 let isCurrent = activeSignal?.id == sig.id
                                 Button {
+                                    hasManualSymbolSelection = true
                                     selectSymbol(sig.symbol, forcedInterval: sig.isIranStock ? "1d" : sig.timeframe, signalID: sig.id)
                                 } label: {
                                     HStack(spacing: 4) {
@@ -3943,7 +4098,7 @@ private struct NativeChartsView: View {
                 }
             }
 
-            if let confluence = signal.confluence {
+            if showAlignmentLayers, let confluence = signal.confluence {
                 WitnessCompactBar(confluence: confluence)
             }
 

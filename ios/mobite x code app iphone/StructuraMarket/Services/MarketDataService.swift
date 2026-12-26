@@ -172,7 +172,75 @@ nonisolated final class RESTMarketDataProvider: MarketDataProvider {
         }.value
     }
 
+    nonisolated static func isSyntheticCryptoIndex(_ symbol: String) -> Bool {
+        let u = symbol.uppercased()
+        return u.hasSuffix(".D") || u.hasPrefix("TOTAL") || u == "OTHERS"
+    }
+
+    /// Reject degenerate flat index series (e.g. partial backend fallback where open==high==low==close).
+    private static func isDegenerateIndexSeries(_ candles: [MarketCandle]) -> Bool {
+        guard candles.count >= 2 else { return true }
+        let tail = candles.suffix(min(3, candles.count))
+        return tail.allSatisfy { abs($0.high - $0.low) < 1e-9 }
+    }
+
+    /// Aggregate market-cap / dominance indices cannot legitimately swing >35% in a single day.
+    nonisolated static func isPlausibleIndexDailyMove(price: Double, previousClose: Double) -> Bool {
+        guard price.isFinite, previousClose.isFinite, price > 0, previousClose > 0 else { return false }
+        return abs(price - previousClose) / previousClose <= 0.35
+    }
+
+    private static func sampleSparkline(from candles: [MarketCandle], points: Int = 7) -> [Double] {
+        guard candles.count > points, points >= 2 else { return candles.map(\.close) }
+        return (0..<points).map { i in
+            let idx = Int((Double(i) / Double(points - 1)) * Double(candles.count - 1))
+            return candles[idx].close
+        }
+    }
+
     func fetchQuote(symbol: String) async throws -> MarketQuote {
+        // Synthetic crypto indices (BTC.D, USDT.D, TOTAL/TOTAL2/TOTAL3): the backend's
+        // `1d` endpoint intermittently computes from a partial/corrupt coin basket
+        // (causing flat bars or bogus +1000% daily deltas). Prefer a 24h `15m` window
+        // that matches the live `5m` tick basket, and guard against >35% anomalies.
+        if Self.isSyntheticCryptoIndex(symbol) {
+            if let intraday = try? await fetchCandles(symbol: symbol, interval: "15m", limit: 97),
+               intraday.count >= 2,
+               !Self.isDegenerateIndexSeries(intraday),
+               let first = intraday.first,
+               let last = intraday.last,
+               Self.isPlausibleIndexDailyMove(price: last.close, previousClose: first.close) {
+                let prev = first.close
+                let change = last.close - prev
+                let pct = change / prev * 100
+                return MarketQuote(
+                    symbol: symbol,
+                    price: last.close,
+                    change: change,
+                    changePercent: pct,
+                    previousClose: prev,
+                    sparkline: Self.sampleSparkline(from: intraday, points: 7),
+                    updatedAt: Date(timeIntervalSince1970: last.time)
+                )
+            }
+            let daily = try await fetchCandles(symbol: symbol, interval: "1d", limit: 8)
+            guard let last = daily.last else { throw MarketDataError.empty(symbol) }
+            let rawPrev = daily.count >= 2 ? daily[daily.count - 2].close : last.open
+            let sane = !Self.isDegenerateIndexSeries(daily) && Self.isPlausibleIndexDailyMove(price: last.close, previousClose: rawPrev)
+            let prev = sane ? rawPrev : last.close
+            let change = sane ? (last.close - rawPrev) : 0
+            let pct = sane ? (change / rawPrev * 100) : 0
+            return MarketQuote(
+                symbol: symbol,
+                price: last.close,
+                change: change,
+                changePercent: pct,
+                previousClose: sane ? prev : nil,
+                sparkline: sane ? daily.suffix(7).map(\.close) : [last.close],
+                updatedAt: Date(timeIntervalSince1970: last.time)
+            )
+        }
+
         let candles = try await fetchCandles(symbol: symbol, interval: "1d", limit: 8)
         guard let last = candles.last else { throw MarketDataError.empty(symbol) }
         let prev = candles.count >= 2 ? candles[candles.count - 2].close : last.open
@@ -270,14 +338,7 @@ nonisolated final class RESTMarketDataProvider: MarketDataProvider {
 
 /// Shared URLSessions with isolated pools so background quote polls never stall chart loads.
 nonisolated enum MarketHTTPSession {
-    static let shared: URLSession = {
-        let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 16
-        config.timeoutIntervalForResource = 28
-        config.waitsForConnectivity = true
-        config.httpMaximumConnectionsPerHost = 8
-        return URLSession(configuration: config)
-    }()
+    static let shared: URLSession = AppNetwork.session
 
     static let tickSession: URLSession = {
         let config = URLSessionConfiguration.default
@@ -921,7 +982,11 @@ final class MarketDataService: ObservableObject {
         var normalized = quote
         normalized.symbol = key
         if let existing = targetCell.quote, existing.updatedAt > normalized.updatedAt {
-            normalized = normalized.applyingPrice(existing.price, at: existing.updatedAt)
+            let compatible = !RESTMarketDataProvider.isSyntheticCryptoIndex(key)
+                || RESTMarketDataProvider.isPlausibleIndexDailyMove(price: existing.price, previousClose: normalized.price)
+            if compatible {
+                normalized = normalized.applyingPrice(existing.price, at: existing.updatedAt)
+            }
         }
         targetCell.apply(normalized)
     }
@@ -1029,6 +1094,14 @@ final class MarketDataService: ObservableObject {
             guard let decoded, !decoded.isEmpty else { return }
             for (_, quote) in decoded {
                 let key = Self.normalize(quote.symbol)
+                // Drop poisoned synthetic-index cache entries (e.g. from older mismatched 1d baskets).
+                if RESTMarketDataProvider.isSyntheticCryptoIndex(key) {
+                    if abs(quote.changePercent) > 35 { continue }
+                    if let prev = quote.previousClose,
+                       !RESTMarketDataProvider.isPlausibleIndexDailyMove(price: quote.price, previousClose: prev) {
+                        continue
+                    }
+                }
                 if self.cells[key]?.quote == nil {
                     self.seedQuote(quote)
                 }
@@ -1155,6 +1228,23 @@ final class MarketDataService: ObservableObject {
             guard let cell = cells[key] else { continue }
             let next: MarketQuote
             if let current = cell.quote {
+                if RESTMarketDataProvider.isSyntheticCryptoIndex(key) {
+                    let isMismatched = current.previousClose.map {
+                        !RESTMarketDataProvider.isPlausibleIndexDailyMove(price: tick.price, previousClose: $0)
+                    } ?? false
+                    let isOutlier = current.price > 0 && abs(tick.price - current.price) / current.price > 0.25
+                    if isMismatched || isOutlier {
+                        // Basket/scale mismatch or outlier from a partial backend basket —
+                        // never display a bogus +1000% jump; throttle re-hydration to once per 15s.
+                        if Date().timeIntervalSince(lastQuoteHydrationAt[key] ?? .distantPast) >= 15 {
+                            lastQuoteHydrationAt[key] = nil
+                            Task { [weak self] in
+                                await self?.hydrateQuoteIfNeeded(symbol: key)
+                            }
+                        }
+                        continue
+                    }
+                }
                 next = current.applyingPrice(tick.price, at: tick.timestamp)
             } else {
                 next = MarketQuote(symbol: key, price: tick.price, updatedAt: tick.timestamp)

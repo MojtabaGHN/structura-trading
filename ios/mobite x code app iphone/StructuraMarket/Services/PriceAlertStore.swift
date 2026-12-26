@@ -207,7 +207,7 @@ struct PriceAlertToastBanner: View {
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(alert.isAbove ? MarketTheme.bullish : MarketTheme.bearish)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("هشدار \(alert.ticker) فعال شد")
+                    Text("هشدار محلی \(alert.ticker) فعال شد")
                         .font(.marketText(13, weight: .semibold))
                         .foregroundStyle(MarketTheme.text)
                     Text("\(alert.directionTitle) \(MarketFormat.price(alert.targetPrice, symbol: symbol))")
@@ -257,6 +257,14 @@ struct SymbolPriceAlertsSheet: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    Label("هشدار محلی روی همین دستگاه", systemImage: "iphone")
+                        .font(.footnote.weight(.semibold))
+                    Text("این هشدار فقط روی این گوشی پایش می‌شود و نوتیفیکیشن محلی می‌دهد؛ به ارسال تلگرام متصل نیست. ارسال سیگنال‌های OTE به تلگرام از سرور انجام می‌شود (بخش سیگنال‌ها و فوروارد تست).")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
                 Section("ثبت هشدار جدید برای \(symbol.ticker)") {
                     Picker("شرط", selection: $isAbove) {
                         Text("بالاتر از ↑").tag(true)
@@ -333,7 +341,7 @@ struct SymbolPriceAlertsSheet: View {
                     }
                 }
             }
-            .navigationTitle("هشدار قیمت")
+            .navigationTitle("هشدار قیمت (محلی)")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -430,8 +438,17 @@ struct AllPriceAlertsSheet: View {
                     }
                 }
             }
-            .navigationTitle("هشدارهای قیمتی")
+            .navigationTitle("هشدارهای قیمتی (محلی)")
             .navigationBarTitleDisplayMode(.inline)
+            .safeAreaInset(edge: .bottom) {
+                Text("هشدارهای قیمتی این بخش محلی و مخصوص همین دستگاه‌اند و با ارسال تلگرام سمت سرور تفاوت دارند.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(.bar)
+            }
             .toolbar {
                 if store.alerts.contains(where: { $0.triggeredAt != nil }) {
                     ToolbarItem(placement: .topBarLeading) {

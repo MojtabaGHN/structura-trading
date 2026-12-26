@@ -122,37 +122,41 @@ struct MarketSymbolDetailScreen: View {
             }
             .accessibilityLabel("بازگشت")
 
-            VStack(alignment: .leading, spacing: 1) {
-                Menu {
-                    ForEach(switcherSymbols) { candidate in
-                        Button {
-                            guard candidate.id != vm.symbol.id else { return }
-                            onSwitchSymbol?(candidate)
-                        } label: {
-                            if candidate.id == vm.symbol.id {
-                                Label(candidate.id, systemImage: "checkmark")
-                            } else {
-                                Text(candidate.id)
+            HStack(spacing: 10) {
+                WatchlistAssetLogoView(symbolID: vm.symbol.id, category: vm.symbol.assetClass.catalogCategory, size: 30)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Menu {
+                        ForEach(switcherSymbols) { candidate in
+                            Button {
+                                guard candidate.id != vm.symbol.id else { return }
+                                onSwitchSymbol?(candidate)
+                            } label: {
+                                if candidate.id == vm.symbol.id {
+                                    Label(candidate.id, systemImage: "checkmark")
+                                } else {
+                                    Text(candidate.id)
+                                }
                             }
                         }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(vm.symbol.isIranStock ? vm.symbol.ticker : vm.symbol.name)
+                                .font(.marketText(18, weight: .bold))
+                                .foregroundStyle(MarketTheme.text)
+                                .lineLimit(1)
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(MarketTheme.secondaryText)
+                        }
                     }
-                } label: {
-                    HStack(spacing: 4) {
-                        Text(vm.symbol.ticker)
-                            .font(.marketText(16, weight: .semibold))
-                            .foregroundStyle(MarketTheme.text)
-                            .environment(\.layoutDirection, vm.symbol.isIranStock ? .rightToLeft : .leftToRight)
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(MarketTheme.secondaryText)
-                    }
+                    Text("\(vm.symbol.ticker) · \(vm.symbol.exchange)")
+                        .font(.marketText(12, weight: .medium))
+                        .foregroundStyle(MarketTheme.secondaryText)
+                        .lineLimit(1)
                 }
-                Text("\(vm.symbol.ticker) · \(vm.symbol.exchangeLocalizedName)")
-                    .font(.marketText(11, weight: .medium))
-                    .foregroundStyle(MarketTheme.secondaryText)
-                    .lineLimit(1)
-                    .environment(\.layoutDirection, .leftToRight)
             }
+            .environment(\.layoutDirection, vm.symbol.isIranStock ? .rightToLeft : .leftToRight)
 
             Spacer()
 
@@ -165,7 +169,7 @@ struct MarketSymbolDetailScreen: View {
                     .foregroundStyle(hasActiveAlerts ? MarketTheme.accent : MarketTheme.text)
                     .frame(width: 34, height: 34)
             }
-            .accessibilityLabel("هشدار قیمت")
+            .accessibilityLabel("هشدار قیمت محلی (بدون ارسال تلگرام)")
 
             ShareMenuButton(symbol: vm.symbol, cell: vm.quoteCell)
         }
@@ -195,12 +199,12 @@ struct MarketSymbolDetailScreen: View {
                     vm.selectRange(range)
                 } label: {
                     Text(range.displayTitle)
-                        .font(.marketText(12.5, weight: selected ? .semibold : .regular))
+                        .font(.marketText(13.5, weight: selected ? .semibold : .medium))
                         .environment(\.layoutDirection, .leftToRight)
                         .foregroundStyle(selected ? MarketTheme.text : MarketTheme.secondaryText)
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 7)
-                        .background(selected ? MarketTheme.chip : Color.clear, in: RoundedRectangle(cornerRadius: 7))
+                        .padding(.vertical, 8)
+                        .background(selected ? MarketTheme.chip : Color.clear, in: RoundedRectangle(cornerRadius: 8))
                 }
                 .buttonStyle(.plain)
             }
@@ -216,11 +220,11 @@ struct MarketSymbolDetailScreen: View {
             onTrade?(vm.symbol)
         } label: {
             Text("معامله")
-                .font(.marketText(16, weight: .bold))
+                .font(.marketText(16.5, weight: .bold))
                 .foregroundStyle(MarketTheme.ctaText)
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 13)
-                .background(MarketTheme.cta, in: RoundedRectangle(cornerRadius: 12))
+                .padding(.vertical, 14)
+                .background(MarketTheme.cta, in: Capsule())
         }
         .buttonStyle(.plain)
     }
@@ -237,7 +241,7 @@ struct MarketSymbolDetailScreen: View {
                     VStack(spacing: 5) {
                         HStack(spacing: 4) {
                             Text(tab.title)
-                                .font(.marketText(13.5, weight: selected ? .semibold : .regular))
+                                .font(.marketText(15, weight: selected ? .semibold : .medium))
                                 .foregroundStyle(selected ? MarketTheme.text : MarketTheme.secondaryText)
                             if tab == .signals && !activeSignals.isEmpty {
                                 Text("\(activeSignals.count)")
@@ -290,8 +294,6 @@ struct MarketSymbolDetailScreen: View {
             }
         case .journal:
             journalTabContent
-        case .stats:
-            SymbolStatsSectionView(chart: vm.chart, symbol: vm.symbol, compact: false)
         }
     }
 
@@ -334,44 +336,89 @@ struct MarketSymbolDetailScreen: View {
 
     @ViewBuilder
     private var journalTabContent: some View {
-        if symbolTrades.isEmpty {
-            emptyTabState(icon: "list.clipboard", text: "هنوز معامله‌ای از این نماد در فوروارد تست ثبت نشده است.")
+        if symbolTrades.isEmpty && activeSignals.isEmpty {
+            emptyTabState(icon: "list.clipboard", text: "هنوز سیگنال یا نتیجهٔ ثبت‌شده‌ای برای این نماد وجود ندارد.")
         } else {
-            let wins = symbolTrades.filter { $0.serverStatus != "unresolved" && $0.status == .target }
-            let stops = symbolTrades.filter { $0.serverStatus != "unresolved" && $0.status == .stop }
-            let closed = wins.count + stops.count
-            let netR = wins.reduce(0.0) { $0 + $1.rrRatio } - Double(stops.count)
-            let wr = closed > 0 ? "\(Int((Double(wins.count) / Double(closed) * 100).rounded()))٪" : "—"
-
             VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 8) {
-                    statBox("کل معاملات", "\(symbolTrades.count)", MarketTheme.text)
-                    statBox("وین‌ریت", wr, MarketTheme.text)
-                    statBox("مجموع R", "\(netR >= 0 ? "+" : "")\(netR.formatted(.number.precision(.fractionLength(1))))", netR >= 0 ? MarketTheme.bullish : MarketTheme.bearish)
-                }
-                ForEach(symbolTrades.prefix(8)) { trade in
-                    HStack(spacing: 8) {
-                        Circle()
-                            .fill(trade.status == .target ? MarketTheme.bullish : (trade.status == .stop ? MarketTheme.bearish : MarketTheme.accent))
-                            .frame(width: 7, height: 7)
-                        Text(trade.label)
-                            .font(.marketText(12.5, weight: .medium))
-                            .foregroundStyle(MarketTheme.text)
-                            .lineLimit(1)
-                        Text(trade.tfLabel)
-                            .font(.marketPrice(10.5))
-                            .foregroundStyle(MarketTheme.tertiaryText)
-                        Spacer()
-                        Text(trade.status == .target ? "+\(trade.rrRatio.formatted(.number.precision(.fractionLength(1))))R" : (trade.status == .stop ? "−1.0R" : "باز"))
-                            .font(.marketPrice(12, weight: .semibold))
-                            .foregroundStyle(trade.status == .target ? MarketTheme.bullish : (trade.status == .stop ? MarketTheme.bearish : MarketTheme.accent))
+                if !activeSignals.isEmpty {
+                    sectionCaption("سیگنال فعال")
+                    ForEach(activeSignals.prefix(3)) { sig in
+                        Button {
+                            onOpenSignalChart?(sig)
+                        } label: {
+                            signalCard(sig)
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .padding(.vertical, 6)
-                    .padding(.horizontal, 10)
-                    .background(MarketTheme.surface, in: RoundedRectangle(cornerRadius: 8))
+                }
+
+                if symbolTrades.isEmpty {
+                    Text("نتیجه‌ای از این نماد در فوروارد تست ثبت نشده است.")
+                        .font(.marketText(12.5))
+                        .foregroundStyle(MarketTheme.secondaryText)
+                        .padding(.vertical, 2)
+                } else {
+                    let wins = symbolTrades.filter { $0.serverStatus != "unresolved" && $0.status == .target }
+                    let stops = symbolTrades.filter { $0.serverStatus != "unresolved" && $0.status == .stop }
+                    let closed = wins.count + stops.count
+                    let netR = wins.reduce(0.0) { $0 + $1.rrRatio } - Double(stops.count)
+                    let wr = closed > 0 ? "\(Int((Double(wins.count) / Double(closed) * 100).rounded()))٪" : "—"
+
+                    sectionCaption("نتیجهٔ معاملات")
+                    HStack(spacing: 10) {
+                        summaryStat("معامله", "\(symbolTrades.count)")
+                        summaryStat("وین‌ریت", wr)
+                        summaryStat("مجموع R", "\(netR >= 0 ? "+" : "")\(netR.formatted(.number.precision(.fractionLength(1))))", color: netR >= 0 ? MarketTheme.bullish : MarketTheme.bearish)
+                    }
+                    .padding(.vertical, 2)
+
+                    ForEach(symbolTrades.prefix(8)) { trade in
+                        tradeRow(trade)
+                    }
                 }
             }
         }
+    }
+
+    private func sectionCaption(_ title: String) -> some View {
+        Text(title)
+            .font(.marketText(11, weight: .semibold))
+            .foregroundStyle(MarketTheme.secondaryText)
+    }
+
+    private func summaryStat(_ title: String, _ value: String, color: Color = MarketTheme.text) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(title)
+                .font(.marketText(10.5))
+                .foregroundStyle(MarketTheme.secondaryText)
+            Text(value)
+                .font(.marketPrice(14, weight: .bold))
+                .foregroundStyle(color)
+                .environment(\.layoutDirection, .leftToRight)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func tradeRow(_ trade: ConfirmedTrade) -> some View {
+        HStack(spacing: 8) {
+            Circle()
+                .fill(trade.status == .target ? MarketTheme.bullish : (trade.status == .stop ? MarketTheme.bearish : MarketTheme.accent))
+                .frame(width: 7, height: 7)
+            Text(trade.label)
+                .font(.marketText(12.5, weight: .medium))
+                .foregroundStyle(MarketTheme.text)
+                .lineLimit(1)
+            Text(trade.tfLabel)
+                .font(.marketPrice(10.5))
+                .foregroundStyle(MarketTheme.tertiaryText)
+            Spacer()
+            Text(trade.status == .target ? "+\(trade.rrRatio.formatted(.number.precision(.fractionLength(1))))R" : (trade.status == .stop ? "−1.0R" : "باز"))
+                .font(.marketPrice(12, weight: .semibold))
+                .foregroundStyle(trade.status == .target ? MarketTheme.bullish : (trade.status == .stop ? MarketTheme.bearish : MarketTheme.accent))
+        }
+        .padding(.vertical, 6)
+        .padding(.horizontal, 10)
+        .background(MarketTheme.surface, in: RoundedRectangle(cornerRadius: 8))
     }
 
     private func emptyTabState(icon: String, text: String) -> some View {
@@ -385,21 +432,6 @@ struct MarketSymbolDetailScreen: View {
             Spacer(minLength: 0)
         }
         .padding(12)
-        .background(MarketTheme.surface, in: RoundedRectangle(cornerRadius: 10))
-    }
-
-    private func statBox(_ title: String, _ value: String, _ color: Color) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(title)
-                .font(.marketText(10.5))
-                .foregroundStyle(MarketTheme.secondaryText)
-            Text(value)
-                .font(.marketPrice(14, weight: .bold))
-                .foregroundStyle(color)
-                .environment(\.layoutDirection, .leftToRight)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(9)
         .background(MarketTheme.surface, in: RoundedRectangle(cornerRadius: 10))
     }
 
@@ -423,6 +455,14 @@ private struct SymbolStatsSectionView: View {
 
     var body: some View {
         if let stats = SymbolDetailViewModel.candleStats(from: chart.candles) {
+            if compact {
+                HStack(spacing: 12) {
+                    compactStat("سقف بازه", MarketFormat.price(stats.high, symbol: symbol), MarketTheme.bullish)
+                    compactStat("کف بازه", MarketFormat.price(stats.low, symbol: symbol), MarketTheme.bearish)
+                    compactStat("تغییر بازه", MarketFormat.percent(stats.changePercent), stats.changePercent >= 0 ? MarketTheme.bullish : MarketTheme.bearish)
+                }
+                .padding(.top, 2)
+            } else {
             VStack(alignment: .leading, spacing: 8) {
                 if !compact {
                     HStack(spacing: 8) {
@@ -467,6 +507,7 @@ private struct SymbolStatsSectionView: View {
                     }
                 }
             }
+            }
         } else if !compact {
             HStack(spacing: 8) {
                 Image(systemName: "chart.bar.xaxis")
@@ -480,6 +521,21 @@ private struct SymbolStatsSectionView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(MarketTheme.surface, in: RoundedRectangle(cornerRadius: 10))
         }
+    }
+
+    private func compactStat(_ title: String, _ value: String, _ color: Color) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(title)
+                .font(.marketText(10))
+                .foregroundStyle(MarketTheme.secondaryText)
+            Text(value)
+                .font(.marketPrice(12.5, weight: .semibold))
+                .foregroundStyle(color)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+                .environment(\.layoutDirection, .leftToRight)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func statCard(_ title: String, _ value: String, _ color: Color) -> some View {
@@ -517,11 +573,12 @@ private struct ChartSectionView: View {
             isLoading: chart.isTransitioning || chart.isLoading,
             resetKey: "\(symbol.id)|\(range.rawValue)",
             initialVisibleBars: range.fetchLimit,
+            priceAxisOnLeading: true,
             onExpand: onExpand,
             onInteractionChange: onInteractionChange
         )
-        .frame(height: 300)
-        // Keep LTR so the price axis stays on the right and expand stays bottom-right.
+        .frame(height: 330)
+        // Keep LTR so candles flow left→right; overview places the price axis on the left like TradingView.
         .environment(\.layoutDirection, .leftToRight)
         .padding(.horizontal, 4)
         .overlay(alignment: .center) {
@@ -584,50 +641,58 @@ private struct PriceHeaderView: View {
     let allTimeChange: (delta: Double, percent: Double)?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 5) {
             if let quote = cell.quote {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                HStack(alignment: .firstTextBaseline, spacing: 7) {
                     Text(MarketFormat.price(quote.price, symbol: symbol))
-                        .font(.marketPrice(30, weight: .bold))
+                        .font(.marketPrice(36, weight: .bold))
                         .foregroundStyle(MarketTheme.text)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
                         .marketPriceFlash(token: cell.flashToken, direction: cell.lastTickDirection)
                     Text(symbol.unit)
-                        .font(.marketText(12, weight: .semibold))
+                        .font(.marketText(14.5, weight: .semibold))
                         .foregroundStyle(MarketTheme.secondaryText)
                 }
                 .environment(\.layoutDirection, .leftToRight)
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        deltaPill(title: "امروز", delta: quote.change, percent: quote.changePercent)
-                        if let allTime = allTimeChange, allTime.delta.isFinite, allTime.percent.isFinite {
-                            deltaPill(title: "کل تاریخچه", delta: allTime.delta, percent: allTime.percent)
-                        }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    changeLine(delta: quote.change, percent: quote.changePercent, label: "امروز", primary: true)
+                    if let allTime = allTimeChange, allTime.delta.isFinite, allTime.percent.isFinite {
+                        changeLine(delta: allTime.delta, percent: allTime.percent, label: "کل تاریخچه", primary: false)
                     }
                 }
             } else {
                 Text("—")
-                    .font(.marketPrice(30, weight: .bold))
+                    .font(.marketPrice(36, weight: .bold))
                     .foregroundStyle(MarketTheme.tertiaryText)
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .environment(\.layoutDirection, symbol.isIranStock ? .rightToLeft : .leftToRight)
     }
 
-    private func deltaPill(title: String, delta: Double, percent: Double) -> some View {
+    private func changeLine(delta: Double, percent: Double, label: String, primary: Bool) -> some View {
         let positive = percent >= 0
         let color = positive ? MarketTheme.bullish : MarketTheme.bearish
-        return HStack(spacing: 4) {
-            Text(title)
-                .font(.marketText(11, weight: .medium))
-                .foregroundStyle(MarketTheme.secondaryText)
-            Text("\(MarketFormat.signed(delta, symbol: symbol)) (\(MarketFormat.percent(percent)))")
-                .font(.marketPrice(11.5, weight: .semibold))
+        let numSize: CGFloat = primary ? 15 : 13.5
+        let labelSize: CGFloat = primary ? 13 : 12.5
+        return HStack(spacing: 6) {
+            Text(MarketFormat.signed(delta, symbol: symbol))
+                .font(.marketPrice(numSize, weight: primary ? .semibold : .medium))
                 .foregroundStyle(color)
                 .lineLimit(1)
                 .environment(\.layoutDirection, .leftToRight)
+            Text(MarketFormat.percent(percent))
+                .font(.marketPrice(numSize, weight: primary ? .semibold : .medium))
+                .foregroundStyle(color)
+                .lineLimit(1)
+                .environment(\.layoutDirection, .leftToRight)
+            Text(label)
+                .font(.marketText(labelSize, weight: .medium))
+                .foregroundStyle(MarketTheme.secondaryText)
+                .lineLimit(1)
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .background(color.opacity(0.10), in: Capsule())
     }
 }
 

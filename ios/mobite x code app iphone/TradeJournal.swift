@@ -361,30 +361,31 @@ struct TradePositionLevelsView: View {
     var body: some View {
         Group {
             if compact {
-                VStack(spacing: 2) {
+                VStack(spacing: 6) {
                     HStack(spacing: 6) {
-                        if levels.isLong {
-                            Label("لانگ", systemImage: "arrow.up.right").foregroundStyle(ChartPalette.up)
-                        } else {
-                            Label("شورت", systemImage: "arrow.down.right").foregroundStyle(ChartPalette.down)
-                        }
+                        Label(levels.isLong ? "لانگ (خرید)" : "شورت (فروش)", systemImage: levels.isLong ? "arrow.up.right" : "arrow.down.right")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(levels.isLong ? ChartPalette.up : ChartPalette.down)
                         Spacer()
                         Text("R:R 1 : \(levels.ratio, format: .number.precision(.fractionLength(0...2)))")
+                            .font(.system(size: 11.5, weight: .bold, design: .monospaced))
                             .environment(\.layoutDirection, .leftToRight)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background(Color.accentColor.opacity(0.12), in: Capsule())
                     }
-                    .font(.system(size: 10, weight: .semibold))
 
-                    HStack(spacing: 6) {
-                        compactLevel("ورود", price: levels.entry, color: .primary)
+                    HStack(spacing: 8) {
+                        compactLevel("نقطه ورود", price: levels.entry, color: .primary)
                         compactLevel("حد ضرر", price: levels.stop, color: ChartPalette.down)
                         compactLevel("تارگت", price: levels.target, color: ChartPalette.up)
                     }
                 }
                 .monospacedDigit()
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(.secondary.opacity(0.08), in: .rect(cornerRadius: 8))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(.secondary.opacity(0.08), in: .rect(cornerRadius: 10))
             } else {
                 VStack(spacing: 6) {
                     HStack {
@@ -415,18 +416,19 @@ struct TradePositionLevelsView: View {
     }
 
     private func compactLevel(_ title: LocalizedStringKey, price: Double, color: Color) -> some View {
-        VStack(spacing: 0.5) {
+        VStack(alignment: .leading, spacing: 2) {
             Text(title)
-                .font(.system(size: 9))
+                .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
             Text(PriceFormatterHelper.format(price, reference: reference))
-                .font(.system(size: 10.5, weight: .semibold))
+                .font(.system(size: 12.5, weight: .bold, design: .monospaced))
                 .foregroundStyle(color)
                 .lineLimit(1)
-                .minimumScaleFactor(0.75)
+                .minimumScaleFactor(0.62)
                 .environment(\.layoutDirection, .leftToRight)
         }
-        .frame(maxWidth: .infinity)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func level(_ title: LocalizedStringKey, price: Double, color: Color) -> some View {
@@ -487,15 +489,7 @@ struct TradePlanCardView: View {
 }
 
 enum TradePriceService {
-    private static let session: URLSession = {
-        let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 12
-        config.timeoutIntervalForResource = 20
-        config.waitsForConnectivity = true
-        config.httpMaximumConnectionsPerHost = 6
-        config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        return URLSession(configuration: config)
-    }()
+    private static let session: URLSession = AppNetwork.session
 
     static func latestPrice(baseURL: String, symbol: String, isIranStock: Bool = false) async throws -> Double {
         let trimmedBase = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -560,6 +554,7 @@ struct TradeReportDocument: FileDocument {
 
 struct TradesJournalView: View {
     @ObservedObject var store: TradeStore
+    @ObservedObject private var lbankStore = LBankExecutionStore.shared
     let chartBaseURL: String
     let onTradeDeleted: (String) async -> String?
     @State private var reportDocument = TradeReportDocument()
@@ -634,7 +629,8 @@ struct TradesJournalView: View {
                         onTradeDeleted: onTradeDeleted
                     )
                 case .filter(let filter):
-                    let matches = filter.trades(in: store.trades)
+                    let lbankIDs = Set(lbankStore.recordsBySignalID.values.filter { $0.status == "submitted" }.map(\.signalId))
+                    let matches = filter.trades(in: store.trades, lbankSignalIDs: lbankIDs)
                     List {
                         if matches.isEmpty {
                             Text("در این بخش معامله‌ای ثبت نشده است.")
@@ -873,6 +869,13 @@ struct TradesJournalView: View {
                 filterChip("باز", value: openCount.formatted(), tint: .blue, filter: .open)
                 filterChip("سود", value: targetTrades.count.formatted(), tint: ChartPalette.up, filter: .target)
                 filterChip("ضرر", value: stopCount.formatted(), tint: ChartPalette.down, filter: .stop)
+            }
+
+            let lbankCount = store.trades.filter { lbankStore.submittedRecord(for: $0.signalId) != nil }.count
+            let telegramOnlyCount = max(0, store.trades.count - lbankCount)
+            HStack(spacing: 8) {
+                filterChip("معامله LBank", value: lbankCount.formatted(), tint: .indigo, filter: .lbankOnly)
+                filterChip("فقط تأیید تلگرام", value: telegramOnlyCount.formatted(), tint: .secondary, filter: .telegramOnly)
             }
 
             if resolvedCount > 0 {
@@ -1130,6 +1133,24 @@ struct TradesJournalView: View {
             .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
 
             HStack(spacing: 8) {
+                let execRecord = lbankStore.submittedRecord(for: trade.signalId)
+                let source: TradeExecutionSource = execRecord != nil ? .lbankFutures : .telegramOnly
+                Label(source.badgeTitle, systemImage: source == .lbankFutures ? "bolt.shield.fill" : "paperplane")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(source == .lbankFutures ? .indigo : .secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background((source == .lbankFutures ? Color.indigo : Color.secondary).opacity(0.12), in: Capsule())
+                if let execRecord {
+                    Text(String(format: "-$%.2f · %dx", execRecord.actualRiskUsd, execRecord.leverage))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.indigo)
+                        .environment(\.layoutDirection, .leftToRight)
+                }
+                Spacer(minLength: 4)
+            }
+
+            HStack(spacing: 8) {
                 Text("R:R 1:\(trade.rrRatio.formatted(.number.precision(.fractionLength(0...2))))")
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
@@ -1177,7 +1198,7 @@ struct TradesJournalView: View {
     }
 
     private enum JournalFilter: Hashable {
-        case all, open, closed, target, stop, review
+        case all, open, closed, target, stop, review, lbankOnly, telegramOnly
 
         var title: LocalizedStringKey {
             switch self {
@@ -1187,10 +1208,12 @@ struct TradesJournalView: View {
             case .target: "سودها"
             case .stop: "ضررها"
             case .review: "نیاز به بررسی"
+            case .lbankOnly: "معامله‌های اجراشده در LBank"
+            case .telegramOnly: "فقط تأیید تلگرام (بدون معامله LBank)"
             }
         }
 
-        func trades(in trades: [ConfirmedTrade]) -> [ConfirmedTrade] {
+        func trades(in trades: [ConfirmedTrade], lbankSignalIDs: Set<String> = []) -> [ConfirmedTrade] {
             let matches = trades.filter { trade in
                 switch self {
                 case .all: true
@@ -1199,6 +1222,8 @@ struct TradesJournalView: View {
                 case .target: trade.status == .target
                 case .stop: trade.status == .stop
                 case .review: trade.serverStatus == "unresolved"
+                case .lbankOnly: lbankSignalIDs.contains(trade.signalId)
+                case .telegramOnly: !lbankSignalIDs.contains(trade.signalId)
                 }
             }
             return matches.sorted { lhs, rhs in
@@ -1217,7 +1242,7 @@ struct TradesJournalView: View {
 
         private func sortDate(for trade: ConfirmedTrade) -> Date {
             switch self {
-            case .all, .open:
+            case .all, .open, .lbankOnly, .telegramOnly:
                 return trade.confirmedAt
             case .closed, .target, .stop:
                 // The server records the five-minute outcome candle, not an exact fill time.

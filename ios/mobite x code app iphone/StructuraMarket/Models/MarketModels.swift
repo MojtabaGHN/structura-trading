@@ -318,8 +318,28 @@ nonisolated enum MarketFormat {
     private static let integerStyle = FloatingPointFormatStyle<Double>(locale: posix)
         .grouping(.automatic)
         .precision(.fractionLength(0))
+    private static let twoDecimalGrouped = FloatingPointFormatStyle<Double>(locale: posix)
+        .grouping(.automatic)
+        .precision(.fractionLength(2))
+    private static let oneDecimalGrouped = FloatingPointFormatStyle<Double>(locale: posix)
+        .grouping(.automatic)
+        .precision(.fractionLength(1))
+    private static let threeDecimalGrouped = FloatingPointFormatStyle<Double>(locale: posix)
+        .grouping(.automatic)
+        .precision(.fractionLength(3))
 
-    /// Format a price with the right precision for its asset class.
+    /// TradingView-style grouped decimal formatting without ugly trailing zeros on deltas.
+    private static func groupedPrice(_ value: Double) -> String {
+        let a = abs(value)
+        if a >= 100 { return twoDecimalGrouped.format(value) }
+        if a >= 1 { return String(format: "%.4f", value) }
+        if a >= 0.01 { return String(format: "%.5f", value) }
+        if a >= 0.0001 { return String(format: "%.7f", value) }
+        if a >= 0.00000001 { return String(format: "%.9f", value) }
+        return String(format: "%.2e", value)
+    }
+
+    /// Format a price with the right precision and thousand separators for its asset class.
     static func price(_ value: Double, symbol: MarketSymbol) -> String {
         if symbol.isIranStock {
             return integerStyle.format(value)
@@ -330,7 +350,7 @@ nonisolated enum MarketFormat {
         if symbol.isDominanceIndex {
             return String(format: "%.2f%%", value)
         }
-        return chartFormatPrice(value)
+        return groupedPrice(value)
     }
 
     static func signed(_ value: Double, symbol: MarketSymbol) -> String {
@@ -346,18 +366,18 @@ nonisolated enum MarketFormat {
             return sign + (displayMag >= 1000 ? String(format: "%.3fT", displayMag / 1000) : String(format: "%.2fB", displayMag))
         }
         if symbol.isDominanceIndex {
-            return sign + String(format: "%.2f%%", displayMag)
+            return sign + String(format: "%.2f", displayMag)
         }
-        return sign + chartFormatPrice(displayMag)
+        return sign + groupedPrice(displayMag)
     }
 
     static func percent(_ value: Double) -> String {
         let normalized = abs(value) < 0.005 ? 0.0 : value
         let sign = normalized >= 0 ? "+" : "−"
-        return sign + String(format: "%.2f%%", abs(normalized))
+        return sign + twoDecimalGrouped.format(abs(normalized)) + "%"
     }
 
-    /// Axis label for candle prices.
+    /// Axis label for candle prices (with TradingView-style thousand separators).
     static func axisPrice(_ value: Double, symbol: MarketSymbol) -> String {
         if symbol.isIranStock {
             return integerStyle.format(value)
@@ -366,10 +386,14 @@ nonisolated enum MarketFormat {
             return value >= 1000 ? String(format: "%.2fT", value / 1000) : String(format: "%.1fB", value)
         }
         if symbol.isDominanceIndex { return String(format: "%.2f%%", value) }
-        if value >= 1000 { return String(format: "%.1f", value) }
-        if value >= 1 { return String(format: "%.3f", value) }
-        if value >= 0.01 { return String(format: "%.4f", value) }
-        if value >= 0.0001 { return String(format: "%.5f", value) }
+        let a = abs(value)
+        if a >= 1000 {
+            return abs(value - value.rounded()) < 0.05 ? integerStyle.format(value) : oneDecimalGrouped.format(value)
+        }
+        if a >= 100 { return twoDecimalGrouped.format(value) }
+        if a >= 1 { return threeDecimalGrouped.format(value) }
+        if a >= 0.01 { return String(format: "%.4f", value) }
+        if a >= 0.0001 { return String(format: "%.5f", value) }
         return String(format: "%.7f", value)
     }
 

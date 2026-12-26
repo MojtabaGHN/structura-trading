@@ -14,6 +14,8 @@ struct MarketCandleChartView: View {
     var resetKey: String = ""
     /// Optional preferred number of bars shown initially (nil = auto-fit full loaded window up to 400 bars).
     var initialVisibleBars: Int? = nil
+    /// Places the price Y-axis on the leading (left) edge (matches TradingView overview chart).
+    var priceAxisOnLeading: Bool = false
     var onExpand: (() -> Void)? = nil
     var onInteractionChange: ((Bool) -> Void)? = nil
 
@@ -35,6 +37,12 @@ struct MarketCandleChartView: View {
     @State private var crosshairY: CGFloat? = nil
     @State private var showCrosshair = false
     @State private var hasInitializedWindow = false
+    // Box/range zoom: drag a rectangle over the chart to zoom into that exact
+    // time + price window (e.g. a 63k → 40k drawdown).
+    @State private var rangeZoomMode = false
+    @State private var selectionStart: CGPoint? = nil
+    @State private var selectionCurrent: CGPoint? = nil
+    @State private var zoomAnimationTask: Task<Void, Never>? = nil
 
     private enum DragMode {
         case none
@@ -43,7 +51,7 @@ struct MarketCandleChartView: View {
         case timeAxis
     }
 
-    private let axisWidth: CGFloat = 62
+    private let axisWidth: CGFloat = 68
     private let timeAxisHeight: CGFloat = 24
     private let rightCandleMargin: CGFloat = 10
 
@@ -64,7 +72,7 @@ struct MarketCandleChartView: View {
     var body: some View {
         ZStack {
             if isLoading {
-                MarketChartSkeleton()
+                MarketChartSkeleton(priceAxisOnLeading: priceAxisOnLeading)
                     .transition(.opacity)
             } else if candles.isEmpty {
                 Color.clear
@@ -80,17 +88,55 @@ struct MarketCandleChartView: View {
                         Spacer()
                         Button(action: onExpand) {
                             Image(systemName: "arrow.up.left.and.arrow.down.right")
-                                .font(.system(size: 13, weight: .semibold))
+                                .font(.system(size: 13.5, weight: .semibold))
                                 .foregroundStyle(MarketTheme.text)
                                 .frame(width: 34, height: 34)
                                 .background(MarketTheme.chip, in: RoundedRectangle(cornerRadius: 8))
                         }
                         .buttonStyle(.plain)
-                        // Keep clear of the right price axis.
-                        .padding(.trailing, axisWidth + 8)
+                        // Keep clear of the right price axis when it sits on the trailing side.
+                        .padding(.trailing, priceAxisOnLeading ? 8 : (axisWidth + 8))
                         .padding(.bottom, timeAxisHeight + 8)
                         .accessibilityLabel("نمایش تمام‌صفحه چارت")
                     }
+                }
+            }
+
+            // Minimal chart controls: box zoom toggle + reset when zoomed/offset.
+            if !isLoading && !candles.isEmpty {
+                VStack {
+                    HStack(spacing: 6) {
+                        chartControlButton(
+                            icon: rangeZoomMode ? "xmark" : "viewfinder",
+                            label: rangeZoomMode ? "لغو زوم ناحیه‌ای" : "زوم ناحیه‌ای",
+                            active: rangeZoomMode
+                        ) {
+                            withAnimation(.easeInOut(duration: 0.15)) {
+                                rangeZoomMode.toggle()
+                                selectionStart = nil
+                                selectionCurrent = nil
+                            }
+                        }
+                        if isViewportModified {
+                            chartControlButton(icon: "arrow.counterclockwise", label: "بازنشانی نما", active: false) {
+                                resetWindow()
+                            }
+                        }
+                        Spacer()
+                        if rangeZoomMode {
+                            Text("روی محدودهٔ موردنظر بکشید")
+                                .font(.marketText(10, weight: .medium))
+                                .foregroundStyle(MarketTheme.secondaryText)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(MarketTheme.canvas.opacity(0.92), in: Capsule())
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .padding(.leading, priceAxisOnLeading ? (axisWidth + 6) : 6)
+                    .padding(.trailing, 6)
+                    .padding(.top, 6)
+                    Spacer()
                 }
             }
         }
@@ -104,6 +150,9 @@ struct MarketCandleChartView: View {
             }
         }
         .onDisappear {
+            zoomAnimationTask?.cancel()
+            zoomAnimationTask = nil
+            rangeZoomMode = false
             endAllInteractions()
         }
         .onChange(of: candles.count) { oldCount, newCount in
@@ -134,6 +183,11 @@ struct MarketCandleChartView: View {
     }
 
     private func resetWindow() {
+        zoomAnimationTask?.cancel()
+        zoomAnimationTask = nil
+        rangeZoomMode = false
+        selectionStart = nil
+        selectionCurrent = nil
         visibleCount = defaultVisibleCount(for: candles.count)
         rightOffset = 0
         priceScale = 1.0
@@ -153,20 +207,52 @@ struct MarketCandleChartView: View {
         showCrosshair = false
         crosshairIndex = nil
         crosshairY = nil
+        selectionStart = nil
+        selectionCurrent = nil
         onInteractionChange?(false)
     }
 
     // MARK: Canvas
 
+    private var isViewportModified: Bool {
+        abs(priceScale - 1) > 0.01 || abs(priceOffset) > 1e-12 || abs(rightOffset) > 0.5 ||
+            abs(visibleCount - defaultVisibleCount(for: candles.count)) > 0.5
+    }
+
+    private func chartControlButton(icon: String, label: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(active ? MarketTheme.ctaText : MarketTheme.text)
+                .frame(width: 30, height: 30)
+                .background(active ? MarketTheme.cta : MarketTheme.chip, in: RoundedRectangle(cornerRadius: 8))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+    }
+
     private var chartCanvas: some View {
         GeometryReader { proxy in
             let size = proxy.size
-            let plotRect = CGRect(x: 0, y: 0, width: max(size.width - axisWidth, 10), height: max(size.height - timeAxisHeight, 10))
+            let plotX: CGFloat = priceAxisOnLeading ? axisWidth : 0
+            let plotRect = CGRect(x: plotX, y: 0, width: max(size.width - axisWidth, 10), height: max(size.height - timeAxisHeight, 10))
             let candlePlotRect = CGRect(x: plotRect.minX, y: plotRect.minY, width: max(plotRect.width - rightCandleMargin, 10), height: plotRect.height)
 
-            Canvas { context, _ in
-                draw(context: context, size: size, plotRect: plotRect, candlePlotRect: candlePlotRect)
+            ZStack(alignment: .topLeading) {
+                Canvas { context, _ in
+                    draw(context: context, size: size, plotRect: plotRect, candlePlotRect: candlePlotRect)
+                }
+                if let start = selectionStart, let current = selectionCurrent {
+                    let rect = clampedSelectionRect(start, current, in: candlePlotRect)
+                    Rectangle()
+                        .fill(MarketTheme.accent.opacity(0.16))
+                        .overlay(Rectangle().stroke(MarketTheme.accent.opacity(0.85), lineWidth: 1))
+                        .frame(width: rect.width, height: rect.height)
+                        .offset(x: rect.minX, y: rect.minY)
+                        .allowsHitTesting(false)
+                }
             }
+            .frame(width: size.width, height: size.height, alignment: .topLeading)
             .contentShape(Rectangle())
             .onTapGesture(count: 2) {
                 withAnimation(.easeOut(duration: 0.18)) {
@@ -186,6 +272,7 @@ struct MarketCandleChartView: View {
             .onChanged { value in
                 switch value {
                 case .second(true, let drag?):
+                    guard !rangeZoomMode else { return }
                     if !showCrosshair {
                         showCrosshair = true
                         onInteractionChange?(true)
@@ -195,7 +282,7 @@ struct MarketCandleChartView: View {
                     let (start, end) = visibleBounds()
                     let shown = max(end - start, 1)
                     let slot = plotRect.width / CGFloat(shown)
-                    let local = Int((drag.location.x / slot).rounded(.down))
+                    let local = Int(((drag.location.x - plotRect.minX) / slot).rounded(.down))
                     let clamped = min(max(local, 0), shown - 1)
                     crosshairIndex = min(start + clamped, total - 1)
                     crosshairY = min(max(drag.location.y, plotRect.minY), plotRect.maxY)
@@ -261,20 +348,25 @@ struct MarketCandleChartView: View {
             gridPath.addLine(to: CGPoint(x: plotRect.maxX, y: gy))
 
             let label = Text(MarketFormat.axisPrice(value, symbol: symbol))
-                .font(.system(size: 9.5))
+                .font(.system(size: 10.5, weight: .medium))
                 .monospacedDigit()
-                .foregroundColor(MarketTheme.tertiaryText)
+                .foregroundColor(MarketTheme.secondaryText)
             // Keep the top/bottom axis labels fully inside the canvas instead of
             // centering them on the edge gridline where they get clipped in half.
-            let labelY = min(max(gy, 6), plotRect.maxY - 6)
-            context.draw(label, at: CGPoint(x: plotRect.maxX + 6, y: labelY), anchor: .leading)
+            let labelY = min(max(gy, 7), plotRect.maxY - 7)
+            if priceAxisOnLeading {
+                context.draw(label, at: CGPoint(x: plotRect.minX - 6, y: labelY), anchor: .trailing)
+            } else {
+                context.draw(label, at: CGPoint(x: plotRect.maxX + 6, y: labelY), anchor: .leading)
+            }
         }
         context.stroke(gridPath, with: .color(MarketTheme.gridLine), lineWidth: 1)
 
         // Subtle axis divider lines so users can feel interactive Y/X axis strips.
+        let dividerX = priceAxisOnLeading ? plotRect.minX : plotRect.maxX
         var axisDivider = Path()
-        axisDivider.move(to: CGPoint(x: plotRect.maxX, y: plotRect.minY))
-        axisDivider.addLine(to: CGPoint(x: plotRect.maxX, y: plotRect.maxY))
+        axisDivider.move(to: CGPoint(x: dividerX, y: plotRect.minY))
+        axisDivider.addLine(to: CGPoint(x: dividerX, y: plotRect.maxY))
         axisDivider.move(to: CGPoint(x: plotRect.minX, y: plotRect.maxY))
         axisDivider.addLine(to: CGPoint(x: plotRect.maxX, y: plotRect.maxY))
         context.stroke(axisDivider, with: .color(MarketTheme.hairline.opacity(0.65)), lineWidth: 0.75)
@@ -341,12 +433,12 @@ struct MarketCandleChartView: View {
             let candle = candles[startIdx + min(localIdx, shown - 1)]
             let rawX = candlePlotRect.minX + (CGFloat(localIdx) + rightPadSlots + 0.5) * slot + shiftX
             if rawX < plotRect.minX - 10 || rawX > plotRect.maxX + 10 { continue }
-            let anchor: UnitPoint = (i == 0 && rawX < 28) ? .leading : ((i == labelCount - 1 && plotRect.maxX - rawX < 28) ? .trailing : .center)
+            let anchor: UnitPoint = (i == 0 && rawX - plotRect.minX < 28) ? .leading : ((i == labelCount - 1 && plotRect.maxX - rawX < 28) ? .trailing : .center)
             let clampedX = min(max(rawX, plotRect.minX + 2), plotRect.maxX - 2)
             let text = Text(formatter.string(from: Date(timeIntervalSince1970: candle.time)))
-                .font(.system(size: 9.5))
+                .font(.system(size: 10.5, weight: .medium))
                 .monospacedDigit()
-                .foregroundColor(MarketTheme.tertiaryText)
+                .foregroundColor(MarketTheme.secondaryText)
             context.draw(text, at: CGPoint(x: clampedX, y: plotRect.maxY + 12), anchor: anchor)
         }
 
@@ -369,11 +461,12 @@ struct MarketCandleChartView: View {
                     style: StrokeStyle(lineWidth: 0.8, dash: [3, 3])
                 )
 
-                // Right-axis price tag
-                let tagRect = CGRect(x: plotRect.maxX + 2, y: closeY - 9, width: axisWidth - 4, height: 18)
-                context.fill(Path(roundedRect: tagRect, cornerRadius: 3), with: .color(MarketTheme.text))
+                // Active-axis price tag
+                let tagX = priceAxisOnLeading ? 2 : (plotRect.maxX + 2)
+                let tagRect = CGRect(x: tagX, y: closeY - 10, width: axisWidth - 4, height: 20)
+                context.fill(Path(roundedRect: tagRect, cornerRadius: 4), with: .color(MarketTheme.text))
                 let priceText = Text(MarketFormat.axisPrice(candle.close, symbol: symbol))
-                    .font(.system(size: 9.5, weight: .semibold))
+                    .font(.system(size: 10, weight: .semibold))
                     .monospacedDigit()
                     .foregroundColor(MarketTheme.canvas)
                 context.draw(priceText, at: CGPoint(x: tagRect.midX, y: tagRect.midY), anchor: .center)
@@ -426,9 +519,23 @@ struct MarketCandleChartView: View {
         DragGesture(minimumDistance: 5)
             .onChanged { value in
                 guard !showCrosshair, !isPinching else { return }
+                // Box zoom selection takes priority over pan/axis drags.
+                if rangeZoomMode {
+                    zoomAnimationTask?.cancel()
+                    zoomAnimationTask = nil
+                    if selectionStart == nil {
+                        selectionStart = clampPoint(value.startLocation, in: candlePlotRect)
+                        onInteractionChange?(true)
+                    }
+                    selectionCurrent = clampPoint(value.location, in: candlePlotRect)
+                    return
+                }
+                zoomAnimationTask?.cancel()
+                zoomAnimationTask = nil
                 if dragMode == .none {
                     let start = value.startLocation
-                    if start.x >= plotRect.maxX - 6 {
+                    let hitPriceAxis = priceAxisOnLeading ? (start.x <= plotRect.minX + 6) : (start.x >= plotRect.maxX - 6)
+                    if hitPriceAxis {
                         dragMode = .priceAxis
                         axisStartScale = priceScale
                         onInteractionChange?(true)
@@ -487,7 +594,17 @@ struct MarketCandleChartView: View {
                     break
                 }
             }
-            .onEnded { _ in
+            .onEnded { value in
+                if rangeZoomMode {
+                    let start = selectionStart ?? clampPoint(value.startLocation, in: candlePlotRect)
+                    let end = selectionCurrent ?? clampPoint(value.location, in: candlePlotRect)
+                    selectionStart = nil
+                    selectionCurrent = nil
+                    rangeZoomMode = false
+                    applyRangeZoom(from: start, to: end, plotRect: plotRect, candlePlotRect: candlePlotRect)
+                    onInteractionChange?(false)
+                    return
+                }
                 dragStartCount = nil
                 dragStartOffset = nil
                 dragStartPriceOffset = nil
@@ -500,10 +617,148 @@ struct MarketCandleChartView: View {
             }
     }
 
+    // MARK: Range (Box) Zoom
+
+    private func clampPoint(_ point: CGPoint, in rect: CGRect) -> CGPoint {
+        CGPoint(
+            x: min(max(point.x, rect.minX), rect.maxX),
+            y: min(max(point.y, rect.minY), rect.maxY)
+        )
+    }
+
+    private func clampedSelectionRect(_ a: CGPoint, _ b: CGPoint, in rect: CGRect) -> CGRect {
+        let pa = clampPoint(a, in: rect)
+        let pb = clampPoint(b, in: rect)
+        return CGRect(
+            x: min(pa.x, pb.x),
+            y: min(pa.y, pb.y),
+            width: abs(pb.x - pa.x),
+            height: abs(pb.y - pa.y)
+        )
+    }
+
+    /// Convert a drag rectangle into a new visible candle window + price range
+    /// and glide there smoothly instead of jumping.
+    private func applyRangeZoom(from start: CGPoint, to end: CGPoint, plotRect: CGRect, candlePlotRect: CGRect) {
+        let total = candles.count
+        guard total >= 2, plotRect.width > 0, plotRect.height > 0 else { return }
+
+        let count = Int(max(5, min(visibleCount, Double(total))))
+        let wholeRightOffset = max(0, Int(rightOffset.rounded(.down)))
+        let fracShift = rightOffset >= 0 ? (rightOffset - floor(rightOffset)) : rightOffset
+        let endIdx = max(1, min(total, total - wholeRightOffset))
+        let startIdx = max(0, endIdx - count)
+        let shown = endIdx - startIdx
+        guard shown > 0 else { return }
+
+        let slot = candlePlotRect.width / CGFloat(max(count, 1))
+        let shiftX = CGFloat(fracShift) * slot
+        let rightPadSlots = CGFloat(max(0, count - shown))
+        let minX = min(start.x, end.x)
+        let maxX = max(start.x, end.x)
+        let minY = min(start.y, end.y)
+        let maxY = max(start.y, end.y)
+
+        guard maxX - minX >= 8, maxY - minY >= 8 else { return }
+
+        func barIndex(atX x: CGFloat) -> Int {
+            let raw = (x - candlePlotRect.minX - shiftX) / max(slot, 1) - rightPadSlots
+            let local = Int(raw.rounded(.down))
+            return max(startIdx, min(endIdx - 1, startIdx + local))
+        }
+        let idxA = barIndex(atX: minX)
+        let idxB = barIndex(atX: maxX)
+        guard idxB > idxA else { return }
+
+        let targetCount = Double(max(8, min(total, idxB - idxA + 1)))
+        let targetOffset = Double(total - (idxB + 1))
+
+        // Invert the active price mapping (including user vertical scale/offset).
+        var hMin = candles[startIdx].low
+        var hMax = candles[startIdx].high
+        for i in (startIdx + 1)..<endIdx {
+            hMin = min(hMin, candles[i].low)
+            hMax = max(hMax, candles[i].high)
+        }
+        let basePad = max((hMax - hMin) * 0.08, hMax * 0.0005)
+        let baseMid = (hMin + hMax) / 2
+        let baseHalf = max((hMax - hMin + basePad * 2) / 2, .ulpOfOne)
+        let minP = baseMid - baseHalf * priceScale + priceOffset
+        let maxP = baseMid + baseHalf * priceScale + priceOffset
+        let priceSpan = max(maxP - minP, .ulpOfOne)
+        func priceAt(y: CGFloat) -> Double {
+            let frac = Double((plotRect.maxY - y) / plotRect.height)
+            return minP + frac * priceSpan
+        }
+        let highPrice = priceAt(y: minY)
+        let lowPrice = priceAt(y: maxY)
+
+        // Recompute the base range of the newly selected candles so we can set
+        // priceScale/priceOffset that frame the chosen vertical range exactly.
+        var nMin = candles[idxA].low
+        var nMax = candles[idxA].high
+        for i in (idxA + 1)...idxB {
+            nMin = min(nMin, candles[i].low)
+            nMax = max(nMax, candles[i].high)
+        }
+        let nPad = max((nMax - nMin) * 0.08, nMax * 0.0005)
+        let nBaseMin = nMin - nPad
+        let nBaseMax = nMax + nPad
+        let nBaseMid = (nBaseMin + nBaseMax) / 2
+        let nBaseHalf = max((nBaseMax - nBaseMin) / 2, .ulpOfOne)
+
+        var targetScale = priceScale
+        var targetPriceOffset = priceOffset
+        if highPrice.isFinite, lowPrice.isFinite, highPrice > lowPrice {
+            let selHalf = (highPrice - lowPrice) / 2
+            targetScale = max(0.25, min(4.0, selHalf / nBaseHalf))
+            targetPriceOffset = (highPrice + lowPrice) / 2 - nBaseMid
+        }
+
+        animateViewport(
+            count: targetCount,
+            offset: targetOffset,
+            scale: targetScale,
+            priceOffset: targetPriceOffset
+        )
+    }
+
+    /// 60fps eased interpolation written directly into the render state so the
+    /// Canvas redraws every frame (smooth regardless of SwiftUI implicit animation).
+    private func animateViewport(count: Double, offset: Double, scale: Double, priceOffset: Double) {
+        zoomAnimationTask?.cancel()
+        let startCount = visibleCount
+        let startOffset = rightOffset
+        let startScale = priceScale
+        let startPO = self.priceOffset
+        let steps = 14
+        zoomAnimationTask = Task { @MainActor in
+            for step in 1...steps {
+                if Task.isCancelled { return }
+                let t = Double(step) / Double(steps)
+                let e = t * t * (3 - 2 * t)
+                visibleCount = startCount + (count - startCount) * e
+                rightOffset = startOffset + (offset - startOffset) * e
+                priceScale = startScale + (scale - startScale) * e
+                self.priceOffset = startPO + (priceOffset - startPO) * e
+                try? await Task.sleep(for: .milliseconds(16))
+            }
+            if !Task.isCancelled {
+                visibleCount = count
+                rightOffset = offset
+                priceScale = scale
+                self.priceOffset = priceOffset
+            }
+        }
+    }
+
     private func pinchGesture() -> some Gesture {
         MagnifyGesture()
             .onChanged { value in
+                guard !rangeZoomMode, !showCrosshair else { return }
                 if !isPinching {
+                    zoomAnimationTask?.cancel()
+                    zoomAnimationTask = nil
                     isPinching = true
                     pinchStartCount = visibleCount
                     onInteractionChange?(true)

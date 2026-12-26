@@ -36,17 +36,17 @@ private struct FloatingTickerQuoteFields: View {
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 1) {
                 Text(symbol.ticker)
-                    .font(.marketText(13, weight: .semibold))
+                    .font(.marketText(14.5, weight: .semibold))
                     .foregroundStyle(MarketTheme.text)
                     .lineLimit(1)
                     .environment(\.layoutDirection, symbol.isIranStock ? .rightToLeft : .leftToRight)
                 if let quote = cell.quote {
                     Text(MarketFormat.percent(quote.changePercent))
-                        .font(.marketPrice(11, weight: .medium))
+                        .font(.marketPrice(12.5, weight: .medium))
                         .foregroundStyle(quote.isPositive ? MarketTheme.bullish : MarketTheme.bearish)
                 } else {
                     Text("—")
-                        .font(.marketPrice(11))
+                        .font(.marketPrice(12.5))
                         .foregroundStyle(MarketTheme.tertiaryText)
                 }
             }
@@ -57,15 +57,16 @@ private struct FloatingTickerQuoteFields: View {
                     color: quote.isPositive ? MarketTheme.bullish : MarketTheme.bearish,
                     lineWidth: 1.5
                 )
-                .frame(width: 54, height: 22)
+                .frame(width: 52, height: 22)
                 .accessibilityHidden(true)
 
                 Text(MarketFormat.price(quote.price, symbol: symbol))
-                    .font(.marketPrice(14, weight: .semibold))
+                    .font(.marketPrice(16, weight: .semibold))
                     .foregroundStyle(MarketTheme.text)
                     .lineLimit(1)
                     .marketPriceFlash(token: cell.flashToken, direction: cell.lastTickDirection)
             }
         }
+        .environment(\.layoutDirection, symbol.isIranStock ? .rightToLeft : .leftToRight)
     }
 }

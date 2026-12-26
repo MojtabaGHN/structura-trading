@@ -262,7 +262,7 @@ struct MarketWatchlistScreen: View {
                         .listRowBackground(MarketTheme.canvas)
                         .listRowSeparator(.visible)
                         .listRowSeparatorTint(MarketTheme.hairline)
-                        .alignmentGuide(.listRowSeparatorLeading) { _ in 64 }
+                        .alignmentGuide(.listRowSeparatorLeading) { _ in 68 }
                         .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                             Button(role: .destructive) {
                                 withAnimation { vm.removeSymbol(id: symbol.id) }
@@ -333,16 +333,16 @@ struct MarketWatchlistScreen: View {
     private func sectionHeader(kind: MarketSectionKind, count: Int) -> some View {
         HStack(spacing: 6) {
             Text(kind.title)
-                .font(.marketText(11, weight: .bold))
+                .font(.marketText(12.5, weight: .bold))
                 .tracking(0.8)
                 .foregroundStyle(kind == .buy ? MarketTheme.bullish : MarketTheme.tertiaryText)
             Text("\(count)")
-                .font(.marketPrice(10, weight: .medium))
+                .font(.marketPrice(11.5, weight: .medium))
                 .foregroundStyle(MarketTheme.tertiaryText)
             Spacer()
         }
         .padding(.horizontal, 16)
-        .padding(.top, 12)
+        .padding(.top, 14)
         .padding(.bottom, 6)
         .background(MarketTheme.canvas)
     }

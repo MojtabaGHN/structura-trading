@@ -154,8 +154,25 @@ const INTERVAL_MS: Record<string, number> = {
   '1d': 24 * 60 * 60 * 1000,
 };
 
+// Bounded LRU-style Map helper so long-running server caches cannot grow RAM indefinitely.
+function setBoundedMapEntry<K, V>(map: Map<K, V>, key: K, value: V, maxEntries: number): void {
+  if (map.has(key)) {
+    map.delete(key);
+  }
+  map.set(key, value);
+  while (map.size > maxEntries) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey === undefined) break;
+    map.delete(oldestKey);
+  }
+}
+
 // In-memory cache: keep historical archive and refresh live tail every 60s
+const MAX_KLINE_CACHE_ENTRIES = 250;
 const klineCache = new Map<string, { fetchedAt: number; source: string; candles: CandleRecord[] }>();
+function setKlineCache(key: string, entry: { fetchedAt: number; source: string; candles: CandleRecord[] }): void {
+  setBoundedMapEntry(klineCache, key, entry, MAX_KLINE_CACHE_ENTRIES);
+}
 const CACHE_TTL_MS = 60_000;
 const INDEX_CACHE_TTL_MS = 90_000;
 const IRAN_STOCK_CACHE_TTL_MS = 15 * 60_000; // 15-minute memory cache for daily TSE candles (Mofid BourseView primary)
@@ -633,7 +650,7 @@ async function getCachedBinanceSeries(symbol: string, interval: string): Promise
     candles = dedupeAndSort(await fetchBinanceRange(symbol, interval, startMs, nowMs));
   }
   if (candles.length > 0 && symbol !== 'BTCUSDT' && symbol !== 'ETHUSDT') {
-    klineCache.set(key, { fetchedAt: Date.now(), source: 'binance-live', candles });
+    setKlineCache(key, { fetchedAt: Date.now(), source: 'binance-live', candles });
   }
   return candles;
 }
@@ -845,7 +862,7 @@ async function buildAndCacheAllCryptoIndices(interval: string): Promise<void> {
     };
     for (const [sym, rows] of Object.entries(indexMap)) {
       if (rows.length > 0) {
-        klineCache.set(`${sym}-${interval}`, {
+        setKlineCache(`${sym}-${interval}`, {
           fetchedAt,
           source: 'cryptocap-index-live',
           candles: rows,
@@ -1465,7 +1482,7 @@ async function fetchBrsApiDailyCandles(
 
     clearBrsApiScannerBackoff();
     const source = 'brsapi-tse-adjusted';
-    klineCache.set(cacheKey, { fetchedAt: Date.now(), source, candles });
+    setKlineCache(cacheKey, { fetchedAt: Date.now(), source, candles });
     return { candles, source };
   })().finally(() => {
     if (brsApiInFlight.get(cacheKey) === job) {
@@ -1804,7 +1821,7 @@ async function fetchIranStockDailyCandles(
   const job = (async (): Promise<{ candles: CandleRecord[]; source: string }> => {
     try {
       const mofidRes = await fetchMofidBourseViewDailyCandles(l18);
-      klineCache.set(cacheKey, {
+      setKlineCache(cacheKey, {
         fetchedAt: Date.now(),
         source: mofidRes.source,
         candles: mofidRes.candles,
@@ -1958,7 +1975,7 @@ app.get('/api/klines', async (req, res) => {
       throw new Error('Exchange returned empty candle series.');
     }
 
-    klineCache.set(cacheKey, { fetchedAt: Date.now(), source, candles });
+    setKlineCache(cacheKey, { fetchedAt: Date.now(), source, candles });
 
     res.json({
       symbol: symDef.id,
@@ -2246,6 +2263,7 @@ const TELEGRAM_CHAT_ID_RE = /^(-?\d{5,20}|@[A-Za-z0-9_]{5,32})$/;
 const SCANNER_CACHE_TTL_MS = 45_000;
 const SCAN_CONCURRENCY = 10;
 
+const MAX_SCANNER_CACHE_ENTRIES = 400;
 const scannerCandleCache = new Map<string, { fetchedAt: number; candles: CandleRecord[] }>();
 const scannerCandleInFlight = new Map<string, Promise<CandleRecord[]>>();
 
@@ -2318,6 +2336,68 @@ const telegramState: TelegramRuntimeState = {
   lastHits: [],
 };
 
+// Debounced, serialized, atomic async JSON writer so persistence never blocks the event loop
+// or corrupts cache files under overlapping writes.
+const pendingJsonWrites = new Map<
+  string,
+  { serialize: () => string; timer: ReturnType<typeof setTimeout> | null }
+>();
+const inFlightJsonWrites = new Map<string, Promise<void>>();
+
+function runAtomicJsonWrite(filePath: string, payload: string): Promise<void> {
+  const prev = inFlightJsonWrites.get(filePath) ?? Promise.resolve();
+  const next = prev
+    .catch(() => {})
+    .then(async () => {
+      const tmpPath = `${filePath}.${process.pid}.tmp`;
+      await fs.promises.writeFile(tmpPath, payload, 'utf8');
+      await fs.promises.rename(tmpPath, filePath);
+    })
+    .catch(() => {
+      // Ignore transient disk write errors
+    });
+  inFlightJsonWrites.set(filePath, next);
+  return next;
+}
+
+function scheduleJsonFileWrite(filePath: string, serialize: () => string, delayMs = 250): void {
+  const existing = pendingJsonWrites.get(filePath);
+  if (existing?.timer) {
+    clearTimeout(existing.timer);
+  }
+  const entry = { serialize, timer: null as ReturnType<typeof setTimeout> | null };
+  entry.timer = setTimeout(() => {
+    pendingJsonWrites.delete(filePath);
+    try {
+      void runAtomicJsonWrite(filePath, entry.serialize());
+    } catch {
+      // Ignore serialization errors
+    }
+  }, delayMs);
+  entry.timer.unref?.();
+  pendingJsonWrites.set(filePath, entry);
+}
+
+async function flushPendingJsonWrites(): Promise<void> {
+  const queued = Array.from(pendingJsonWrites.entries());
+  pendingJsonWrites.clear();
+  for (const [filePath, entry] of queued) {
+    if (entry.timer) clearTimeout(entry.timer);
+    try {
+      void runAtomicJsonWrite(filePath, entry.serialize());
+    } catch {
+      // Ignore serialization errors
+    }
+  }
+  await Promise.allSettled(Array.from(inFlightJsonWrites.values()));
+}
+
+for (const sig of ['SIGINT', 'SIGTERM'] as const) {
+  process.once(sig, () => {
+    void flushPendingJsonWrites().finally(() => process.exit(0));
+  });
+}
+
 // Track highest notified OTE touch level per zone (1 = 0.618, 2 = 0.705, 3 = 0.786)
 // so each symbol alerts strictly ONCE on first touch of each level — never repeated spam!
 const NOTIFIED_CACHE_PATH = path.join(__dirname, '.ote_notified_cache.json');
@@ -2338,15 +2418,13 @@ function loadNotifiedOteCache(): void {
 }
 
 function saveNotifiedOteCache(): void {
-  try {
+  scheduleJsonFileWrite(NOTIFIED_CACHE_PATH, () => {
     const obj: Record<string, number> = {};
     for (const [k, v] of notifiedOteLevelMap.entries()) {
       obj[k] = v;
     }
-    fs.writeFileSync(NOTIFIED_CACHE_PATH, JSON.stringify(obj), 'utf8');
-  } catch {
-    // Ignore transient disk write errors
-  }
+    return JSON.stringify(obj);
+  });
 }
 
 const SIGNALS_HISTORY_PATH = path.join(__dirname, '.ote_signals_history.json');
@@ -2389,11 +2467,7 @@ function loadSignalsHistory(): void {
 }
 
 function saveSignalsHistory(): void {
-  try {
-    fs.writeFileSync(SIGNALS_HISTORY_PATH, JSON.stringify(recentSignals), 'utf8');
-  } catch {
-    // Ignore transient disk write errors
-  }
+  scheduleJsonFileWrite(SIGNALS_HISTORY_PATH, () => JSON.stringify(recentSignals));
 }
 
 function recordTelegramSignal(hit: OteScanHit, touchLevel: 1 | 2 | 3): void {
@@ -2469,12 +2543,9 @@ function loadConfirmedSnapshots(): void {
 }
 
 function saveConfirmedSnapshots(): void {
-  try {
-    const list = Array.from(confirmedAnalysisSnapshots.values());
-    fs.writeFileSync(CONFIRMED_SNAPSHOTS_PATH, JSON.stringify(list), 'utf8');
-  } catch {
-    // Ignore transient disk write errors
-  }
+  scheduleJsonFileWrite(CONFIRMED_SNAPSHOTS_PATH, () =>
+    JSON.stringify(Array.from(confirmedAnalysisSnapshots.values()))
+  );
 }
 
 function findConfirmedSnapshot(
@@ -2542,11 +2613,8 @@ function getCurrentScannerFilters(): FeedScannerFilters {
 }
 
 function saveSignalDecisionsToDisk(states: PersistedSignalState[]): void {
-  try {
-    fs.writeFileSync(SIGNAL_DECISIONS_PATH, JSON.stringify(states), 'utf8');
-  } catch {
-    // Ignore transient disk write errors
-  }
+  const snapshot = states;
+  scheduleJsonFileWrite(SIGNAL_DECISIONS_PATH, () => JSON.stringify(snapshot));
 }
 
 const signalFeedStore = new SignalFeedStore({
@@ -3138,7 +3206,7 @@ async function fetchBtcCrossCandles(
         }
         const r = await fetchBinanceSymbolCandles(coinUsdtSymbol, interval);
         if (r.candles.length >= 40) {
-          klineCache.set(`${coinUsdtSymbol}-${interval}`, {
+          setKlineCache(`${coinUsdtSymbol}-${interval}`, {
             fetchedAt: Date.now(),
             source: r.source,
             candles: r.candles,
@@ -3153,7 +3221,7 @@ async function fetchBtcCrossCandles(
         }
         const r = await fetchBinanceSymbolCandles('BTCUSDT', interval);
         if (r.candles.length >= 40) {
-          klineCache.set(`BTCUSDT-${interval}`, {
+          setKlineCache(`BTCUSDT-${interval}`, {
             fetchedAt: Date.now(),
             source: r.source,
             candles: r.candles,
@@ -3251,7 +3319,12 @@ async function fetchScannerCandles(symDef: SymbolDefinition, interval: Timeframe
     }
 
     if (candles.length >= 40) {
-      scannerCandleCache.set(cacheKey, { fetchedAt: Date.now(), candles });
+      setBoundedMapEntry(
+        scannerCandleCache,
+        cacheKey,
+        { fetchedAt: Date.now(), candles },
+        MAX_SCANNER_CACHE_ENTRIES
+      );
     }
     return candles;
   })().finally(() => {
@@ -5651,7 +5724,7 @@ async function fetchDeeperChartCandles(
     if (interval === '1d') {
       const full = await fetchBinanceSymbolCandles(symDef.id, interval);
       if (full.candles.length > 0) {
-        klineCache.set(cacheKey, { fetchedAt: Date.now(), source: full.source, candles: full.candles });
+        setKlineCache(cacheKey, { fetchedAt: Date.now(), source: full.source, candles: full.candles });
       }
       return full.candles;
     }
@@ -5665,7 +5738,7 @@ async function fetchDeeperChartCandles(
     }
     const rows = dedupeAndSort(await fetchBinanceRange(symDef.id, interval, startMs, nowMs));
     if (rows.length > 0) {
-      klineCache.set(cacheKey, { fetchedAt: Date.now(), source: 'binance-live', candles: rows });
+      setKlineCache(cacheKey, { fetchedAt: Date.now(), source: 'binance-live', candles: rows });
     }
     return rows;
   }

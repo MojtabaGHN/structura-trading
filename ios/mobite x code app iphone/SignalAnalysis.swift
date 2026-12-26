@@ -296,6 +296,111 @@ nonisolated struct AnalysisPalette: Codable {
     let pillBorder: String?
 }
 
+// MARK: - Live pair confluence (/api/confluence)
+
+/// Server-side live structure snapshot for a symbol's witnesses (including
+/// its BTC/USDT pair). Used by the paired chart so every timeframe can show
+/// the server's current OTE zone / trend even when no active signal exists.
+nonisolated struct PairConfluenceSnapshot: Codable {
+    let symbol: String?
+    let timeframe: String?
+    let primaryDirection: String?
+    let primaryInOte: Bool?
+    let witnesses: [PairConfluenceWitness]
+    let alignedCount: Int?
+    let totalCount: Int?
+    let updatedAt: Double?
+}
+
+nonisolated struct PairConfluenceWitness: Codable {
+    let symbol: String
+    let ticker: String?
+    let faName: String?
+    let role: String?
+    let relation: String?
+    let trend: String?
+    let price: Double?
+    let ote: PairConfluenceZone?
+    let pendingOte: PairConfluenceZone?
+    let aligned: Bool?
+    let strongOte: Bool?
+    let verdictFa: String?
+}
+
+nonisolated struct PairConfluenceZone: Codable {
+    let kind: String?
+    let scope: String?
+    let label: String?
+    let direction: String?
+    let startPrice: Double?
+    let endPrice: Double?
+    let fib618: Double?
+    let fib786: Double?
+    let retracementPct: Double?
+
+    var chartOverlay: ChartOverlay? {
+        guard let f618 = fib618, let f786 = fib786,
+              f618.isFinite, f786.isFinite, f618 > 0, f786 > 0, f618 != f786 else { return nil }
+        let resolvedDirection = direction
+            ?? (startPrice.flatMap { sp in endPrice.map { $0 > sp ? "bullish" : "bearish" } })
+        guard let resolvedDirection, ["bullish", "bearish"].contains(resolvedDirection) else { return nil }
+        return ChartOverlay(
+            zoneLow: min(f618, f786),
+            zoneHigh: max(f618, f786),
+            fib618: f618,
+            fib786: f786,
+            isBuy: resolvedDirection == "bullish"
+        )
+    }
+}
+
+enum PairConfluenceService {
+    private actor Cache {
+        private var entries: [String: (snapshot: PairConfluenceSnapshot, savedAt: Date)] = [:]
+
+        func get(_ key: String) -> PairConfluenceSnapshot? {
+            guard let entry = entries[key], Date().timeIntervalSince(entry.savedAt) < 15 else { return nil }
+            return entry.snapshot
+        }
+
+        func set(_ key: String, _ snapshot: PairConfluenceSnapshot) {
+            entries[key] = (snapshot, Date())
+            if entries.count > 32 {
+                entries = entries.filter { Date().timeIntervalSince($0.value.savedAt) < 60 }
+            }
+        }
+    }
+
+    private static let cache = Cache()
+    private static let session: URLSession = AppNetwork.session
+
+    static func fetch(baseURL: String, symbol: String, timeframe: String) async -> PairConfluenceSnapshot? {
+        let trimmed = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !trimmed.isEmpty, !symbol.isEmpty else { return nil }
+        let key = "\(trimmed)|\(symbol.uppercased())|\(timeframe.lowercased())"
+        if let hit = await cache.get(key) { return hit }
+        guard var comps = URLComponents(string: trimmed + "/api/confluence") else { return nil }
+        comps.queryItems = [
+            URLQueryItem(name: "symbol", value: symbol),
+            URLQueryItem(name: "interval", value: timeframe)
+        ]
+        guard let url = comps.url else { return nil }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 15
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        do {
+            let (data, response) = try await session.data(for: request)
+            try Task.checkCancellation()
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else { return nil }
+            let snapshot = try JSONDecoder().decode(PairConfluenceSnapshot.self, from: data)
+            await cache.set(key, snapshot)
+            return snapshot
+        } catch {
+            return nil
+        }
+    }
+}
+
 enum SignalAnalysisService {
     private static let pathDisallowedChars = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
     private static let slashSet = CharacterSet(charactersIn: "/")
@@ -439,15 +544,7 @@ enum SignalAnalysisService {
     }
 
     private static let cache = LiveCache()
-    private static let session: URLSession = {
-        let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 20
-        config.timeoutIntervalForResource = 35
-        config.waitsForConnectivity = true
-        config.httpMaximumConnectionsPerHost = 6
-        config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        return URLSession(configuration: config)
-    }()
+    private static let session: URLSession = AppNetwork.session
 
     static func cachedLive(baseURL: String, signalID: String, wide: Bool = false) async -> SignalAnalysisResponse? {
         await cache.get("\(baseURL)|\(signalID)|\(wide)")
