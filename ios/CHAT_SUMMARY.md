@@ -168,3 +168,24 @@
   - ابزار جدید «قلم آزاد (رسم دستی)» در `DrawingTool.brush` با ذخیرهٔ نقاط (`ChartDrawing.points`)، رسم زندهٔ منحنی نرم روی Canvas، و غیرفعال‌شدن کراس‌هیر نگه‌داشتن در حالت ترسیم.
 - **تب چارت زنده (`LiveChartView.swift` `NativeChartsView`):** ذخیرهٔ پایدار نماد، تایم‌فریم (پیش‌فرض ۱۵m)، دسته، آخرین تایم‌فریم غیرایرانی و انتخاب دستی در `@AppStorage`؛ اعتبارسنجی/بازیابی در `sanitizePersistedChartState`؛ افزودن منوی «لایه‌های چارت» با دو کلید پایدار «لایه‌های تحلیل و OTE» و «همسویی بازار و قدرت موج»؛ همگام‌ماندن `activeSignal` با نماد/تایم‌فریم انتخاب‌شده.
 - **وضعیت:** `BuildProject` با **۰ خطا** و تنها وارنینگ بی‌ضرر AppIntents tool؛ پیش‌نمایش `SymbolDetailScreen` رندر و بررسی شد؛ پاسخ زندهٔ `/api/confluence` برای OPUSDT/OPBTC 5m تست شد.
+
+## ۱۱. اتصال مستقیم LBank API V3 (فیوچرز)، حذف کامل رله و وضعیت ارتقای حساب (کامیت `2f5dd3e`)
+- **حذف کامل رله میانی:** `LBankRelayClient.swift` حذف شد و تمام کدهای مربوط به proxy/relay از `LBankFuturesClient.swift` و `ContentView.swift` پاک شد. (پوشهٔ محلی `relay-server/` برای جلوگیری از ارسال IP خصوصی Tailscale روی دیسک ماند و کامیت نشد.)
+- **مهاجرت کامل به LBank API V3 (`openapi.lbank.com`):**
+  - مسیر قدیمی `lbkperp.lbank.com/cfd/openApi/v1/prv/*` در سطح OpenResty با `HTTP 403 Forbidden` مسدود بود.
+  - پیاده‌سازی امضای V3 (`METHOD\nPATH\nQUERY\nBODY_HASH\nTIMESTAMP_NS\nNONCE` با `HMAC-SHA256` hex کوچک)، هدرهای `ex-api-key`, `ex-timestamp`, `ex-nonce`, `ex-signature`, `ex-client-type: API`.
+  - کالیبراسیون زمان با `POST /api/v3/market/time`، قوانین قرارداد با `POST /api/v3/market/symbols`، تست اتصال با `GET /api/v3/account/wallet-balance?category=linear&coins=USDT`، و ثبت سفارش با `POST /api/v3/position/set-leverage` + `POST /api/v3/order/create`.
+  - افزودن پیام‌های خطای فارسی (`1710003`, `1710004`, `1710005`–`1710008`, `1710015`, `1710016`, `1710018`, `1710019`, `1710022`)، قابلیت انتخاب متن خطا (`.textSelection(.enabled)`) و تست تشخیصی خودکار ۳ اندپوینت دیگر (`spot`, `positions`, `feeRate`) هنگام دریافت `1710004`/`1710015`.
+- **نتیجهٔ تست زنده روی آیفون:**
+  - خطاهای `403 openresty` و `1710016` (IP allowlist) با IP ثابت `57.129.162.95` کاملاً برطرف شدند.
+  - هر ۴ اندپوینت V3 پاسخ `wallet=1710004 | spot=1710004 | positions=1710004 | feeRate=1710004` دادند؛ چون حساب `LBA7H14008` هنوز روی **موتور معاملاتی قدیمی (V2)** است (کلیدهای V2 روی `api.lbkex.com` همچنان `200` می‌دهند).
+- **وضعیت ارتقای حساب LBank:**
+  - فرم رسمی ارتقا به V3 برای `LBA7H14008` با موفقیت ثبت شد (`我们已收到您的回答` — حداکثر تا **۴۸ ساعت**).
+  - در `Additional Notes` درخواست فعال‌سازی اندپوینت‌های بتای ثبت سفارش (`order/create` و `set-leverage`) برای جلوگیری از `1710018` نیز ثبت شد.
+- **مخزن گیت‌هاب جدید:** `https://github.com/MojtabaGHN/structura-trading.git` (شاخهٔ `main`).
+- **اقدامات باقی‌مانده روی مک شرکت:**
+  1. `git pull` از مخزن جدید و باز کردن `ios/mobite x code app iphone.xcodeproj`.
+  2. اطمینان از حذف کلیدهای قدیمی از «API من» در LBank تا ارتقا رد نشود.
+  3. بعد از ریدایرکت شدن `https://www.lbank.com/futures/btcusdt` به `/perpetual/btcusdt`، ساخت یک API Key جدید روی **موتور معاملاتی جدید (V3)** با IP ثابت `57.129.162.95` و مجوز خواندن/ترید/فیوچرز (`Withdraw`/`Transfer` خاموش)، ذخیره در اپ و اجرای «تست اتصال به LBank».
+  4. در صورت مشاهدهٔ `1710018` هنگام ثبت سفارش، پیگیری فعال‌سازی beta از پشتیبانی/BD صرافی.
+  5. بعد از راه‌اندازی نهایی، کلیدهای قدیمی/افشاشده حتماً حذف/چرخانده شوند.
