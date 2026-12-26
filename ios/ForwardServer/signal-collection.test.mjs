@@ -32,6 +32,33 @@ test('persists all observations, sends only claimed eligible signals, and does n
   assert.equal(calls.length, 3);
 });
 
+test('deduplicates multiple strategies for the same symbol, timeframe, and direction keeping highest priority', async () => {
+  const base = { symbol: 'SUIUSDT', ticker: 'SUI/USDT', category: 'crypto', timeframe: '5m', direction: 'bullish',
+    detectedAtMs: 1000, confluence: { pairSymbol: 'SUIBTC', pairTicker: 'SUI/BTC', pairDirection: 'bullish', relation: 'same', status: 'strong_ote' } };
+  const chochMajor = { ...base, stableZoneId: 'z1', signalId: 's1', kind: 'CHoCH', scope: 'major',
+    strategy: { id: 'ote_choch_major', name: 'OTE CHoCH Major', version: '1.0' } };
+  const chochMinor = { ...base, stableZoneId: 'z2', signalId: 's2', kind: 'CHoCH', scope: 'sub',
+    strategy: { id: 'ote_choch_minor', name: 'OTE CHoCH Minor', version: '1.0' } };
+  const bosMajor = { ...base, stableZoneId: 'z3', signalId: 's3', kind: 'BOS', scope: 'major',
+    strategy: { id: 'ote_bos_major', name: 'OTE BOS Major', version: '1.0' } };
+  const calls = [];
+  const fetcher = async (url, options) => {
+    calls.push({ url: String(url), options });
+    if (calls.length === 1) return Response.json({ ok: true, items: [chochMajor, chochMinor, bosMajor], totalActiveCount: 3,
+      lastScanAtMs: 2000, scanCoverage: { scanAtMs: 2000, successfulPairs: ['SUIUSDT:5m', 'SUIBTC:5m'] } });
+    if (calls.length === 2) return Response.json([
+      { type: 'initial', signal: chochMajor },
+      { type: 'initial', signal: chochMinor },
+      { type: 'initial', signal: bosMajor },
+    ]);
+    return Response.json({ ok: true });
+  };
+  const result = await collectSignalNotifications({ ...config, fetcher });
+  assert.deepEqual(result, { observed: 3, claimed: 3, sent: 1, deduplicated: 2 });
+  assert.equal(calls.length, 3);
+  assert.match(JSON.parse(calls[2].options.body).text, /OTE BOS Major/);
+});
+
 test('promotion message includes BTC and explicit total statuses', async () => {
   const multi = { ...hit, confluence: { ...hit.confluence, marketWitnesses: [
     { symbol: 'BTCUSDT', status: 'aligned_ote', direction: 'bullish' },

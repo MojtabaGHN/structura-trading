@@ -26,8 +26,9 @@ export function createSignalWorker({ projectURL, secretKey, marketURL, botToken,
         return Response.json({ ok: delivered }, { status: delivered ? 200 : 502 });
       }
       const result = await collectSignalNotifications({ projectURL, secretKey, marketURL, botToken, chatId, fetcher });
-      return Response.json({ ok: result.sent === result.claimed, ...result },
-        { status: result.sent === result.claimed ? 200 : 502 });
+      const expected = result.claimed - (result.deduplicated ?? 0);
+      return Response.json({ ok: result.sent === expected, ...result },
+        { status: result.sent === expected ? 200 : 502 });
     } catch (error) {
       // Never return arbitrary errors: a network exception can contain a secret-bearing URL.
       const safeErrors = new Set(['Telegram bot token missing or invalid', 'Telegram chat ID missing or invalid', 'Signal feed unavailable',
