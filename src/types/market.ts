@@ -70,6 +70,7 @@ export interface StructureBreak {
   isLowerTfOverlay?: boolean;
   isConfluence?: boolean;
   isInternal?: boolean;
+  bosNumber?: number;
 }
 
 export type PendingTargetKind = 'CHoCH M' | 'CHoCH m' | 'BOS' | 'BOS m';
@@ -85,6 +86,7 @@ export interface PendingChochTarget {
   sourceTf?: TimeframeId;
   isLowerTfOverlay?: boolean;
   isConfluence?: boolean;
+  bosNumber?: number;
 }
 
 export interface CycleFrame {
@@ -162,6 +164,7 @@ export interface OteZone {
   label: OteLabel;
   direction: 'bullish' | 'bearish';
   breakId: string;
+  bosNumber?: number;
   startIndex: number;
   endIndex: number;
   startTime: number;
@@ -347,6 +350,7 @@ export interface OteScanHit {
   kind: 'BOS' | 'CHoCH';
   scope: 'major' | 'sub';
   label: OteLabel;
+  bosNumber?: number;
   direction: 'bullish' | 'bearish';
   price: number;
   fib618: number;

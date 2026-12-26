@@ -3524,6 +3524,9 @@ async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
                 kind: zone.kind,
                 scope: zone.scope,
                 label: zone.label,
+                ...(zone.kind === 'BOS' && typeof zone.bosNumber === 'number' && zone.bosNumber >= 1
+                  ? { bosNumber: zone.bosNumber }
+                  : {}),
                 direction: zone.direction,
                 price: latest.close,
                 fib618: zone.fib618,
@@ -3764,11 +3767,25 @@ async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
       for (const ctx of foundContexts) {
         const hit = ctx.hit;
         const verifiedTriggerBreak = findTriggerBreak(ctx.analysis, ctx.zone);
+        const resolvedBosNumber =
+          hit.kind === 'BOS'
+            ? (hit.bosNumber ??
+                ctx.zone.bosNumber ??
+                (verifiedTriggerBreak?.type === 'BOS' ? verifiedTriggerBreak.bosNumber : undefined))
+            : undefined;
+        if (
+          typeof resolvedBosNumber === 'number' &&
+          Number.isInteger(resolvedBosNumber) &&
+          resolvedBosNumber >= 1
+        ) {
+          hit.bosNumber = resolvedBosNumber;
+        }
         hit.strategy = buildSignalStrategyInfo(hit.kind, hit.scope);
         hit.signalReason = buildSignalReasonInfo({
           kind: hit.kind,
           scope: hit.scope,
           direction: hit.direction,
+          bosNumber: hit.bosNumber ?? null,
           triggerBreak: verifiedTriggerBreak,
           touchType: hit.touchType,
           touchLevel: hit.touchLevel ?? null,
@@ -4791,11 +4808,24 @@ async function buildLiveSignalAnalysis(
   });
 
   const analyzedAtMs = asFrozen ? (confirmedAtMs ?? nowMs) : Date.now();
+  const rawAnalysisBosNum =
+    hit.kind === 'BOS'
+      ? (primaryRes.primaryGeometry?.oteZone.bosNumber ??
+          primaryRes.primaryGeometry?.triggerBreak?.bosNumber ??
+          hit.bosNumber)
+      : undefined;
+  const resolvedBosNumber =
+    typeof rawAnalysisBosNum === 'number' &&
+    Number.isInteger(rawAnalysisBosNum) &&
+    rawAnalysisBosNum >= 1
+      ? rawAnalysisBosNum
+      : undefined;
   const signalStrategy = buildSignalStrategyInfo(hit.kind, hit.scope);
   const signalReason = buildSignalReasonInfo({
     kind: hit.kind,
     scope: hit.scope,
     direction: hit.direction,
+    bosNumber: resolvedBosNumber ?? null,
     triggerBreak: primaryRes.primaryGeometry?.triggerBreak ?? null,
     touchType: primaryRes.primaryGeometry?.liveCandle.touchType ?? hit.touchType ?? null,
     touchLevel: primaryRes.primaryGeometry?.liveCandle.touchLevel ?? hit.touchLevel ?? null,
@@ -4831,6 +4861,7 @@ async function buildLiveSignalAnalysis(
       structureKind: hit.kind,
       structureScope: hit.scope,
       label: hit.label,
+      ...(resolvedBosNumber !== undefined ? { bosNumber: resolvedBosNumber } : {}),
       strategy: signalStrategy,
       signalReason,
       sensitivity: telegramState.sensitivity,
@@ -4881,6 +4912,9 @@ function serializeFeedItemAsMobileSignal(item: FeedSignalItem) {
     kind: item.kind,
     scope: item.scope,
     label: item.label,
+    ...(typeof item.bosNumber === 'number' && item.bosNumber >= 1
+      ? { bosNumber: item.bosNumber }
+      : {}),
     strategy: item.strategy,
     signalReason: item.signalReason,
     direction: item.direction,
@@ -5119,6 +5153,18 @@ app.get(
       const sendFrozenSnapshot = (snap: SignalAnalysisResponse) => {
         const nowMs = Date.now();
         const ageMs = Math.max(0, nowMs - snap.analyzedAtMs);
+        const rawFrozenBosNum =
+          snap.signal.structureKind === 'BOS'
+            ? (snap.signal.bosNumber ??
+                snap.signal.geometry?.oteZone.bosNumber ??
+                snap.signal.geometry?.triggerBreak?.bosNumber)
+            : undefined;
+        const frozenBosNumber =
+          typeof rawFrozenBosNum === 'number' &&
+          Number.isInteger(rawFrozenBosNum) &&
+          rawFrozenBosNum >= 1
+            ? rawFrozenBosNum
+            : undefined;
         const strategy =
           snap.signal.strategy ??
           buildSignalStrategyInfo(snap.signal.structureKind, snap.signal.structureScope);
@@ -5128,6 +5174,7 @@ app.get(
             kind: snap.signal.structureKind,
             scope: snap.signal.structureScope,
             direction: snap.signal.direction,
+            bosNumber: frozenBosNumber ?? null,
             triggerBreak: snap.signal.geometry?.triggerBreak ?? null,
             touchType: snap.signal.geometry?.liveCandle.touchType ?? null,
             touchLevel: snap.signal.geometry?.liveCandle.touchLevel ?? null,
@@ -5142,6 +5189,7 @@ app.get(
           ...snap,
           signal: {
             ...snap.signal,
+            ...(frozenBosNumber !== undefined ? { bosNumber: frozenBosNumber } : {}),
             strategy,
             signalReason,
           },

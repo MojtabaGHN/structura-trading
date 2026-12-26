@@ -83,6 +83,7 @@ export interface FeedSignalItem {
   kind: 'BOS' | 'CHoCH';
   scope: 'major' | 'sub';
   label: OteLabel;
+  bosNumber?: number;
   strategy: SignalStrategyInfo;
   signalReason: SignalReasonInfo;
   direction: 'bullish' | 'bearish';
@@ -375,6 +376,7 @@ function computeSnapshotContentHash(
       id: i.id,
       stableZoneId: i.stableZoneId,
       orderIndex: i.orderIndex,
+      bosNumber: i.bosNumber ?? null,
       price: i.price,
       retracementPct: i.retracementPct,
       touchLevel: i.touchLevel,
@@ -718,6 +720,14 @@ export class SignalFeedStore {
       const encodedId = encodeURIComponent(canonicalId);
       const idx = items.length;
 
+      const validBosNumber =
+        hit.kind === 'BOS' &&
+        typeof hit.bosNumber === 'number' &&
+        Number.isInteger(hit.bosNumber) &&
+        hit.bosNumber >= 1
+          ? hit.bosNumber
+          : undefined;
+
       const strategy = hit.strategy ?? buildSignalStrategyInfo(hit.kind, hit.scope);
       const signalReason =
         hit.signalReason ??
@@ -725,6 +735,7 @@ export class SignalFeedStore {
           kind: hit.kind,
           scope: hit.scope,
           direction: hit.direction,
+          bosNumber: validBosNumber ?? null,
           touchType: hit.touchType,
           touchLevel: hit.touchLevel ?? null,
           retracementPct: hit.retracementPct,
@@ -750,6 +761,7 @@ export class SignalFeedStore {
         kind: hit.kind,
         scope: hit.scope,
         label: hit.label,
+        ...(validBosNumber !== undefined ? { bosNumber: validBosNumber } : {}),
         strategy,
         signalReason,
         direction: hit.direction,

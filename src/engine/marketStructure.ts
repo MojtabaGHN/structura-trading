@@ -1526,14 +1526,33 @@ export function analyzeMarketStructure(
       }
 
       // Universal Minor CHoCH (CHoCH m) rule for Bullish trend:
-      // After the highest high of the current major leg, the live CHoCH m bearish level is ALWAYS
-      // the true LOWEST point after that high (strictly above Protected Low / CHoCH M).
+      // - Before minor counter-structure fires (or while minorDir === 'bullish'), the live CHoCH m
+      //   bearish level is the true LOWEST point after the current major leg high.
+      // - Once bearish minor counter-structure has fired (`minorFired && minorDir === 'bearish'`),
+      //   the live CHoCH m bullish reversal level is `state.minorProt` (strictly below Major BOS).
       const anchorHighIdx = state.targetHigh ? state.targetHigh.index : state.legExtIdx;
       const anchorHighPrice = state.targetHigh ? state.targetHigh.price : state.legExtPrice;
       const lastAtr = atrSeries[lastIdx] || 0;
       const lastIntThresh = Math.max(lastAtr * cfg.internalAtrMult, lastClosePrice * intMinPct);
       const majorRangeBull = Math.max(0, anchorHighPrice - state.protectedLow.price);
-      if (anchorHighIdx >= 0 && anchorHighIdx < lastIdx) {
+      if (state.minorFired && state.minorDir === 'bearish' && state.minorProt) {
+        const upperBoundCh = pendingMajorBos?.level ?? Infinity;
+        if (
+          state.minorProt.price < upperBoundCh &&
+          state.minorProt.price > state.protectedLow.price &&
+          lastClosePrice < state.minorProt.price &&
+          isDistinctLevel(state.minorProt.price, [pendingMajorChoch, pendingMajorBos])
+        ) {
+          pendingMinorChoch = {
+            kind: 'CHoCH m',
+            direction: 'bullish',
+            pivotId: state.minorProt.id,
+            pivotIndex: state.minorProt.index,
+            pivotTime: state.minorProt.time,
+            level: state.minorProt.price,
+          };
+        }
+      } else if (anchorHighIdx >= 0 && anchorHighIdx < lastIdx) {
         const postHighTrough = scanExtremum(anchorHighIdx + 1, lastIdx, 'low');
         const pullbackFromHigh = anchorHighPrice - postHighTrough.price;
         const bounceFromTrough = lastClosePrice - postHighTrough.price;
@@ -1670,14 +1689,33 @@ export function analyzeMarketStructure(
       }
 
       // Universal Minor CHoCH (CHoCH m) rule for Bearish trend:
-      // After the lowest low of the current major leg, the live CHoCH m bullish level is ALWAYS
-      // the true HIGHEST point after that low (strictly below Protected High / CHoCH M).
+      // - Before minor counter-structure fires (or while minorDir === 'bearish'), the live CHoCH m
+      //   bullish level is the true HIGHEST point after the current major leg low.
+      // - Once bullish minor counter-structure has fired (`minorFired && minorDir === 'bullish'`),
+      //   the live CHoCH m bearish reversal level is `state.minorProt` (strictly above Major BOS).
       const anchorLowIdx = state.targetLow ? state.targetLow.index : state.legExtIdx;
       const anchorLowPrice = state.targetLow ? state.targetLow.price : state.legExtPrice;
       const lastAtr = atrSeries[lastIdx] || 0;
       const lastIntThresh = Math.max(lastAtr * cfg.internalAtrMult, lastClosePrice * intMinPct);
       const majorRangeBear = Math.max(0, state.protectedHigh.price - anchorLowPrice);
-      if (anchorLowIdx >= 0 && anchorLowIdx < lastIdx) {
+      if (state.minorFired && state.minorDir === 'bullish' && state.minorProt) {
+        const lowerBoundCh = pendingMajorBos?.level ?? -Infinity;
+        if (
+          state.minorProt.price > lowerBoundCh &&
+          state.minorProt.price < state.protectedHigh.price &&
+          lastClosePrice > state.minorProt.price &&
+          isDistinctLevel(state.minorProt.price, [pendingMajorChoch, pendingMajorBos])
+        ) {
+          pendingMinorChoch = {
+            kind: 'CHoCH m',
+            direction: 'bearish',
+            pivotId: state.minorProt.id,
+            pivotIndex: state.minorProt.index,
+            pivotTime: state.minorProt.time,
+            level: state.minorProt.price,
+          };
+        }
+      } else if (anchorLowIdx >= 0 && anchorLowIdx < lastIdx) {
         const postLowPeak = scanExtremum(anchorLowIdx + 1, lastIdx, 'high');
         const reboundFromLow = postLowPeak.price - anchorLowPrice;
         const dropFromPeak = postLowPeak.price - lastClosePrice;
@@ -1781,6 +1819,59 @@ export function analyzeMarketStructure(
   }
 
   const filteredNoiseCount = Math.max(0, localExtremaCount - pivots.length);
+
+  // Deterministic sequential BOS numbering after each confirmed CHoCH (CHoCH / CHoCH M / CHoCH m):
+  // Resets to 0 on every confirmed CHoCH in a direction and increments 1, 2, 3, ... for each
+  // subsequent body-confirmed BOS in the same direction (restarting cleanly on opposite CHoCH).
+  {
+    let activePhaseDir: 'bullish' | 'bearish' | null = null;
+    let activeBosCount = 0;
+    const orderedBreaks = breaks
+      .map((b, orderIdx) => ({ b, orderIdx }))
+      .sort((a, b) =>
+        a.b.breakIndex !== b.b.breakIndex
+          ? a.b.breakIndex - b.b.breakIndex
+          : a.orderIdx - b.orderIdx
+      );
+    for (const { b } of orderedBreaks) {
+      if (!b.bodyConfirmed || b.isLowerTfOverlay) continue;
+      if (b.type === 'CHoCH' || b.type === 'CHoCH M' || b.type === 'CHoCH m') {
+        activePhaseDir = b.direction;
+        activeBosCount = 0;
+      } else if (b.type === 'BOS') {
+        if (activePhaseDir !== b.direction) {
+          activePhaseDir = b.direction;
+          activeBosCount = 1;
+        } else {
+          activeBosCount += 1;
+        }
+        b.bosNumber = activeBosCount;
+      }
+    }
+
+    // Predict the upcoming 1–2 BOS step numbers on the live active leg:
+    // If both minor and major upcoming BOS align in the same direction (minor closer to price,
+    // major ahead of it), number them sequentially (next, next + 1); otherwise number each for its direction.
+    const nextBosNumberForDir = (dir: 'bullish' | 'bearish'): number =>
+      activePhaseDir === dir ? activeBosCount + 1 : 1;
+
+    if (
+      pendingMinorBos &&
+      pendingMajorBos &&
+      pendingMinorBos.direction === pendingMajorBos.direction
+    ) {
+      const firstNext = nextBosNumberForDir(pendingMinorBos.direction);
+      pendingMinorBos.bosNumber = firstNext;
+      pendingMajorBos.bosNumber = firstNext + 1;
+    } else {
+      if (pendingMajorBos) {
+        pendingMajorBos.bosNumber = nextBosNumberForDir(pendingMajorBos.direction);
+      }
+      if (pendingMinorBos) {
+        pendingMinorBos.bosNumber = nextBosNumberForDir(pendingMinorBos.direction);
+      }
+    }
+  }
 
   // Build Macro Trend Wave Frames + Pullback Consolidation Boxes (matching analyst chart framing)
   const cycles: CycleFrame[] = [];
@@ -2402,6 +2493,9 @@ export function analyzeMarketStructure(
       label: kind === 'BOS' ? 'OTE BOS' : scope === 'major' ? 'OTE CH M' : 'OTE CH m',
       direction: brk.direction,
       breakId: brk.id,
+      ...(kind === 'BOS' && typeof brk.bosNumber === 'number' && brk.bosNumber >= 1
+        ? { bosNumber: brk.bosNumber }
+        : {}),
       startIndex,
       endIndex,
       startTime: candles[startIndex]?.time ?? 0,
@@ -3115,7 +3209,7 @@ function buildMultiTimeframeOverlay(
       }
     }
 
-    if (!lowerTf1 && activeAnalysis.pendingMinorBos) {
+    if (activeAnalysis.pendingMinorBos) {
       pushIfDistinct({
         ...activeAnalysis.pendingMinorBos,
         approxTf: activeLabel,
@@ -4061,6 +4155,9 @@ export function evaluateWitnessOte(
       label: kind === 'BOS' ? 'OTE BOS' : scope === 'major' ? 'OTE CH M' : 'OTE CH m',
       direction: brk.direction,
       breakId: brk.id,
+      ...(kind === 'BOS' && typeof brk.bosNumber === 'number' && brk.bosNumber >= 1
+        ? { bosNumber: brk.bosNumber }
+        : {}),
       startIndex: startExt.idx,
       endIndex: endExt.idx,
       startTime: candles[startExt.idx]?.time ?? 0,

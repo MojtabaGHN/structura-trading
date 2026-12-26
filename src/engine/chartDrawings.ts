@@ -502,10 +502,18 @@ export function renderStructureOverlay(
         : Math.min(width - 4, segX1 + 96);
       if (segX2 - segX1 < 10 || segX1 >= width - 6 || segX2 <= 6) continue;
 
+      const oteDisplayLabel =
+        oteZone.kind === 'BOS' &&
+        typeof oteZone.bosNumber === 'number' &&
+        Number.isInteger(oteZone.bosNumber) &&
+        oteZone.bosNumber >= 1
+          ? `${oteZone.label} ${oteZone.bosNumber}`
+          : oteZone.label;
+
       resolvedOtes.push({
         kind: oteZone.kind,
         direction: oteZone.direction,
-        label: oteZone.label,
+        label: oteDisplayLabel,
         segX1,
         segX2,
         yTop,
@@ -733,7 +741,12 @@ export function renderStructureOverlay(
       if (visSpan >= (isLowerTf ? 8 : 14) || isFocused) {
         const labelText =
           brk.type === 'BOS'
-            ? 'BOS'
+            ? !isLowerTf &&
+              typeof brk.bosNumber === 'number' &&
+              Number.isInteger(brk.bosNumber) &&
+              brk.bosNumber >= 1
+              ? `BOS ${brk.bosNumber}`
+              : 'BOS'
             : brk.type === 'CHoCH M'
               ? 'CH M'
               : brk.type === 'CHoCH m'
@@ -852,12 +865,20 @@ export function renderStructureOverlay(
         (isMajorChoch || isMinorChoch || isMajorBos || isLowerTf) && tgt.approxTf
           ? tgt.approxTf
           : '';
+      const hasPendingBosNum =
+        (tgt.kind === 'BOS' || tgt.kind === 'BOS m') &&
+        !isLowerTf &&
+        typeof tgt.bosNumber === 'number' &&
+        Number.isInteger(tgt.bosNumber) &&
+        tgt.bosNumber >= 1;
       const shortPendingKind =
         tgt.kind === 'CHoCH M'
           ? 'CH M'
           : tgt.kind === 'CHoCH m'
             ? 'CH m'
-            : tgt.kind;
+            : hasPendingBosNum
+              ? `${tgt.kind} ${tgt.bosNumber}`
+              : tgt.kind;
 
       // Anchor pending label cleanly on the right-hand future extension so it stays clear of candles
       const labelMidX =

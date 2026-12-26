@@ -556,6 +556,8 @@ export interface AnalysisOteZoneGeometry {
   kind: 'BOS' | 'CHoCH';
   scope: 'major' | 'sub';
   label: OteLabel;
+  displayLabel?: string;
+  bosNumber?: number;
   direction: 'bullish' | 'bearish';
   boxStartTime: number; // Unix seconds (wave extreme time)
   boxEndTime: number; // Unix seconds (live candle time; extend right by extendRightBars)
@@ -575,6 +577,7 @@ export interface AnalysisBreakLine {
   type: BreakType;
   shortLabel: 'BOS' | 'CH M' | 'CH m';
   badgeText: string;
+  bosNumber?: number;
   direction: 'bullish' | 'bearish';
   level: number;
   levelFormatted: string;
@@ -586,6 +589,20 @@ export interface AnalysisBreakLine {
   lineStyle: 'solid' | 'dashed';
   colorHex: string;
   drawLayer: 'above_candles' | 'behind_candles';
+}
+
+export interface AnalysisPendingTarget {
+  kind: 'CHoCH M' | 'CHoCH m' | 'BOS' | 'BOS m';
+  shortLabel: string;
+  badgeText: string;
+  bosNumber?: number;
+  direction: 'bullish' | 'bearish';
+  level: number;
+  levelFormatted: string;
+  startTime: number; // Unix seconds (anchor pivot time)
+  pivotId: string;
+  lineStyle: 'dashed';
+  colorHex: string;
 }
 
 export interface AnalysisPivotMarker {
@@ -656,6 +673,7 @@ export interface ChartAnalysisGeometry {
   oteZone: AnalysisOteZoneGeometry;
   triggerBreak: AnalysisBreakLine | null;
   breaks: AnalysisBreakLine[];
+  pendingTargets?: AnalysisPendingTarget[];
   pivots: AnalysisPivotMarker[];
   waveLegs: AnalysisWaveLegOverlay[];
   powerComparison: OtePowerComparison | null;
@@ -671,6 +689,7 @@ export interface WitnessCandidateZoneSummary {
   kind: 'BOS' | 'CHoCH';
   scope: 'major' | 'sub';
   label: OteLabel;
+  bosNumber?: number;
   direction: 'bullish' | 'bearish';
   startTime: number; // Unix seconds
   endTime: number; // Unix seconds
@@ -758,6 +777,7 @@ export interface SignalAnalysisResponse {
     structureKind: 'BOS' | 'CHoCH';
     structureScope: 'major' | 'sub';
     label: OteLabel;
+    bosNumber?: number;
     strategy?: SignalStrategyInfo;
     signalReason?: SignalReasonInfo;
     sensitivity: SensitivityMode;
@@ -786,11 +806,20 @@ function toBreakLine(
   const shortLabel = getBreakShortLabel(brk.type);
   const isCh = brk.type !== 'BOS';
   const colorHex = brk.direction === 'bullish' ? '#059669' : '#DC2626';
+  const validBosNumber =
+    brk.type === 'BOS' &&
+    typeof brk.bosNumber === 'number' &&
+    Number.isInteger(brk.bosNumber) &&
+    brk.bosNumber >= 1
+      ? brk.bosNumber
+      : undefined;
+  const displayShort = validBosNumber !== undefined ? `BOS ${validBosNumber}` : shortLabel;
   return {
     id: brk.id,
     type: brk.type,
     shortLabel,
-    badgeText: isTrigger ? `${shortLabel} BREAK` : shortLabel,
+    badgeText: isTrigger ? `${displayShort} BREAK` : displayShort,
+    ...(validBosNumber !== undefined ? { bosNumber: validBosNumber } : {}),
     direction: brk.direction,
     level: brk.level,
     levelFormatted: formatPrice(brk.level, symbol),
@@ -1109,26 +1138,77 @@ export function buildChartAnalysisGeometry(params: {
         colorHex: pal.line,
       },
     },
-    oteZone: {
-      stableZoneId,
-      kind: zone.kind,
-      scope: zone.scope,
-      label: zone.label,
-      direction: zone.direction,
-      boxStartTime: extremeTime,
-      boxEndTime: latest.time,
-      extendRightBars: Math.max(10, rightPadBars - 2),
-      fib618: zone.fib618,
-      fib705,
-      fib786: zone.fib786,
-      zoneLow,
-      zoneHigh,
-      borderStyle: zone.scope === 'sub' ? 'dashed' : 'solid',
-      levels,
-      colors: pal,
-    },
+    oteZone: (() => {
+      const rawZoneBosNum =
+        zone.kind === 'BOS'
+          ? (zone.bosNumber ?? (triggerBreak?.type === 'BOS' ? triggerBreak.bosNumber : undefined))
+          : undefined;
+      const zoneBosNumber =
+        typeof rawZoneBosNum === 'number' && Number.isInteger(rawZoneBosNum) && rawZoneBosNum >= 1
+          ? rawZoneBosNum
+          : undefined;
+      const displayLabel =
+        zoneBosNumber !== undefined ? `${zone.label} ${zoneBosNumber}` : zone.label;
+      return {
+        stableZoneId,
+        kind: zone.kind,
+        scope: zone.scope,
+        label: zone.label,
+        displayLabel,
+        ...(zoneBosNumber !== undefined ? { bosNumber: zoneBosNumber } : {}),
+        direction: zone.direction,
+        boxStartTime: extremeTime,
+        boxEndTime: latest.time,
+        extendRightBars: Math.max(10, rightPadBars - 2),
+        fib618: zone.fib618,
+        fib705,
+        fib786: zone.fib786,
+        zoneLow,
+        zoneHigh,
+        borderStyle: zone.scope === 'sub' ? 'dashed' : 'solid',
+        levels,
+        colors: pal,
+      };
+    })(),
     triggerBreak: triggerBreakOverlay,
     breaks: visibleBreaks,
+    pendingTargets: [
+      analysis.pendingMajorChoch,
+      analysis.pendingMinorChoch,
+      analysis.pendingMajorBos,
+      analysis.pendingMinorBos,
+    ]
+      .filter((t): t is NonNullable<typeof t> => Boolean(t && t.pivotTime > 0 && Number.isFinite(t.level)))
+      .map((t): AnalysisPendingTarget => {
+        const validBosNum =
+          (t.kind === 'BOS' || t.kind === 'BOS m') &&
+          typeof t.bosNumber === 'number' &&
+          Number.isInteger(t.bosNumber) &&
+          t.bosNumber >= 1
+            ? t.bosNumber
+            : undefined;
+        const shortLabel =
+          t.kind === 'CHoCH M'
+            ? 'CH M'
+            : t.kind === 'CHoCH m'
+              ? 'CH m'
+              : validBosNum !== undefined
+                ? `${t.kind} ${validBosNum}`
+                : t.kind;
+        return {
+          kind: t.kind,
+          shortLabel,
+          badgeText: shortLabel,
+          ...(validBosNum !== undefined ? { bosNumber: validBosNum } : {}),
+          direction: t.direction,
+          level: t.level,
+          levelFormatted: formatPrice(t.level, symDef.id),
+          startTime: t.pivotTime,
+          pivotId: t.pivotId,
+          lineStyle: 'dashed',
+          colorHex: t.direction === 'bullish' ? '#059669' : '#DC2626',
+        };
+      }),
     pivots: visiblePivots,
     waveLegs: visibleWaveLegs,
     powerComparison,
@@ -1164,6 +1244,9 @@ function toWitnessCandidateSummary(
     kind: z.kind,
     scope: z.scope,
     label: z.label,
+    ...(z.kind === 'BOS' && typeof z.bosNumber === 'number' && z.bosNumber >= 1
+      ? { bosNumber: z.bosNumber }
+      : {}),
     direction: z.direction,
     startTime: z.startTime,
     endTime: z.endTime,

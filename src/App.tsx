@@ -440,6 +440,7 @@ export default function App() {
             kind: it.kind as 'BOS' | 'CHoCH',
             scope: it.scope as 'major' | 'sub',
             label: it.label as OteScanHit['label'],
+            bosNumber: typeof it.bosNumber === 'number' ? it.bosNumber : undefined,
             direction: it.direction as 'bullish' | 'bearish',
             price: Number(it.price),
             fib618: Number(it.fib618),
@@ -462,6 +463,8 @@ export default function App() {
               ?.status,
             comparison: (it.comparison as OteScanHit['comparison']) ?? undefined,
             confluence: (it.confluence as OteScanHit['confluence']) ?? undefined,
+            strategy: (it.strategy as OteScanHit['strategy']) ?? undefined,
+            signalReason: (it.signalReason as OteScanHit['signalReason']) ?? undefined,
           }));
 
           const freshSignals: TelegramSignalLog[] = freshHits.map((h) => ({

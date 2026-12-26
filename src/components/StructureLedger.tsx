@@ -132,9 +132,9 @@ export const StructureLedger: React.FC<StructureLedgerProps> = ({
           <div>
             <div className="text-slate-500 dark:text-slate-400">
               {analysis.pendingMajorBos?.direction === 'bullish'
-                ? 'Next BOS High'
+                ? `Next BOS${analysis.pendingMajorBos.bosNumber ? ` ${analysis.pendingMajorBos.bosNumber}` : ''} High`
                 : analysis.pendingMajorBos?.direction === 'bearish'
-                  ? 'Next BOS Low'
+                  ? `Next BOS${analysis.pendingMajorBos.bosNumber ? ` ${analysis.pendingMajorBos.bosNumber}` : ''} Low`
                   : 'Next BOS Target'}
             </div>
             <div className="font-mono tabular-nums font-medium text-slate-900 dark:text-slate-100 mt-0.5">

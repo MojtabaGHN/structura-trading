@@ -49,6 +49,7 @@ export interface SignalReasonVerifiedMetrics {
   triggerBreakType?: BreakType;
   triggerBreakLevel?: number;
   triggerBreakTime?: number;
+  bosNumber?: number;
   touchType?: 'inside' | 'wick';
   touchLevel?: 1 | 2 | 3;
   retracementPct?: number;
@@ -73,12 +74,14 @@ export interface VerifiedTriggerBreakInput {
   bodyConfirmed: boolean;
   breakTime?: number;
   endTime?: number;
+  bosNumber?: number;
 }
 
 export interface BuildSignalReasonInput {
   kind: 'BOS' | 'CHoCH';
   scope: 'major' | 'sub';
   direction: 'bullish' | 'bearish';
+  bosNumber?: number | null;
   triggerBreak?: VerifiedTriggerBreakInput | null;
   touchType?: 'inside' | 'wick' | null;
   touchLevel?: 1 | 2 | 3 | null;
@@ -167,6 +170,13 @@ function getTouchLevelCode(level: 1 | 2 | 3): SignalReasonCode {
   return 'ote_level_618';
 }
 
+function formatBosSequenceFa(bosNumber: number): string {
+  const faNum = String(bosNumber).replace(/\d/g, (d) => '۰۱۲۳۴۵۶۷۸۹'[Number(d)] ?? d);
+  if (bosNumber === 1) return `BOS شماره ${faNum} (تازه)`;
+  if (bosNumber === 2) return `BOS شماره ${faNum}`;
+  return `BOS شماره ${faNum} (ادامه‌دار/اشباع‌تر)`;
+}
+
 /**
  * Builds a strictly fact-based signalReason derived ONLY from conditions
  * explicitly verified in the provided signal data. Never guesses unconfirmed facts.
@@ -179,6 +189,18 @@ export function buildSignalReasonInfo(input: BuildSignalReasonInput): SignalReas
 
   const dirFa = input.direction === 'bullish' ? 'صعودی' : 'نزولی';
   parts.push(`دسته‌بندی ${strategy.nameFa} (${dirFa})`);
+
+  if (input.kind === 'BOS') {
+    const rawBosNumber = input.bosNumber ?? input.triggerBreak?.bosNumber ?? null;
+    if (
+      typeof rawBosNumber === 'number' &&
+      Number.isInteger(rawBosNumber) &&
+      rawBosNumber >= 1
+    ) {
+      verifiedMetrics.bosNumber = rawBosNumber;
+      parts.push(formatBosSequenceFa(rawBosNumber));
+    }
+  }
 
   // 1. Structural trigger break body confirmation — ONLY if explicitly verified in data
   if (

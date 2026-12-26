@@ -216,12 +216,21 @@ export function renderOteChartSnapshot(opts: ChartSnapshotOptions): ChartSnapsho
     `<text x="${tfPillX + 26}" y="33" text-anchor="middle" font-family="${MONO_FONT}" font-size="12.5" font-weight="700" fill="#FFFFFF">${esc(tfLabel)}</text>`
   );
 
-  const otePillW = Math.max(106, zone.label.length * 8.4 + 34);
+  const rawZoneBosNum =
+    zone.kind === 'BOS'
+      ? (zone.bosNumber ?? (triggerBreak?.type === 'BOS' ? triggerBreak.bosNumber : undefined))
+      : undefined;
+  const zoneDisplayLabel =
+    typeof rawZoneBosNum === 'number' && Number.isInteger(rawZoneBosNum) && rawZoneBosNum >= 1
+      ? `${zone.label} ${rawZoneBosNum}`
+      : zone.label;
+
+  const otePillW = Math.max(106, zoneDisplayLabel.length * 8.4 + 34);
   const otePillX = tfPillX + 60;
   svg.push(
     `<rect x="${otePillX}" y="16" width="${otePillW}" height="26" rx="5" fill="${pal.pillBg}" stroke="${pal.pillBorder}" stroke-width="1.2"/>`,
     arrowSvg(otePillX + 14, 29, isBull, pal.text),
-    `<text x="${(otePillX + 24 + (otePillW - 24) / 2).toFixed(1)}" y="33" text-anchor="middle" font-family="${SANS_FONT}" font-size="12.5" font-weight="700" fill="${pal.text}">${esc(zone.label)}</text>`
+    `<text x="${(otePillX + 24 + (otePillW - 24) / 2).toFixed(1)}" y="33" text-anchor="middle" font-family="${SANS_FONT}" font-size="12.5" font-weight="700" fill="${pal.text}">${esc(zoneDisplayLabel)}</text>`
   );
 
   const dirPillX = otePillX + otePillW + 8;
@@ -381,7 +390,9 @@ export function renderOteChartSnapshot(opts: ChartSnapshotOptions): ChartSnapsho
     const isCh = brk.type !== 'BOS';
     const text =
       brk.type === 'BOS'
-        ? 'BOS'
+        ? typeof brk.bosNumber === 'number' && Number.isInteger(brk.bosNumber) && brk.bosNumber >= 1
+          ? `BOS ${brk.bosNumber}`
+          : 'BOS'
         : brk.type === 'CHoCH M'
           ? 'CH M'
           : 'CH m';
@@ -482,6 +493,70 @@ export function renderOteChartSnapshot(opts: ChartSnapshotOptions): ChartSnapsho
   // Draw the TRIGGERING BOS/CHoCH break line ON TOP of candles so cause is unmistakable
   if (triggerBreak && triggerBreak.breakIndex >= startIdx && triggerBreak.pivotIndex <= latestIdx) {
     drawBreakLine(triggerBreak, true);
+  }
+
+  // 4b. Upcoming Live CHoCH & BOS Projections on the current active leg (dashed extending right past latest candle)
+  const upcomingTargets = [
+    analysis.pendingMajorChoch,
+    analysis.pendingMinorChoch,
+    analysis.pendingMajorBos,
+    analysis.pendingMinorBos,
+  ].filter((t): t is NonNullable<typeof t> => Boolean(t && Number.isFinite(t.level)));
+  const placedPendingYs: number[] = [];
+  for (const tgt of upcomingTargets) {
+    const py = priceToY(tgt.level);
+    if (py < plotY + 12 || py > plotY + plotH - 12) continue;
+    const rawPx = idxToX(tgt.pivotIndex);
+    const segX1 =
+      rawPx >= plotX + 2 && rawPx <= plotX + plotW - 14
+        ? rawPx
+        : Math.max(plotX + 6, liveX - 36);
+    const segX2 = Math.min(plotX + plotW - 4, Math.max(segX1 + 28, liveX + barStep * Math.max(8, rightPadBars - 4)));
+    if (segX2 - segX1 < 18) continue;
+
+    const isMajor = tgt.kind === 'CHoCH M' || tgt.kind === 'BOS';
+    const color = tgt.direction === 'bullish' ? '#059669' : '#DC2626';
+    const validBosNum =
+      (tgt.kind === 'BOS' || tgt.kind === 'BOS m') &&
+      typeof tgt.bosNumber === 'number' &&
+      Number.isInteger(tgt.bosNumber) &&
+      tgt.bosNumber >= 1
+        ? tgt.bosNumber
+        : undefined;
+    const lbl =
+      tgt.kind === 'CHoCH M'
+        ? 'CH M'
+        : tgt.kind === 'CHoCH m'
+          ? 'CH m'
+          : validBosNum !== undefined
+            ? `${tgt.kind} ${validBosNum}`
+            : tgt.kind;
+
+    svg.push(
+      `<line x1="${segX1.toFixed(1)}" y1="${py.toFixed(1)}" x2="${segX2.toFixed(1)}" y2="${py.toFixed(1)}" stroke="${color}" stroke-width="${isMajor ? 1.35 : 1.05}" stroke-dasharray="6 4" stroke-opacity="${isMajor ? 0.85 : 0.72}"/>`
+    );
+    if (rawPx >= plotX + 2 && rawPx <= plotX + plotW - 14) {
+      svg.push(
+        `<circle cx="${segX1.toFixed(1)}" cy="${py.toFixed(1)}" r="${isMajor ? 2.5 : 2.0}" fill="${color}" fill-opacity="0.9"/>`
+      );
+    }
+
+    // Place compact pending label on the right-hand future extension if clear of other pending badges
+    const collides = placedPendingYs.some((oy) => Math.abs(oy - py) < 16);
+    if (!collides) {
+      placedPendingYs.push(py);
+      const bw = Math.max(36, lbl.length * 6.8 + 10);
+      const bh = 15;
+      const bx = Math.max(plotX + 4, Math.min(plotX + plotW - bw - 4, segX2 - bw));
+      const by =
+        tgt.direction === 'bullish'
+          ? Math.max(plotY + 2, py - bh - 3)
+          : Math.min(plotY + plotH - bh - 2, py + 3);
+      svg.push(
+        `<rect x="${bx.toFixed(1)}" y="${by.toFixed(1)}" width="${bw.toFixed(1)}" height="${bh}" rx="3" fill="#FFFFFF" fill-opacity="0.92" stroke="${color}" stroke-width="0.9" stroke-dasharray="3 2"/>`,
+        `<text x="${(bx + bw / 2).toFixed(1)}" y="${(by + 10.8).toFixed(1)}" text-anchor="middle" font-family="${SANS_FONT}" font-size="9.5" font-weight="700" fill="${color}">${esc(lbl)}</text>`
+      );
+    }
   }
 
   // 5. Major Swing Pivot Dots
@@ -615,7 +690,7 @@ export function renderOteChartSnapshot(opts: ChartSnapshotOptions): ChartSnapsho
   }
 
   // 8. Clean OTE Zone Label Pill inside/above OTE box
-  const pillW = Math.max(96, zone.label.length * 7.8 + 30);
+  const pillW = Math.max(96, zoneDisplayLabel.length * 7.8 + 30);
   const pillH = 22;
   const pillRightMargin = isTightOte ? 88 : 50;
   const pillX = Math.max(oteX1 + 6, oteX2 - pillW - pillRightMargin);
@@ -629,7 +704,7 @@ export function renderOteChartSnapshot(opts: ChartSnapshotOptions): ChartSnapsho
   svg.push(
     `<rect x="${pillX.toFixed(1)}" y="${pillY.toFixed(1)}" width="${pillW}" height="${pillH}" rx="4" fill="#FFFFFF" fill-opacity="0.96" stroke="${pal.line}" stroke-width="1.4"/>`,
     arrowSvg(pillX + 12, pillY + 11, isBull, pal.text),
-    `<text x="${(pillX + 22 + (pillW - 22) / 2).toFixed(1)}" y="${(pillY + 15).toFixed(1)}" text-anchor="middle" font-family="${SANS_FONT}" font-size="11.5" font-weight="700" fill="${pal.text}">${esc(zone.label)}</text>`
+    `<text x="${(pillX + 22 + (pillW - 22) / 2).toFixed(1)}" y="${(pillY + 15).toFixed(1)}" text-anchor="middle" font-family="${SANS_FONT}" font-size="11.5" font-weight="700" fill="${pal.text}">${esc(zoneDisplayLabel)}</text>`
   );
 
   // 9. Live candle highlight ring + dotted price line
