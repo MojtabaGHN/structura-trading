@@ -796,7 +796,7 @@ enum SignalAnalysisService {
         }
         let prefix = components.percentEncodedPath.trimmingCharacters(in: slashSet)
         components.percentEncodedPath = (prefix.isEmpty ? "" : "/" + prefix) + "/api/v1/signals/" + encodedID + "/analysis"
-        components.queryItems = [URLQueryItem(name: "mode", value: "auto")]
+        components.queryItems = [URLQueryItem(name: "mode", value: "snapshot")]
         guard let url = components.url else { throw AnalysisError.unavailable }
         var request = URLRequest(url: url)
         request.timeoutInterval = 15

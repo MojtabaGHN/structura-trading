@@ -19,6 +19,7 @@ nonisolated struct SignalsFeedResponse: Codable {
     let ok: Bool
     let snapshotVersion: Int?
     let notModified: Bool?
+    let contentHash: String?
     let updatedAtMs: Double?
     let lastScanAtMs: Double?
     let isScanning: Bool?
@@ -491,11 +492,14 @@ final class SignalsViewModel: ObservableObject {
     private var isAlertsFetchInFlight = false
     private var lastAlertsFetchAttempt: Date?
     private var lastSnapshotVersion: Int?
+    private var lastFeedHash: String?
     private var consecutiveNotModifiedCount = 0
     private var consecutiveFetchErrors = 0
     private(set) var hasSyncedLiveFeed = false
     private var hasLoadedAlerts = false
-    private var signalDecisionRevision = 0
+    private var signalDecisionRevision = 0 {
+        didSet { lastFeedHash = nil }
+    }
     private var statusDismissTask: Task<Void, Never>?
     private var prefetchTask: Task<Void, Never>?
     private var strongWitnessVerifyTask: Task<Void, Never>?
@@ -516,12 +520,13 @@ final class SignalsViewModel: ObservableObject {
 
     private static let networkSession: URLSession = AppNetwork.session
 
-    /// Adaptive polling delay: keeps foreground polling responsive (5s–8s) and caps error backoff at 15s.
-    func nextSyncDelaySeconds(baseInterval: Int) -> Int {
+    /// Poll visible signals every three seconds, retaining backoff on failures.
+    func nextSyncDelaySeconds(baseInterval: Int, signalsVisible: Bool = false) -> Int {
         if consecutiveFetchErrors > 0 {
             let backoff = baseInterval * (1 << min(consecutiveFetchErrors, 2))
             return min(backoff, 15)
         }
+        if signalsVisible { return 3 }
         if consecutiveNotModifiedCount >= 6 {
             return min(max(baseInterval, 8), 20)
         }
@@ -577,8 +582,9 @@ final class SignalsViewModel: ObservableObject {
         loadCachedStateAsync()
     }
 
-    private func applySignals(_ updated: [OteSignal], verifyWitnesses: Bool = true) {
-        guard signals != updated else { return }
+    @discardableResult
+    private func applySignals(_ updated: [OteSignal], verifyWitnesses: Bool = true) -> Bool {
+        guard signals != updated else { return false }
         signals = updated
         marketCounts = MarketSignalCounts(signals: updated)
         rebuildSignalIndex()
@@ -586,6 +592,7 @@ final class SignalsViewModel: ObservableObject {
         if verifyWitnesses {
             verifyStrongPairWitnesses()
         }
+        return true
     }
 
     private func applyTelegramAlerts(_ updated: [TelegramSignalAlert]) {
@@ -632,6 +639,7 @@ final class SignalsViewModel: ObservableObject {
         guard !normalized.isEmpty, normalized != baseURL else { return }
         baseURL = normalized
         lastSnapshotVersion = nil
+        lastFeedHash = nil
         hasSyncedLiveFeed = false
         signals = []
         marketCounts = MarketSignalCounts(signals: [])
@@ -769,8 +777,8 @@ final class SignalsViewModel: ObservableObject {
         let baseURL = cleanedBaseURL
         guard !baseURL.isEmpty else { return }
         let candidates = Array(
-            signals
-                .filter { effectiveDecision(for: $0) != "reject" }
+            signals.lazy
+                .filter { self.effectiveDecision(for: $0) != "reject" }
                 .prefix(4)
         )
         guard !candidates.isEmpty else { return }
@@ -801,7 +809,7 @@ final class SignalsViewModel: ObservableObject {
                                 timeframe: sig.timeframe
                             )
                         }
-                        if let pngURL = chartURL(for: sig) {
+                        if sig.id == candidates.first?.id, let pngURL = chartURL(for: sig) {
                             group.addTask {
                                 await SignalChartCache.shared.prefetch(url: pngURL)
                             }
@@ -957,7 +965,7 @@ final class SignalsViewModel: ObservableObject {
             let decision = effectiveDecision(for: sig)
             // Keep historical confirmed/rejected items, but enforce impulse > pullback on active/pending signals.
             guard decision != "pending" || sig.hasSlowPullbackPower else { continue }
-            let inGroup = (selectedMarketGroup == nil || sig.marketGroup == selectedMarketGroup)
+            let inGroup = selectedMarketGroup?.includes(sig.marketGroup) ?? true
             if inGroup {
                 allCount += 1
                 switch decision {
@@ -1222,8 +1230,13 @@ final class SignalsViewModel: ObservableObject {
     }
 
     func fetchSignals(forceScan: Bool = false, manual: Bool = false) async {
-        // Manual refresh supersedes any stalled background poll instead of being silently dropped.
-        if isFetchInFlight && !manual && !forceScan { return }
+        // Never restart an active manual refresh when the other refresh control is tapped.
+        if (manual || forceScan) && isManualRefreshing { return }
+        if isFetchInFlight && !manual && !forceScan {
+            // A tab switch cancels the previous poll before its deferred cleanup runs.
+            await Task.yield()
+            guard !Task.isCancelled, !isFetchInFlight else { return }
+        }
         guard !cleanedBaseURL.isEmpty else {
             errorMessage = "آدرس سرور (Base URL) را در تنظیمات وارد کنید."
             return
@@ -1251,7 +1264,7 @@ final class SignalsViewModel: ObservableObject {
         var feedQuery = "_t=\(cacheBust)"
         if forceScan {
             feedQuery += "&refresh=1"
-        } else if !manual, hasSyncedLiveFeed, !signals.isEmpty, let version = lastSnapshotVersion {
+        } else if hasSyncedLiveFeed, lastFeedHash != nil, let version = lastSnapshotVersion {
             feedQuery += "&sinceVersion=\(version)"
         }
 
@@ -1271,9 +1284,24 @@ final class SignalsViewModel: ObservableObject {
             if Task.isCancelled || fetchGeneration != myGeneration { return }
 
             if (200...299).contains(http.statusCode) {
-                let decoded = try await Task.detached(priority: .userInitiated) {
+                var decoded = try await Task.detached(priority: .userInitiated) {
                     try JSONDecoder().decode(SignalsFeedResponse.self, from: data)
                 }.value
+                guard !Task.isCancelled, fetchGeneration == myGeneration,
+                      requestedRevision == signalDecisionRevision else { return }
+                // A restarted server can reuse a version number for different signals.
+                if decoded.notModified == true && (decoded.contentHash == nil || decoded.contentHash != lastFeedHash) {
+                    lastFeedHash = nil
+                    var fullRequest = feedRequest
+                    fullRequest.url = URL(string: "\(cleanedBaseURL)/api/v1/signals/feed?_t=\(cacheBust)")
+                    guard fullRequest.url != nil else { throw URLError(.badURL) }
+                    let (fullData, response) = try await fetchWithRetry(fullRequest, retries: 0)
+                    guard (200...299).contains(response.statusCode) else { throw URLError(.badServerResponse) }
+                    decoded = try await Task.detached(priority: .userInitiated) {
+                        try JSONDecoder().decode(SignalsFeedResponse.self, from: fullData)
+                    }.value
+                    guard decoded.items != nil, decoded.notModified != true else { throw URLError(.badServerResponse) }
+                }
                 if Task.isCancelled || fetchGeneration != myGeneration { return }
                 guard decoded.ok else {
                     errorMessage = decoded.error ?? "خطا در دریافت لیست سیگنال‌ها"
@@ -1304,7 +1332,8 @@ final class SignalsViewModel: ObservableObject {
                 if let items = decoded.items {
                     consecutiveFetchErrors = 0
                     consecutiveNotModifiedCount = 0
-                    applySignals(items)
+                    let changed = applySignals(items)
+                    lastFeedHash = decoded.contentHash
                     lastSnapshotVersion = decoded.snapshotVersion
                     hasSyncedLiveFeed = true
                     if errorMessage != nil { errorMessage = nil }
@@ -1315,8 +1344,10 @@ final class SignalsViewModel: ObservableObject {
                     } else {
                         lastUpdated = Date()
                     }
-                    persistSignalsCache(snapshotVersion: decoded.snapshotVersion, updatedAtMs: tsMs ?? Date().timeIntervalSince1970 * 1000.0)
-                    scheduleTopSignalPrefetch()
+                    if changed {
+                        persistSignalsCache(snapshotVersion: decoded.snapshotVersion, updatedAtMs: tsMs ?? Date().timeIntervalSince1970 * 1000.0)
+                        scheduleTopSignalPrefetch()
+                    }
                     return
                 }
             } else if http.statusCode != 404 && http.statusCode != 405 {
@@ -1369,6 +1400,7 @@ final class SignalsViewModel: ObservableObject {
             guard requestedRevision == signalDecisionRevision else { return }
             applySignals(incoming)
             hasSyncedLiveFeed = true
+            lastFeedHash = nil
             lastSnapshotVersion = decoded.snapshotVersion
             if errorMessage != nil { errorMessage = nil }
             if listSyncWarning != nil { listSyncWarning = nil }
@@ -1630,6 +1662,12 @@ struct CryptoWeekendReminder: View {
 nonisolated struct MarketSignalCounts {
     enum Group: Hashable {
         case bitcoin, altBitcoin, altDollar, forex, indices, iranStocks
+        case dollarPairs
+
+        func includes(_ market: Group?) -> Bool {
+            if self == .dollarPairs { return market == .bitcoin || market == .altDollar }
+            return self == market
+        }
     }
 
     struct DirectionCounts {
@@ -1721,6 +1759,22 @@ private struct MarketSignalSummary: View {
 }
 
 struct SignalsListView: View {
+    private func pairFilter(_ title: LocalizedStringKey, group: MarketSignalCounts.Group?) -> some View {
+        let selected = vm.selectedMarketGroup == group
+        return Button {
+            vm.selectedMarketGroup = group
+        } label: {
+            Text(title)
+                .font(.subheadline.weight(selected ? .semibold : .regular))
+                .frame(maxWidth: .infinity, minHeight: 36)
+                .background(selected ? Color.accentColor.opacity(0.16) : Color.secondary.opacity(0.08), in: Capsule())
+                .foregroundStyle(selected ? Color.accentColor : .primary)
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
     @ObservedObject var vm: SignalsViewModel
     @ObservedObject var tradeStore: TradeStore
     var isActive: Bool = true
@@ -1736,6 +1790,14 @@ struct SignalsListView: View {
                         selectedGroup: $vm.selectedMarketGroup
                     )
                 }
+
+                HStack(spacing: 6) {
+                    pairFilter("همهٔ بازارها", group: nil)
+                    pairFilter("دلاری", group: .dollarPairs)
+                    pairFilter("بیت‌کوینی", group: .altBitcoin)
+                }
+                .padding(.horizontal)
+                .padding(.vertical, 5)
 
                 // Filter Segmented Control with live counts
                 HStack(spacing: 3) {
@@ -1785,18 +1847,22 @@ struct SignalsListView: View {
                 .padding(.top, 8)
                 .padding(.bottom, 4)
 
-                // Live Sync Status Bar (every 5s)
+                // The market scan runs independently of the phone’s feed request.
                 HStack(spacing: 6) {
                     Circle()
                         .fill(vm.errorMessage == nil ? SignalPalette.green : SignalPalette.orange)
                         .frame(width: 7, height: 7)
-                    Text(
-                        vm.isManualRefreshing
-                            ? "در حال بروزرسانی..."
-                            : (vm.isServerScanning
-                                ? "سرور در حال اسکن..."
-                                : (vm.isLoading && vm.signals.isEmpty ? "در حال همگام‌سازی..." : "سینک زنده (هر ۵ ثانیه)"))
-                    )
+                    Group {
+                        if vm.isManualRefreshing || (vm.isLoading && vm.signals.isEmpty) {
+                            Text("در حال دریافت فهرست…")
+                        } else if vm.errorMessage != nil {
+                            Text("خطا در همگام‌سازی")
+                        } else if vm.isServerScanning {
+                            Text("اسکن بازار در پس‌زمینه")
+                        } else {
+                            Text("همگام‌سازی خودکار")
+                        }
+                    }
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -1897,7 +1963,7 @@ struct SignalsListView: View {
                     } description: {
                         Text(
                             vm.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                ? "برای اسکن مجدد صفحه را به پایین بکشید."
+                                ? "برای دریافت فهرست تازه، دکمهٔ به‌روزرسانی را بزنید."
                                 : "موردی با این جست‌وجو پیدا نشد."
                         )
                     } actions: {
@@ -2064,7 +2130,7 @@ struct ContentView: View {
                 await vm.fetchSignals(forceScan: false)
             }
             while !Task.isCancelled {
-                let nextDelay = vm.nextSyncDelaySeconds(baseInterval: interval)
+                let nextDelay = vm.nextSyncDelaySeconds(baseInterval: interval, signalsVisible: selectedTab == 1)
                 try? await Task.sleep(for: .seconds(nextDelay))
                 guard !Task.isCancelled else { break }
                 await vm.fetchSignals(forceScan: false)

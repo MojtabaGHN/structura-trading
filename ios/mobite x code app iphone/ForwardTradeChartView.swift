@@ -1,99 +1,5 @@
 import SwiftUI
 
-private struct TradeServerChartImage: View {
-    let url: URL
-    let title: String
-
-    @State private var image: UIImage?
-    @State private var loadedURL: URL?
-    @State private var errorMessage: String?
-    @State private var isUnavailable = false
-    @Binding var showWideChart: Bool
-    @State private var showFullscreen = false
-    @State private var retryCount = 0
-
-    private var imageURL: URL {
-        guard showWideChart, var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
-            return url
-        }
-        var items = components.queryItems ?? []
-        items.removeAll { $0.name == "zoom" }
-        items.append(URLQueryItem(name: "zoom", value: "out"))
-        components.queryItems = items
-        return components.url ?? url
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if let image, loadedURL == imageURL {
-                Button {
-                    showFullscreen = true
-                } label: {
-                    Image(uiImage: image)
-                        .resizable()
-                        .scaledToFit()
-                        .clipShape(.rect(cornerRadius: 12))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("نمایش تمام‌صفحهٔ تصویر تحلیل")
-
-                Button {
-                    showWideChart.toggle()
-                } label: {
-                    Label(showWideChart ? "نمای معمولی" : "نمای بازتر", systemImage: "minus.magnifyingglass")
-                }
-                .buttonStyle(.bordered)
-                .font(.caption)
-
-                Text("برای بزرگ‌نمایی روی تصویر بزنید.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else if let errorMessage {
-                VStack(alignment: .leading, spacing: 8) {
-                    Label(errorMessage, systemImage: "photo.badge.exclamationmark")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    if !isUnavailable {
-                        Button("تلاش دوباره") { retryCount += 1 }
-                            .buttonStyle(.bordered)
-                            .font(.caption)
-                    }
-                }
-                .padding(.vertical, 8)
-            } else {
-                ProgressView("در حال دریافت تصویر تحلیل…")
-                    .frame(maxWidth: .infinity, minHeight: 160)
-            }
-        }
-        .task(id: "\(imageURL.absoluteString)|\(retryCount)") {
-            let requestedURL = imageURL
-            image = nil
-            loadedURL = nil
-            errorMessage = nil
-            isUnavailable = false
-            do {
-                let result = try await SignalChartCache.shared.image(for: requestedURL, requireWide: showWideChart)
-                guard !Task.isCancelled, requestedURL == imageURL else { return }
-                image = result
-                loadedURL = requestedURL
-            } catch {
-                guard !Task.isCancelled, requestedURL == imageURL else { return }
-                if let typed = error as? SignalChartCache.ImageError, typed == .signalExpired {
-                    isUnavailable = true
-                    errorMessage = "تصویر تحلیل برای این معامله در سرور موجود نیست."
-                    return
-                }
-                errorMessage = (error as? SignalChartCache.ImageError)?.errorDescription
-                    ?? String(localized: "تصویر تحلیل برای این معامله در سرور موجود نیست.")
-            }
-        }
-        .fullScreenCover(isPresented: $showFullscreen) {
-            if let image {
-                FullscreenChartSheet(title: title, image: image)
-            }
-        }
-    }
-}
 
 struct ForwardTradeChartView: View {
     @ObservedObject var store: TradeStore
@@ -108,8 +14,7 @@ struct ForwardTradeChartView: View {
     @State private var focus = TimeFocus.live
     @State private var showTradePosition = true
     @State private var fullscreenOutcome: UIImage?
-    @State private var showWideChart = false
-    @State private var showServerChartDisclosure = false
+    private let showWideChart = false
     @State private var showFiveMinute = false
     @State private var frozenAnalysis: SignalAnalysisResponse?
     @State private var liveAnalysis: SignalAnalysisResponse?
@@ -172,18 +77,9 @@ struct ForwardTradeChartView: View {
                         if focus == .result, trade.status != .open {
                             tradeResult(trade, outcomeCandles: cachedOutcome)
                         }
-                        if let url = analysisURL(for: trade) {
-                            DisclosureGroup("تصویر تحلیل سرور", isExpanded: $showServerChartDisclosure) {
-                                if showServerChartDisclosure {
-                                    TradeServerChartImage(
-                                        url: url,
-                                        title: "\(trade.ticker) · \(trade.tfLabel)",
-                                        showWideChart: $showWideChart
-                                    )
-                                }
-                            }
+                        if trade.status != .open || trade.serverStatus == "unresolved" {
+                            outcomeDetails(trade, outcomeVerified: outcomeVerified)
                         }
-                        outcomeDetails(trade, outcomeVerified: outcomeVerified)
                     }
                     .padding()
                 }
@@ -277,7 +173,7 @@ struct ForwardTradeChartView: View {
                 }
                 .task(id: "\(tradeID)|\(baseURL)|\(interval)|\(focus)|\(showWideChart)|\(scenePhase == .active)|\(trade.status.rawValue)") {
                     guard scenePhase == .active else { return }
-                    if (trade.status == .open && focus == .live) || frozenAnalysis == nil {
+                    if trade.status == .open && focus == .live {
                         await loadLiveAnalysis(trade, interval: interval)
                     }
                 }
@@ -314,14 +210,6 @@ struct ForwardTradeChartView: View {
         }
     }
 
-    private func analysisURL(for trade: ConfirmedTrade) -> URL? {
-        guard var components = URLComponents(string: baseURL),
-              let encoded = trade.signalId.addingPercentEncoding(
-                withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))) else { return nil }
-        let prefix = components.percentEncodedPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        components.percentEncodedPath = (prefix.isEmpty ? "" : "/" + prefix) + "/api/signals/" + encoded + "/chart.png"
-        return components.url
-    }
 
     private func tradeHeader(_ trade: ConfirmedTrade) -> some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -444,10 +332,6 @@ struct ForwardTradeChartView: View {
             return
         }
         guard !Task.isCancelled else { return }
-        if let lastLive = await SignalAnalysisService.lastKnownLive(baseURL: baseURL, signalID: tradeID, wide: false) {
-            guard !Task.isCancelled else { return }
-            frozenAnalysis = lastLive
-        }
         if let fromJournal = await store.fetchFrozenAnalysis(signalID: tradeID) {
             guard !Task.isCancelled else { return }
             await SignalAnalysisService.storeFrozenInMemory(fromJournal, signalID: tradeID)
@@ -497,28 +381,24 @@ struct ForwardTradeChartView: View {
         let chartFeed = interval == "5m" ? verificationFeed : feed
         let hasExitInFeed = position.exitTime.map { position.candleIndex(at: $0, in: chartFeed.candles) != nil } ?? false
         let resultCandles = focus == .result && interval == verificationInterval && !hasExitInFeed ? outcomeCandles : []
-        let candles = resultCandles.count >= 2 ? resultCandles : chartFeed.candles
+        let available = resultCandles.count >= 2 ? resultCandles : chartFeed.candles
+        // Historical views end at the selected candle. Keep the full feed for jumping back to live.
+        let endIndex = time.flatMap { position.candleIndex(at: $0, in: available) }
+        let candles = endIndex.map { Array(available.prefix($0 + 1)) } ?? available
 
         return VStack(alignment: .leading, spacing: 8) {
-            if candles.count >= 2 {
+            if time != nil, !available.isEmpty, endIndex == nil || candles.count < 2 {
+                Text("تاریخچهٔ کافی برای نمایش چارت در این زمان در دسترس نیست.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else if candles.count >= 2 {
                 let liveSignal = matchedLiveAnalysis(for: trade)?.signal
                 let frozenSignal = matchedAnalysis(for: trade)?.signal
                 let signal = interval == supportedInterval(trade.timeframe)
-                    ? (focus == .live ? (liveSignal ?? frozenSignal) : (frozenSignal ?? liveSignal)) : nil
+                    ? (focus == .live ? (liveSignal ?? frozenSignal) : frozenSignal) : nil
                 let geometry = signal?.geometry
-                let entryWindow = geometry?.viewport
-                let snapshotEndTime: Double? = switch focus {
-                case .live: nil
-                case .entry: entryWindow?.toTime
-                case .result:
-                    if let entryWindow, let exit = position.exitTime,
-                       exit >= entryWindow.fromTime, exit < entryWindow.toTime + position.candleDuration {
-                        entryWindow.toTime
-                    } else {
-                        nil
-                    }
-                }
-                let chartPosition = position.withEntryFrame(focus == .entry || snapshotEndTime != nil)
+                let snapshotEndTime = focus == .entry ? position.entryTime : nil
+                let chartPosition = position.withEntryFrame(focus == .entry)
                 CandleChartCanvas(
                     candles: candles,
                     interval: interval,
@@ -537,7 +417,7 @@ struct ForwardTradeChartView: View {
                         direction: trade.direction,
                         analysis: geometry
                     ),
-                    latestCandles: resultCandles.count >= 2 ? chartFeed.candles : nil,
+                    latestCandles: time == nil ? nil : chartFeed.candles,
                     useLogScale: true,
                     hidesControlsBar: true,
                     onInteractionChange: { isChartInteracting = $0 }
@@ -545,15 +425,10 @@ struct ForwardTradeChartView: View {
                 .id("\(interval)|\(focus)")
                 .environment(\.layoutDirection, .leftToRight)
                 .clipShape(.rect(cornerRadius: 12))
-                if signal != nil, liveSignal == nil, interval == supportedInterval(trade.timeframe) {
+                if focus == .entry, interval == supportedInterval(trade.timeframe) {
                     analysisCaption(trade)
                 }
 
-                if let time, position.candleIndex(at: time, in: candles) == nil {
-                    Text("کندل این زمان در تاریخچهٔ در دسترس نیست.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
                 if chartFeed.errorMessage != nil {
                     Text("به‌روزرسانی کندل‌ها ناموفق بود.")
                         .font(.caption)
@@ -587,22 +462,7 @@ struct ForwardTradeChartView: View {
 
     private func outcomeDetails(_ trade: ConfirmedTrade, outcomeVerified: Bool) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("دلیل سیگنال").font(.headline)
-            Text(trade.label)
-            if let analysis = matchedAnalysis(for: trade) {
-                if let reason = analysis.witness?.reasonFa, !reason.isEmpty {
-                    Text(reason)
-                }
-                if let summary = analysis.signal.confluenceSummary?.marketSummaryFa, !summary.isEmpty {
-                    Text(summary)
-                }
-                if let note = analysis.signal.confluenceSummary?.noteFa, !note.isEmpty {
-                    Text(note).font(.caption).foregroundStyle(.secondary)
-                }
-            } else if trade.status == .open {
-                Text("جزئیات کامل دلیل تولید سیگنال در این معامله ذخیره نشده است.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
+
             if trade.serverReason == "manual_resolution" {
                 Text("نتیجهٔ ثبت‌شده (دستی)").font(.headline)
                 Text(trade.status == .target

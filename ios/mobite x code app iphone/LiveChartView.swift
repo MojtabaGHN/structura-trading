@@ -1613,7 +1613,7 @@ private nonisolated func drawForwardPosition(
     }
 
     if let entryX { drawMarker(x: entryX, y: entryY, color: .blue) }
-    if let exitX, let exitPrice = position.exitPrice {
+    if !position.keepsEntryFrame, let exitX, let exitPrice = position.exitPrice {
         drawMarker(x: exitX, y: priceY(exitPrice), color: exitPrice == position.target ? ChartPalette.up : ChartPalette.down)
     }
 
@@ -1632,7 +1632,7 @@ private nonisolated func drawForwardPosition(
         let y = priceY(item.price)
         guard y >= 0, y <= plot.height else { continue }
         if right > left {
-            let wasHit = position.reportedExitPrice == item.price
+            let wasHit = !position.keepsEntryFrame && position.reportedExitPrice == item.price
             if wasHit {
                 let badgeText = plotContext.resolve(Text(verbatim: item.name + " HIT")
                     .font(layout.serverStyle ? ServerChartFonts.mono(14, bold: true) : font)

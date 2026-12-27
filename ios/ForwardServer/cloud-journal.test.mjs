@@ -3,6 +3,27 @@ import { test } from 'node:test';
 import { createCloudJournal } from './cloud-journal.mjs';
 import { CANDLE_MS, DAY_MS } from './trade-evaluator.mjs';
 
+test('journal list uses summaries and falls back only when the view is absent', async () => {
+  for (const missing of [false, true]) {
+    const paths = [];
+    const handler = createCloudJournal({
+      projectURL: 'https://example.supabase.co', secretKey: 'test', marketURL: 'https://market.example',
+      fetcher: async url => {
+        if (url.pathname.endsWith('/authorize_forward_request')) return Response.json(true);
+        paths.push(url.pathname.split('/').at(-1));
+        assert.equal(url.searchParams.get('owner'), 'eq.private-journal');
+        if (missing && paths.length === 1) return new Response(null, { status: 404 });
+        return Response.json([{ signal_id: 'one', snapshot: { symbol: 'BTC', frozenAnalysis: {} } }]);
+      },
+    });
+    const result = await handler(new Request('https://example.supabase.co/functions/v1/forward-journal/api/forward/trades', {
+      headers: { Authorization: 'Bearer ' + 'a'.repeat(64) },
+    }));
+    assert.deepEqual(paths, missing ? ['forward_trade_summaries', 'forward_trades'] : ['forward_trade_summaries']);
+    assert.deepEqual((await result.json()).trades[0].snapshot, { symbol: 'BTC' });
+  }
+});
+
 test('one online confirmation survives retries and the scheduled worker records its outcome', async () => {
   const access = 'a'.repeat(64);
   const scheduler = 'b'.repeat(64);

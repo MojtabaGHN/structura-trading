@@ -74,6 +74,11 @@ export function createCloudJournal({ projectURL, secretKey, marketURL, sendPush 
       redirect: 'error',
       signal: AbortSignal.timeout(10_000),
     });
+    // Older deployments may not have installed the read-only summary view yet.
+    if (path === 'forward_trade_summaries' && response.status === 404) {
+      await response.body?.cancel();
+      return database('forward_trades', { query });
+    }
     if (!response.ok) throw new Error(`Journal database returned ${response.status}`);
     // PostgREST can return an empty body with either 201 or 204 for return=minimal.
     const text = await response.text();
@@ -114,7 +119,7 @@ export function createCloudJournal({ projectURL, secretKey, marketURL, sendPush 
     const trades = [];
     let after;
     while (true) {
-      const rows = await database('forward_trades', { query: {
+      const rows = await database('forward_trade_summaries', { query: {
         owner: `eq.${owner}`, order: 'signal_id.asc', limit: String(pageSize),
         ...(after === undefined ? {} : { signal_id: `gt.${after}` }),
       } });
