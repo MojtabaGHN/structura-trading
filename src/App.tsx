@@ -441,6 +441,8 @@ export default function App() {
             scope: it.scope as 'major' | 'sub',
             label: it.label as OteScanHit['label'],
             bosNumber: typeof it.bosNumber === 'number' ? it.bosNumber : undefined,
+            hasOriginLiquiditySweep: typeof it.hasOriginLiquiditySweep === 'boolean' ? it.hasOriginLiquiditySweep : undefined,
+            originHunt: it.originHunt as OteScanHit['originHunt'],
             direction: it.direction as 'bullish' | 'bearish',
             price: Number(it.price),
             fib618: Number(it.fib618),

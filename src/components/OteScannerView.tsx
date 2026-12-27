@@ -1,3 +1,4 @@
+import { OriginHuntBadge } from './OriginHuntBadge';
 import React, { useMemo, useState } from 'react';
 import {
   AlertCircle,
@@ -1040,6 +1041,7 @@ export const OteScannerView: React.FC<OteScannerViewProps> = ({
                       </td>
 
                       <td className="py-3 px-3 whitespace-nowrap">
+                        <OriginHuntBadge hit={hit} />
                         <span className={`inline-flex items-center gap-1 font-semibold ${zoneTone}`}>
                           {isBuy ? (
                             <ArrowUpRight className="w-4 h-4 shrink-0" />

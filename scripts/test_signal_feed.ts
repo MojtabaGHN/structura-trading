@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { detectOriginHunt } from '../src/engine/marketStructure.ts';
+import type { SwingPivot, StructureBreak } from '../src/types/market.ts';
 import type { OteScanHit, TimeframeId } from '../src/types/market.ts';
 import {
   buildCanonicalSignalId,
@@ -120,6 +122,60 @@ function runTests() {
     assert.equal(after.items?.[0].confluence?.marketWitnesses?.[0].status, 'aligned_ote');
     commit(3);
     assert.equal(store.getSnapshotVersion(), after.snapshotVersion);
+  });
+
+  const bars = [10, 9, 8, 12].map((low, i) => ({
+    low, open: 12, close: 12, high: 15, time: 100 + i, volume: 1,
+  }));
+  const lowPivot: SwingPivot = { id: 'p', index: 0, price: 10, time: 100, type: 'low',
+    label: 'LL', regime: 'bearish', isProtected: false, displacementPct: 1, displacementAtr: 1 };
+  const hunt = detectOriginHunt(bars, [lowPivot], [], 'bullish', 2);
+  test('long origin reclaims a low twice and short origin mirrors it', () => {
+    assert.deepEqual(hunt, { kind: 'BOS', level: 10, count: 2, pivotTime: 100, time: 102 });
+    const inverse = bars.map(b => ({ ...b, high: 25 - b.low, low: 10, open: 13, close: 13 }));
+    assert.equal(detectOriginHunt(inverse, [{ ...lowPivot, type: 'high', price: 15 }],
+      [], 'bearish', 2)?.kind, 'CHoCH');
+  });
+  test('touch, close through, stale broken level and off-origin wick do not qualify', () => {
+    for (const change of [{ low: 10 }, { close: 9 }, { low: 11 }]) {
+      const copy = bars.map((b, i) => i === 2 ? { ...b, ...change } : b);
+      assert.equal(detectOriginHunt(copy, [lowPivot], [], 'bullish', 2), undefined);
+    }
+    const broken = bars.map((b, i) => i === 1 ? { ...b, close: 9 } : b);
+    assert.equal(detectOriginHunt(broken, [lowPivot], [], 'bullish', 2), undefined);
+    assert.equal(detectOriginHunt(bars, [{ ...lowPivot, index: 2 }], [], 'bullish', 2), undefined);
+    assert.equal(detectOriginHunt(bars.slice(0, 3), [lowPivot], [], 'bullish', 2), undefined);
+  });
+  test('explicit Liq must be at the origin and on the correct side', () => {
+    const event: StructureBreak = { id: 'l', type: 'CHoCH / Liq', direction: 'bearish',
+      pivotId: 'p', pivotIndex: 0, pivotTime: 100, breakIndex: 2, breakTime: 102,
+      level: 10, breakClose: 12, breakWick: 8, bodyConfirmed: false, note: '' };
+    assert.equal(detectOriginHunt(bars, [], [event], 'bullish', 2)?.kind, 'Liq');
+    assert.equal(detectOriginHunt(bars, [], [{ ...event, breakIndex: 1 }], 'bullish', 2), undefined);
+    assert.equal(detectOriginHunt(bars, [], [event], 'bearish', 2), undefined);
+  });
+  test('feed distinguishes absent, negative and repeated hunt data without changing signal ID', () => {
+    assert.ok(hunt);
+    const store = new SignalFeedStore({ initialScannerFilters: DEFAULT_SCANNER_FILTERS });
+    const hit = makeHit({ symbol: 'ETHUSDT', ticker: 'ETH/USDT', tf: '5m', scope: 'major',
+      kind: 'BOS', label: 'OTE BOS', direction: 'bullish', startTime: 102,
+      endTime: 103, price: 12, detectedAt: 1750002000000 });
+    function publish(seq: number) {
+      store.commitScanResults({ hits: [hit], scanSequence: seq, scannedPairs: 1,
+        lastScanAtMs: 1750003000000 + seq, lastScanDurationMs: 50, scannerFilters: DEFAULT_SCANNER_FILTERS });
+      return store.buildFeedResponse({ isScanning: false, telegramConfigured: false });
+    }
+    const legacy = publish(1);
+    hit.hasOriginLiquiditySweep = false;
+    const negative = publish(2);
+    assert.equal(negative.items?.[0].hasOriginLiquiditySweep, false);
+    assert.ok(negative.snapshotVersion > legacy.snapshotVersion);
+    Object.assign(hit, { hasOriginLiquiditySweep: true, originHunt: hunt, originSweepPrice: hunt.level });
+    const positive = publish(3);
+    assert.deepEqual(positive.items?.[0].originHunt, hunt);
+    assert.equal(positive.items?.[0].id, negative.items?.[0].id);
+    hit.originHunt = { ...hunt, count: 3 };
+    assert.ok(publish(4).snapshotVersion > positive.snapshotVersion);
   });
 
   // 1. Empty list handling (explicit empty response + version + statusCounts)

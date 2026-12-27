@@ -1,3 +1,4 @@
+import { OriginHuntBadge } from './OriginHuntBadge';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDownRight,
@@ -728,6 +729,7 @@ export const LiveSignalsSideRail: React.FC<LiveSignalsSideRailProps> = ({
                             {hit.tfLabel}
                           </span>
                         </div>
+                        <OriginHuntBadge hit={hit} />
                         <div className="mt-0.5 flex items-center justify-between gap-1 text-[9.5px]">
                           <span className={`inline-flex items-center gap-0.5 font-medium min-w-0 ${zoneColor}`}>
                             {isBuy ? (

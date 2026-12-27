@@ -23,6 +23,50 @@ import type {
 } from '../types/market.ts';
 import { getSymbolInfo } from './symbolCatalog.ts';
 
+// The fib origin must reclaim a pre-existing level itself. Later pullback bars
+// cannot turn a missed origin into a hunt. Candle times are Unix seconds.
+export function detectOriginHunt(
+  candles: readonly Candle[],
+  pivots: readonly SwingPivot[],
+  breaks: readonly StructureBreak[],
+  direction: 'bullish' | 'bearish',
+  start: number
+): OteZone['originHunt'] {
+  const bar = candles[start];
+  if (!bar || start < 1 || !candles[start + 1]) return;
+  const long = direction === 'bullish';
+  const side = long ? 'low' : 'high';
+  const sweepDirection = long ? 'bearish' : 'bullish';
+  const check = (index: number, level: number, kind: 'Liq' | 'BOS' | 'CHoCH') => {
+    if (index < 0 || index >= start || !candles[index] || !Number.isFinite(level)) return;
+    if (!(long ? bar.low < level && bar.close >= level : bar.high > level && bar.close <= level)) return;
+    let count = 1;
+    for (let i = index + 1; i < start; i++) {
+      const prior = candles[i];
+      if (!prior || !Number.isFinite(prior.close)) return;
+      if (long ? prior.close < level : prior.close > level) return;
+      if (long ? prior.low < level : prior.high > level) count++;
+    }
+    return { kind, level, pivotTime: candles[index].time, time: bar.time, count };
+  };
+
+  // An explicit liquidity event can reference a pivot superseded in the pivot list.
+  for (let i = breaks.length - 1; i >= 0; i--) {
+    const b = breaks[i];
+    if (b.breakIndex !== start || b.direction !== sweepDirection || b.isLowerTfOverlay ||
+        b.bodyConfirmed || b.type !== 'CHoCH / Liq') continue;
+    const match = check(b.pivotIndex, b.level, 'Liq');
+    if (match) return match;
+  }
+  for (let i = pivots.length - 1; i >= 0; i--) {
+    const pivot = pivots[i];
+    if (pivot.index >= start || pivot.type !== side || start - pivot.index > 240) continue;
+    // Name the level by the break it would have triggered, not a confirmed break.
+    const match = check(pivot.index, pivot.price, pivot.regime === sweepDirection ? 'BOS' : 'CHoCH');
+    if (match) return match;
+  }
+}
+
 interface SensitivityConfig {
   atrMultiplier: number;
   medianAtrFloorMult: number;
@@ -2435,93 +2479,6 @@ export function analyzeMarketStructure(
     };
   };
 
-  const detectOriginLiquiditySweep = (
-    direction: 'bullish' | 'bearish',
-    startIndex: number,
-    endIndex: number
-  ): { hasOriginLiquiditySweep: true; originSweepPrice: number; originSweepTime: number } | null => {
-    const winStart = Math.max(0, startIndex - 3);
-    const winEnd = Math.min(candles.length - 1, endIndex - 1, startIndex + 3);
-    if (winEnd < winStart) return null;
-
-    // Case A: Explicit `CHoCH / Liq` (bodyConfirmed === false) event connected to the wave origin.
-    // Sell-side sweep below a low (`direction === 'bearish'`) launches a bullish impulse wave;
-    // Buy-side sweep above a high (`direction === 'bullish'`) launches a bearish impulse wave.
-    const expectedSweepBreakDir = direction === 'bullish' ? 'bearish' : 'bullish';
-    for (let i = breaks.length - 1; i >= 0; i--) {
-      const b = breaks[i];
-      if (b.type !== 'CHoCH / Liq' || b.bodyConfirmed !== false) continue;
-      if (b.direction !== expectedSweepBreakDir) continue;
-      if (b.breakIndex >= winStart && b.breakIndex <= winEnd) {
-        const sweepTime = b.breakTime || candles[b.breakIndex]?.time || 0;
-        const sweepPrice = Number.isFinite(b.level) ? b.level : b.breakWick;
-        if (sweepTime > 0 && Number.isFinite(sweepPrice)) {
-          return {
-            hasOriginLiquiditySweep: true,
-            originSweepPrice: sweepPrice,
-            originSweepTime: sweepTime,
-          };
-        }
-      }
-    }
-
-    // Case B (bullish): Origin window (startIndex ± 3) wicked below a prior intact swing low
-    //   (`low < priorLow.price`) and closed back above it (`close >= priorLow.price`).
-    // Case C (bearish): Origin window (startIndex ± 3) wicked above a prior intact swing high
-    //   (`high > priorHigh.price`) and closed back below it (`close <= priorHigh.price`).
-    const targetPivotType = direction === 'bullish' ? 'low' : 'high';
-    for (let pIdx = pivots.length - 1; pIdx >= 0; pIdx--) {
-      const priorPivot = pivots[pIdx];
-      if (priorPivot.type !== targetPivotType) continue;
-      if (priorPivot.index >= winEnd) continue;
-      if (startIndex - priorPivot.index > 240) break;
-
-      const searchFrom = Math.max(winStart, priorPivot.index + 1);
-      if (searchFrom > winEnd) continue;
-
-      let matchedIdx = -1;
-      let bestDist = Infinity;
-      for (let k = searchFrom; k <= winEnd; k++) {
-        const c = candles[k];
-        if (!c) continue;
-        const isSweep =
-          direction === 'bullish'
-            ? c.low < priorPivot.price && c.close >= priorPivot.price
-            : c.high > priorPivot.price && c.close <= priorPivot.price;
-        if (!isSweep) continue;
-
-        // Confirm the prior pivot's liquidity had not already been closed through before candle k
-        let alreadyBrokenByClose = false;
-        for (let m = priorPivot.index + 1; m < k; m++) {
-          const bar = candles[m];
-          if (direction === 'bullish' ? bar.close < priorPivot.price : bar.close > priorPivot.price) {
-            alreadyBrokenByClose = true;
-            break;
-          }
-        }
-        if (alreadyBrokenByClose) continue;
-
-        const dist = Math.abs(k - startIndex);
-        if (dist < bestDist) {
-          bestDist = dist;
-          matchedIdx = k;
-        }
-      }
-
-      if (matchedIdx >= 0) {
-        const sweepBar = candles[matchedIdx];
-        if (sweepBar && sweepBar.time > 0 && Number.isFinite(priorPivot.price)) {
-          return {
-            hasOriginLiquiditySweep: true,
-            originSweepPrice: priorPivot.price,
-            originSweepTime: sweepBar.time,
-          };
-        }
-      }
-    }
-
-    return null;
-  };
 
   const buildOteZone = (
     kind: 'BOS' | 'CHoCH',
@@ -2546,7 +2503,7 @@ export function analyzeMarketStructure(
       fib618,
       fib786
     );
-    const originSweep = detectOriginLiquiditySweep(brk.direction, startIndex, endIndex);
+    const originSweep = detectOriginHunt(candles, pivots, breaks, brk.direction, startIndex);
     return {
       id: `ote-${scope}-${kind.toLowerCase()}-${brk.id}-${startIndex}-${endIndex}`,
       kind,
@@ -2567,13 +2524,12 @@ export function analyzeMarketStructure(
       fib786,
       comparison,
       flag,
-      ...(originSweep
-        ? {
-            hasOriginLiquiditySweep: true,
-            originSweepPrice: originSweep.originSweepPrice,
-            originSweepTime: originSweep.originSweepTime,
-          }
-        : {}),
+      hasOriginLiquiditySweep: !!originSweep,
+      ...(originSweep ? {
+        originHunt: originSweep,
+        originSweepPrice: originSweep.level,
+        originSweepTime: originSweep.time,
+      } : {}),
     };
   };
 

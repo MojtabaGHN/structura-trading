@@ -85,6 +85,7 @@ export interface FeedSignalItem {
   label: OteLabel;
   bosNumber?: number;
   hasOriginLiquiditySweep?: boolean;
+  originHunt?: OteScanHit['originHunt'];
   originSweepPrice?: number;
   strategy: SignalStrategyInfo;
   signalReason: SignalReasonInfo;
@@ -379,7 +380,8 @@ function computeSnapshotContentHash(
       stableZoneId: i.stableZoneId,
       orderIndex: i.orderIndex,
       bosNumber: i.bosNumber ?? null,
-      hasOriginLiquiditySweep: i.hasOriginLiquiditySweep === true,
+      hasOriginLiquiditySweep: i.hasOriginLiquiditySweep ?? null,
+      originHunt: i.originHunt ?? null,
       originSweepPrice: i.originSweepPrice ?? null,
       price: i.price,
       retracementPct: i.retracementPct,
@@ -776,7 +778,8 @@ export class SignalFeedStore {
         scope: hit.scope,
         label: hit.label,
         ...(validBosNumber !== undefined ? { bosNumber: validBosNumber } : {}),
-        ...(hasOriginLiq ? { hasOriginLiquiditySweep: true } : {}),
+        hasOriginLiquiditySweep: hit.hasOriginLiquiditySweep,
+        originHunt: hit.originHunt,
         ...(validOriginSweepPrice !== undefined ? { originSweepPrice: validOriginSweepPrice } : {}),
         strategy,
         signalReason,

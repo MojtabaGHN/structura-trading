@@ -158,7 +158,16 @@ export interface OteFlagPattern {
 
 export type OteLabel = 'OTE BOS' | 'OTE CH M' | 'OTE CH m' | 'OTE CH';
 
+export interface OriginHunt {
+  kind: 'Liq' | 'BOS' | 'CHoCH';
+  level: number;
+  pivotTime: number;
+  time: number;
+  count: number;
+}
+
 export interface OteZone {
+  originHunt?: OriginHunt;
   id: string;
   kind: 'BOS' | 'CHoCH';
   scope: 'major' | 'sub';
@@ -344,6 +353,7 @@ export interface OtePairConfluence {
 }
 
 export interface OteScanHit {
+  originHunt?: OriginHunt;
   id: string;
   dedupeKey: string;
   symbol: SymbolId;

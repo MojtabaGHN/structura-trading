@@ -3528,9 +3528,10 @@ async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
                 ...(zone.kind === 'BOS' && typeof zone.bosNumber === 'number' && zone.bosNumber >= 1
                   ? { bosNumber: zone.bosNumber }
                   : {}),
+                hasOriginLiquiditySweep: zone.hasOriginLiquiditySweep,
+                originHunt: zone.originHunt,
                 ...(zone.hasOriginLiquiditySweep === true
                   ? {
-                      hasOriginLiquiditySweep: true,
                       ...(typeof zone.originSweepPrice === 'number' &&
                       Number.isFinite(zone.originSweepPrice)
                         ? { originSweepPrice: zone.originSweepPrice }
@@ -5029,7 +5030,8 @@ function serializeFeedItemAsMobileSignal(item: FeedSignalItem) {
     ...(typeof item.bosNumber === 'number' && item.bosNumber >= 1
       ? { bosNumber: item.bosNumber }
       : {}),
-    ...(item.hasOriginLiquiditySweep === true ? { hasOriginLiquiditySweep: true } : {}),
+    hasOriginLiquiditySweep: item.hasOriginLiquiditySweep,
+    originHunt: item.originHunt,
     ...(item.hasOriginLiquiditySweep === true &&
     typeof item.originSweepPrice === 'number' &&
     Number.isFinite(item.originSweepPrice)

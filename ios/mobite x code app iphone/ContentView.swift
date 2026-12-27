@@ -167,7 +167,18 @@ nonisolated struct SignalReason: Codable, Hashable {
     let codes: [String]?
 }
 
+nonisolated struct OriginHunt: Codable, Hashable {
+    let kind: String
+    let level: Double
+    let pivotTime: Double
+    let time: Double
+    let count: Int
+}
+
 nonisolated struct OteSignal: Codable, Identifiable, Hashable {
+    var originHunt: OriginHunt? = nil
+    var hasOriginLiquiditySweep: Bool? = nil
+    var originSweepPrice: Double? = nil
     let id: String
     let dedupeKey: String?
     let symbol: String
@@ -2199,8 +2210,12 @@ nonisolated struct SignalEvidenceSummary {
         var items: [Item] = []
         let group = signal.marketGroup
 
-        // 1. Hunt (هانت) — not yet implemented in iOS app or backend payload.
-        items.append(Item(id: "hunt", label: "هانت", state: .unavailable))
+        let huntState: State = switch signal.hasOriginLiquiditySweep {
+        case true: .aligned
+        case false: .conflict
+        case nil: .unavailable
+        }
+        items.append(Item(id: "hunt", label: "هانت", state: huntState))
 
         // Crypto-specific witnesses (BTC direction, COIN/BTC pair, COIN/USDT pair).
         if group == .bitcoin || group == .altBitcoin || group == .altDollar {
@@ -2262,6 +2277,38 @@ nonisolated struct SignalEvidenceSummary {
             leadersText: leadersText,
             leadersAligned: alignedLeaders > 0
         )
+    }
+}
+
+private struct OriginHuntLabel: View {
+    let signal: OteSignal
+    var detailed = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            if signal.hasOriginLiquiditySweep == true {
+                let kind = signal.originHunt?.kind ?? "Liq"
+                Label("هانت \(kind)", systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(SignalPalette.green)
+                if detailed, let level = signal.originHunt?.level ?? signal.originSweepPrice {
+                    let price = PriceFormatterHelper.format(level, reference: signal.priceFormatted)
+                    if signal.isBuy {
+                        Text("کف قبلی \(price)")
+                    } else {
+                        Text("سقف قبلی \(price)")
+                    }
+                    if let hunt = signal.originHunt {
+                        let date = Date(timeIntervalSince1970: hunt.time)
+                        Text("تعداد هانت \(hunt.count) · کندل مبدأ \(date, format: .dateTime.month().day().hour().minute())")
+                    }
+                }
+            } else if signal.hasOriginLiquiditySweep == false {
+                Text("بدون هانت").foregroundStyle(.secondary)
+            } else {
+                Text("هانت نامشخص").foregroundStyle(.secondary)
+            }
+        }
+        .font(.caption)
     }
 }
 
@@ -2431,6 +2478,8 @@ struct SignalCardRow: View {
                             .environment(\.layoutDirection, signal.isIranStock ? .rightToLeft : .leftToRight)
                     }
                 }
+
+                OriginHuntLabel(signal: signal)
 
                 // Only show a compact shortcut when the paired card actually exists in another tab.
                 if isDualPair, let pairedStatusTag, let onOpenPairedSignal {
@@ -3414,6 +3463,8 @@ struct SignalDetailSheet: View {
 
                 DecisionBadge(decision: vm.effectiveDecision(for: signal))
             }
+
+            OriginHuntLabel(signal: signal, detailed: true)
 
             HStack(spacing: 6) {
                 Text(strategyName)
