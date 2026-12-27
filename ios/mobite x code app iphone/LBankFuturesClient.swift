@@ -169,6 +169,7 @@ final class LBankExecutionStore: ObservableObject {
     @Published private(set) var lastConnectionCheck: Date?
     @Published private(set) var isConnected: Bool?
     @Published private(set) var availableUSDT: Double?
+    @Published private(set) var lastLatencyMs: Int?
     @Published private(set) var lastConnectionError: String?
     @Published private(set) var isTestingConnection = false
 
@@ -232,12 +233,14 @@ final class LBankExecutionStore: ObservableObject {
             let status = try await LBankFuturesAPI.testConnection()
             isConnected = true
             availableUSDT = status.availableUSDT
+            lastLatencyMs = status.latencyMs
             lastConnectionError = nil
             lastConnectionCheck = Date()
             return true
         } catch {
             isConnected = false
             availableUSDT = nil
+            lastLatencyMs = nil
             lastConnectionError = error.localizedDescription
             lastConnectionCheck = Date()
             return false
@@ -247,6 +250,7 @@ final class LBankExecutionStore: ObservableObject {
     func clearConnectionState() {
         isConnected = nil
         availableUSDT = nil
+        lastLatencyMs = nil
         lastConnectionError = nil
         lastConnectionCheck = nil
     }
@@ -931,12 +935,19 @@ struct LBankSettingsView: View {
             }
 
             Section("تست اتصال زنده") {
+                LabeledContent("نسخه API") {
+                    Text("V3 · openapi.lbank.com")
+                        .font(.caption.bold().monospaced())
+                        .foregroundStyle(.indigo)
+                        .environment(\.layoutDirection, .leftToRight)
+                }
+
                 Button {
                     Task {
                         let ok = await store.testConnection()
                         isError = !ok
                         if ok {
-                            feedbackMessage = "اتصال به LBank Futures برقرار است."
+                            feedbackMessage = "اتصال به LBank Futures V3 برقرار است."
                         }
                     }
                 } label: {
@@ -952,9 +963,17 @@ struct LBankSettingsView: View {
 
                 if let connected = store.isConnected {
                     LabeledContent("وضعیت") {
-                        Label(connected ? "متصل" : "ناموفق", systemImage: connected ? "checkmark.circle.fill" : "xmark.circle.fill")
+                        Label(connected ? "متصل (V3 فعال)" : "ناموفق", systemImage: connected ? "checkmark.circle.fill" : "xmark.circle.fill")
                             .font(.caption.bold())
                             .foregroundStyle(connected ? .green : .red)
+                    }
+                }
+                if let latency = store.lastLatencyMs {
+                    LabeledContent("تأخیر پاسخ") {
+                        Text("\(latency) ms")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .environment(\.layoutDirection, .leftToRight)
                     }
                 }
                 if let avail = store.availableUSDT {
@@ -978,6 +997,9 @@ struct LBankSettingsView: View {
                             .foregroundStyle(.secondary)
                     }
                 }
+                Text("اگر وضعیت «متصل (V3 فعال)» و موجودی USDT نمایش داده شد، کلید و حساب شما روی V3 فعال است. در صورت خطای 1710004 (مجوز/کلید V3)، 1710018 (عدم فعال‌سازی API سفارش V3 روی حساب) یا 1710016 (IP مجاز/VPN)، کد اندپوینت‌ها بالای همین متن نشان داده می‌شود.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
 
             Section("پیش‌فرض‌های محاسبه ریسک") {
@@ -1207,6 +1229,18 @@ struct LBankTradeCard: View {
                             metricTile("حجم (Qty)", value: formatCompact(plan.quantity), color: .primary)
                             metricTile("ارزش پوزیشن", value: String(format: "$%.1f", plan.notionalUsd), color: .secondary)
                             metricTile("حد سود (TP)", value: PriceFormatterHelper.format(plan.takeProfit, reference: signal.priceFormatted), color: ChartPalette.up)
+                        }
+                        HStack(spacing: 8) {
+                            metricTile(
+                                "لیکوئیدیشن (تخمینی)",
+                                value: PriceFormatterHelper.format(plan.estimatedLiquidationPrice, reference: signal.priceFormatted),
+                                color: plan.isLiquidationCloserThanSL ? .red : .orange
+                            )
+                            metricTile(
+                                "فاصله تا SL",
+                                value: String(format: "%.2f%%", plan.riskDistancePct),
+                                color: .secondary
+                            )
                         }
                         if plan.isLiquidationCloserThanSL {
                             Label("هشدار: با لوریج \(plan.leverage)x قیمت تخمینی لیکوئیدیشن نزدیک‌تر از حد ضرر است! لوریج را کم کنید.", systemImage: "exclamationmark.triangle.fill")

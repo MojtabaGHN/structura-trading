@@ -4044,7 +4044,7 @@ app.get('/api/confluence', async (req, res) => {
           const candles = await fetchScannerCandles(def, tf);
           if (candles.length < 40) return null;
           const analysis = analyzeMarketStructure(candles, tf, sens);
-          const { activeOtes, pendingOtes } = evaluateWitnessOte(candles, analysis);
+          const { witnessZones, activeOtes, pendingOtes } = evaluateWitnessOte(candles, analysis);
           const expectedDir: 'bullish' | 'bearish' =
             spec.relation === 'inverse'
               ? primaryDirection === 'bullish'
@@ -4062,6 +4062,30 @@ app.get('/api/confluence', async (req, res) => {
           // STRICT v47 RULE: A witness is ONLY confirmed (aligned) when its live price is INSIDE its matching OTE zone!
           const aligned = strongOte;
           const price = candles[candles.length - 1]?.close ?? 0;
+
+          const targetFib = chosenOte?.fib618 ?? matchingPending?.fib618 ?? null;
+          const targetDir = chosenOte?.direction ?? matchingPending?.direction ?? expectedDir;
+          const geometryZone =
+            (targetFib !== null
+              ? witnessZones.find(
+                  (z) =>
+                    z.direction === targetDir &&
+                    Math.abs(z.fib618 - targetFib) <= Math.max(1e-10, Math.abs(targetFib) * 1e-4)
+                )
+              : null) ??
+            witnessZones.find((z) => z.direction === targetDir) ??
+            witnessZones[0] ??
+            null;
+          const witnessGeometry = geometryZone
+            ? buildChartAnalysisGeometry({
+                candles,
+                analysis,
+                zone: geometryZone,
+                symDef: def,
+                timeframe: tf,
+                retracementPct: chosenOte?.retracementPct ?? null,
+              })
+            : null;
 
           let verdictFa: string;
           if (strongOte && matchingOte) {
@@ -4094,6 +4118,7 @@ app.get('/api/confluence', async (req, res) => {
             aligned,
             strongOte,
             verdictFa,
+            geometry: witnessGeometry,
           };
         } catch {
           return null;

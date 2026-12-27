@@ -803,9 +803,232 @@ struct TradeReportDocument: FileDocument {
     }
 }
 
+struct LiveTradePnL {
+    enum Sentiment {
+        case profit
+        case loss
+        case breakeven
+    }
+
+    let currentPrice: Double
+    let pnlPercent: Double
+    let liveR: Double?
+    let usdEstimate: Double?
+
+    var sentiment: Sentiment {
+        if abs(pnlPercent) < 0.02 { return .breakeven }
+        return pnlPercent > 0 ? .profit : .loss
+    }
+
+    var statusLabel: String {
+        switch sentiment {
+        case .profit: "در سود"
+        case .loss: "در ضرر"
+        case .breakeven: "سر‌به‌سر"
+        }
+    }
+
+    var tintColor: Color {
+        switch sentiment {
+        case .profit: ChartPalette.up
+        case .loss: ChartPalette.down
+        case .breakeven: .secondary
+        }
+    }
+
+    var iconName: String {
+        switch sentiment {
+        case .profit: "arrow.up.right.circle.fill"
+        case .loss: "arrow.down.right.circle.fill"
+        case .breakeven: "equal.circle.fill"
+        }
+    }
+
+    var signedPercentText: String {
+        if sentiment == .breakeven { return "0.00%" }
+        let sign = pnlPercent > 0 ? "+" : "−"
+        return String(format: "%@%.2f%%", sign, abs(pnlPercent))
+    }
+
+    var signedRText: String? {
+        guard let liveR, liveR.isFinite else { return nil }
+        if abs(liveR) < 0.005 { return "0.00R" }
+        let sign = liveR > 0 ? "+" : "−"
+        return String(format: "%@%.2fR", sign, abs(liveR))
+    }
+
+    var signedUsdText: String? {
+        guard let usdEstimate, usdEstimate.isFinite else { return nil }
+        if abs(usdEstimate) < 0.005 { return "$0.00" }
+        let sign = usdEstimate > 0 ? "+" : "−"
+        return String(format: "%@$%.2f", sign, abs(usdEstimate))
+    }
+
+    static func compute(
+        for trade: ConfirmedTrade,
+        livePrice: Double,
+        executionRecord: LBankExecutionRecord? = nil
+    ) -> LiveTradePnL? {
+        guard livePrice.isFinite, livePrice > 0,
+              trade.entryPrice.isFinite, trade.entryPrice > 0 else { return nil }
+        let isLong = trade.direction == "bullish"
+        let delta = isLong ? (livePrice - trade.entryPrice) : (trade.entryPrice - livePrice)
+        let pct = (delta / trade.entryPrice) * 100.0
+        let riskDist = abs(trade.entryPrice - trade.stopLoss)
+        let rValue: Double? = riskDist > 0 ? (delta / riskDist) : nil
+        let usd: Double?
+        if let rec = executionRecord {
+            if rec.quantity > 0, rec.entryPrice > 0 {
+                let execDelta = isLong ? (livePrice - rec.entryPrice) : (rec.entryPrice - livePrice)
+                usd = execDelta * rec.quantity
+            } else if let rValue {
+                usd = rValue * rec.actualRiskUsd
+            } else {
+                usd = nil
+            }
+        } else {
+            usd = nil
+        }
+        return LiveTradePnL(currentPrice: livePrice, pnlPercent: pct, liveR: rValue, usdEstimate: usd)
+    }
+}
+
+private struct OpenTradesLiveSummaryView: View {
+    let trades: [ConfirmedTrade]
+    @ObservedObject var lbankStore: LBankExecutionStore
+    @ObservedObject private var pulse = MarketDataService.shared.auxPulse
+
+    var body: some View {
+        let _ = pulse.version
+        var profitCount = 0
+        var lossCount = 0
+        var evenCount = 0
+        var netR = 0.0
+        var hasLive = false
+        for trade in trades {
+            guard let price = MarketDataService.shared.cell(for: trade.symbol).quote?.price,
+                  let pnl = LiveTradePnL.compute(for: trade, livePrice: price, executionRecord: lbankStore.submittedRecord(for: trade.signalId)) else {
+                continue
+            }
+            hasLive = true
+            switch pnl.sentiment {
+            case .profit: profitCount += 1
+            case .loss: lossCount += 1
+            case .breakeven: evenCount += 1
+            }
+            if let r = pnl.liveR { netR += r }
+        }
+        let tint: Color = !hasLive ? .secondary : (abs(netR) < 0.01 ? .secondary : (netR > 0 ? ChartPalette.up : ChartPalette.down))
+        let rSign = netR > 0 ? "+" : (netR < 0 ? "−" : "")
+        return HStack(spacing: 8) {
+            Image(systemName: "waveform.path.ecg")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(tint)
+            if hasLive {
+                Text("شناور بازها:")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                if profitCount > 0 {
+                    Text("\(profitCount) سود")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(ChartPalette.up)
+                }
+                if lossCount > 0 {
+                    Text("\(lossCount) ضرر")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(ChartPalette.down)
+                }
+                if evenCount > 0 {
+                    Text("\(evenCount) سر‌به‌سر")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 4)
+                Text(String(format: "%@%.2fR", rSign, abs(netR)))
+                    .font(.caption.weight(.bold).monospacedDigit())
+                    .foregroundStyle(tint)
+                    .environment(\.layoutDirection, .leftToRight)
+            } else {
+                Text("در حال محاسبه سود/ضرر لحظه‌ای معاملات باز…")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(tint.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+    }
+}
+
+private struct OpenTradeLivePnLStrip: View {
+    let trade: ConfirmedTrade
+    @ObservedObject var cell: MarketDataService.SymbolQuoteCell
+    let execRecord: LBankExecutionRecord?
+
+    var body: some View {
+        if let price = cell.quote?.price,
+           let pnl = LiveTradePnL.compute(for: trade, livePrice: price, executionRecord: execRecord) {
+            HStack(spacing: 6) {
+                HStack(spacing: 4) {
+                    Text("قیمت لحظه‌ای:")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Text(PriceFormatterHelper.format(price, reference: trade.priceReference))
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(.primary)
+                        .environment(\.layoutDirection, .leftToRight)
+                }
+
+                Spacer(minLength: 4)
+
+                HStack(spacing: 4) {
+                    Image(systemName: pnl.iconName)
+                        .font(.system(size: 10))
+                    Text(pnl.statusLabel)
+                        .font(.caption2.weight(.bold))
+                    Text(pnl.signedPercentText)
+                        .font(.caption2.weight(.bold).monospacedDigit())
+                        .environment(\.layoutDirection, .leftToRight)
+                    if let rText = pnl.signedRText {
+                        Text("· \(rText)")
+                            .font(.caption2.weight(.semibold).monospacedDigit())
+                            .environment(\.layoutDirection, .leftToRight)
+                    }
+                    if let usdText = pnl.signedUsdText {
+                        Text("(\(usdText))")
+                            .font(.caption2.weight(.semibold).monospacedDigit())
+                            .environment(\.layoutDirection, .leftToRight)
+                    }
+                }
+                .foregroundStyle(pnl.tintColor)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(pnl.tintColor.opacity(0.12), in: Capsule())
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(pnl.tintColor.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+        } else {
+            HStack(spacing: 5) {
+                ProgressView()
+                    .controlSize(.mini)
+                Text("در حال دریافت قیمت زنده…")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(Color.secondary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+        }
+    }
+}
+
 struct TradesJournalView: View {
     @ObservedObject var store: TradeStore
     @ObservedObject private var lbankStore = LBankExecutionStore.shared
+    @Environment(\.scenePhase) private var scenePhase
     let chartBaseURL: String
     let onTradeDeleted: (String) async -> String?
     @State private var reportDocument = TradeReportDocument()
@@ -1022,6 +1245,48 @@ struct TradesJournalView: View {
             }
         }
         .environment(\.layoutDirection, .rightToLeft)
+        .onDisappear {
+            MarketDataService.shared.setAuxiliaryStream(owner: "forward_journal", symbols: [])
+        }
+        .task(id: openQuotePollKey) {
+            let symbols = openTradeSymbols
+            guard scenePhase == .active, !symbols.isEmpty else {
+                MarketDataService.shared.setAuxiliaryStream(owner: "forward_journal", symbols: [])
+                return
+            }
+            MarketDataService.shared.configure(baseURL: chartBaseURL)
+            MarketDataService.shared.setAuxiliaryStream(owner: "forward_journal", symbols: symbols)
+            defer {
+                MarketDataService.shared.setAuxiliaryStream(owner: "forward_journal", symbols: [])
+            }
+            while !Task.isCancelled {
+                // Only hit REST for non-Binance symbols or if a WebSocket quote is missing/stale (>15s).
+                let now = Date()
+                let restFallbackSymbols = symbols.filter { sym in
+                    if !MarketDataService.isBinanceStreamable(sym) { return true }
+                    guard let updated = MarketDataService.shared.cell(for: sym).quote?.updatedAt else { return true }
+                    return now.timeIntervalSince(updated) > 15
+                }
+                if !restFallbackSymbols.isEmpty {
+                    await MarketDataService.shared.refreshQuotesNow(symbols: restFallbackSymbols)
+                }
+                if Task.isCancelled { return }
+                do { try await Task.sleep(for: .seconds(10)) }
+                catch { return }
+            }
+        }
+    }
+
+    private var openTrades: [ConfirmedTrade] {
+        store.trades.filter { $0.status == .open && $0.serverStatus != "unresolved" }
+    }
+
+    private var openTradeSymbols: [String] {
+        Array(Set(openTrades.map { $0.symbol.uppercased() })).sorted()
+    }
+
+    private var openQuotePollKey: String {
+        "\(scenePhase == .active)|\(chartBaseURL)|\(openTradeSymbols.joined(separator: ","))"
     }
 
     private func csvReport() -> String {
@@ -1110,6 +1375,10 @@ struct TradesJournalView: View {
             HStack(spacing: 8) {
                 filterChip("معامله LBank", value: lbankCount.formatted(), tint: .indigo, filter: .lbankOnly)
                 filterChip("تأیید دستی (بدون LBank)", value: telegramOnlyCount.formatted(), tint: .secondary, filter: .telegramOnly)
+            }
+
+            if !openTrades.isEmpty {
+                OpenTradesLiveSummaryView(trades: openTrades, lbankStore: lbankStore)
             }
 
             if stats.resolvedCount > 0 {
@@ -1363,6 +1632,14 @@ struct TradesJournalView: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
             .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+
+            if trade.status == .open && !isUnresolved {
+                OpenTradeLivePnLStrip(
+                    trade: trade,
+                    cell: MarketDataService.shared.cell(for: trade.symbol),
+                    execRecord: lbankStore.submittedRecord(for: trade.signalId)
+                )
+            }
 
             HStack(spacing: 8) {
                 let execRecord = lbankStore.submittedRecord(for: trade.signalId)

@@ -41,6 +41,7 @@ final class SymbolDetailViewModel: ObservableObject {
 
     private var allTimeTask: Task<Void, Never>?
     private var hydrationTask: Task<Void, Never>?
+    private var reconnectObserver: AnyCancellable?
     private var hasAppeared = false
 
     init(symbol: MarketSymbol, service: MarketDataService? = nil) {
@@ -69,9 +70,24 @@ final class SymbolDetailViewModel: ObservableObject {
         if allTimeChange == nil {
             loadAllTimeChange()
         }
+        reconnectObserver?.cancel()
+        reconnectObserver = NotificationCenter.default.publisher(for: .marketNetworkDidReconnect)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                Task { await self.service.hydrateQuoteIfNeeded(symbol: self.symbol.id) }
+                if self.chart.candles.isEmpty || self.chart.errorMessage != nil {
+                    self.retry()
+                }
+                if self.allTimeChange == nil {
+                    self.loadAllTimeChange()
+                }
+            }
     }
 
     func onDisappear() {
+        reconnectObserver?.cancel()
+        reconnectObserver = nil
         allTimeTask?.cancel()
         allTimeTask = nil
         hydrationTask?.cancel()

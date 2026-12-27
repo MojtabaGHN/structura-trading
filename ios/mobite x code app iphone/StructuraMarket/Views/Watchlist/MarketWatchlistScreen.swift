@@ -6,6 +6,7 @@ struct MarketWatchlistScreen: View {
     @ObservedObject var vm: WatchlistViewModel
     /// Symbols that have a live OTE signal; drives the `BUY` section.
     let signalSymbols: Set<String>
+    var isActive: Bool = true
     /// Called when a row or the floating ticker is tapped.
     let onOpenSymbol: (MarketSymbol) -> Void
     /// When true the search field is shown inline under the top bar.
@@ -263,73 +264,90 @@ struct MarketWatchlistScreen: View {
 
     private var sectionList: some View {
         let rows = vm.flatRows(signalSymbols: signalSymbols)
-        return List {
-            if rows.isEmpty {
-                emptyState
-                    .listRowInsets(EdgeInsets())
-                    .listRowBackground(MarketTheme.canvas)
-                    .listRowSeparator(.hidden)
-            } else {
-                ForEach(rows) { row in
-                    switch row {
-                    case .header(let kind, let count):
-                        sectionHeader(kind: kind, count: count)
-                            .listRowInsets(EdgeInsets())
-                            .listRowBackground(MarketTheme.canvas)
-                            .listRowSeparator(.hidden)
-                            .moveDisabled(true)
-                    case .symbol(let symbol, _):
-                        let pinnedNow = vm.isSymbolPinned(symbol.id)
-                        let hasSignal = signalSymbols.contains(MarketDataService.normalize(symbol.id))
-                        MarketWatchlistRow(
-                            symbol: symbol,
-                            onTap: { onOpenSymbol(symbol) },
-                            onTogglePin: { vm.pin(symbol.id) },
-                            onRemove: { withAnimation { vm.removeSymbol(id: symbol.id) } },
-                            isPinned: pinnedNow,
-                            hasLiveSignal: hasSignal,
-                            cell: vm.service.cell(for: symbol.id)
-                        )
+        let firstRowID = rows.first?.id
+        return ScrollViewReader { proxy in
+            List {
+                if rows.isEmpty {
+                    emptyState
                         .listRowInsets(EdgeInsets())
                         .listRowBackground(MarketTheme.canvas)
-                        .listRowSeparator(.visible)
-                        .listRowSeparatorTint(MarketTheme.hairline)
-                        .alignmentGuide(.listRowSeparatorLeading) { _ in 68 }
-                        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                            Button(role: .destructive) {
-                                withAnimation { vm.removeSymbol(id: symbol.id) }
-                            } label: {
-                                Label("حذف", systemImage: "trash")
+                        .listRowSeparator(.hidden)
+                } else {
+                    ForEach(rows) { row in
+                        switch row {
+                        case .header(let kind, let count):
+                            sectionHeader(kind: kind, count: count)
+                                .id(row.id)
+                                .listRowInsets(EdgeInsets())
+                                .listRowBackground(MarketTheme.canvas)
+                                .listRowSeparator(.hidden)
+                                .moveDisabled(true)
+                        case .symbol(let symbol, _):
+                            let pinnedNow = vm.isSymbolPinned(symbol.id)
+                            let hasSignal = signalSymbols.contains(MarketDataService.normalize(symbol.id))
+                            let hidesLogo = MarketWatchlistRow.shouldHideLogo(for: symbol.id)
+                            MarketWatchlistRow(
+                                symbol: symbol,
+                                onTap: { onOpenSymbol(symbol) },
+                                onTogglePin: { vm.pin(symbol.id) },
+                                onRemove: { withAnimation { vm.removeSymbol(id: symbol.id) } },
+                                isPinned: pinnedNow,
+                                hasLiveSignal: hasSignal,
+                                cell: vm.service.cell(for: symbol.id)
+                            )
+                            .id(row.id)
+                            .listRowInsets(EdgeInsets())
+                            .listRowBackground(MarketTheme.canvas)
+                            .listRowSeparator(.visible)
+                            .listRowSeparatorTint(MarketTheme.hairline)
+                            .alignmentGuide(.listRowSeparatorLeading) { _ in hidesLogo ? 16 : 64 }
+                            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                Button(role: .destructive) {
+                                    withAnimation { vm.removeSymbol(id: symbol.id) }
+                                } label: {
+                                    Label("حذف", systemImage: "trash")
+                                }
                             }
-                        }
-                        .swipeActions(edge: .leading, allowsFullSwipe: false) {
-                            Button {
-                                vm.pin(symbol.id)
-                            } label: {
-                                Label(
-                                    pinnedNow ? "برداشتن" : "سنجاق",
-                                    systemImage: pinnedNow ? "pin.slash" : "pin"
-                                )
+                            .swipeActions(edge: .leading, allowsFullSwipe: false) {
+                                Button {
+                                    vm.pin(symbol.id)
+                                } label: {
+                                    Label(
+                                        pinnedNow ? "برداشتن" : "سنجاق",
+                                        systemImage: pinnedNow ? "pin.slash" : "pin"
+                                    )
+                                }
+                                .tint(MarketTheme.accent)
                             }
-                            .tint(MarketTheme.accent)
                         }
                     }
-                }
-                .onMove { source, destination in
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        vm.moveFlatItem(from: source, to: destination, rows: rows)
+                    .onMove { source, destination in
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            vm.moveFlatItem(from: source, to: destination, rows: rows)
+                        }
                     }
                 }
             }
-        }
-        .listStyle(.plain)
-        .scrollContentBackground(.hidden)
-        .background(MarketTheme.canvas)
-        .environment(\.defaultMinListHeaderHeight, 0)
-        .environment(\.defaultMinListRowHeight, 0)
-        .scrollDismissesKeyboard(.immediately)
-        .refreshable {
-            await refreshAllQuotesConcurrently()
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .background(MarketTheme.canvas)
+            .contentMargins(.bottom, 8, for: .scrollContent)
+            .environment(\.defaultMinListHeaderHeight, 0)
+            .environment(\.defaultMinListRowHeight, 0)
+            .scrollDismissesKeyboard(.immediately)
+            .refreshable {
+                await refreshAllQuotesConcurrently()
+            }
+            .onChange(of: isActive) { wasActive, nowActive in
+                guard nowActive, !wasActive, let topID = firstRowID else { return }
+                DispatchQueue.main.async {
+                    var tx = Transaction()
+                    tx.disablesAnimations = true
+                    withTransaction(tx) {
+                        proxy.scrollTo(topID, anchor: .top)
+                    }
+                }
+            }
         }
     }
 

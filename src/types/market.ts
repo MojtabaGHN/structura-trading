@@ -2,6 +2,7 @@ import type {
   SignalReasonInfo,
   SignalStrategyInfo,
 } from '../engine/signalStrategy.ts';
+import type { ChartAnalysisGeometry } from '../engine/signalAnalysis.ts';
 
 export type SymbolId = string;
 
@@ -297,6 +298,7 @@ export interface WitnessChartSummary {
   aligned: boolean;
   strongOte: boolean;
   verdictFa: string;
+  geometry?: ChartAnalysisGeometry | null;
 }
 
 export interface MarketConfluenceSnapshot {

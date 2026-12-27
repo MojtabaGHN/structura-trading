@@ -1,6 +1,11 @@
 import Foundation
 import Combine
 import SwiftUI
+import Network
+
+extension Notification.Name {
+    static let marketNetworkDidReconnect = Notification.Name("market.network.didReconnect")
+}
 
 // MARK: - Defaults
 
@@ -156,6 +161,10 @@ nonisolated final class RESTMarketDataProvider: MarketDataProvider {
             throw MarketDataError.http(statusCode, decoded?.error)
         }
         if let err = decoded?.error, !err.isEmpty { throw MarketDataError.http(statusCode, err) }
+        if let responseSymbol = decoded?.symbol, !responseSymbol.isEmpty,
+           MarketDataService.normalize(responseSymbol) != MarketDataService.normalize(symbol) {
+            throw MarketDataError.empty(symbol)
+        }
         guard let list = decoded?.candles, !list.isEmpty else { throw MarketDataError.empty(symbol) }
 
         return await Task.detached(priority: .userInitiated) {
@@ -188,6 +197,21 @@ nonisolated final class RESTMarketDataProvider: MarketDataProvider {
     nonisolated static func isPlausibleIndexDailyMove(price: Double, previousClose: Double) -> Bool {
         guard price.isFinite, previousClose.isFinite, price > 0, previousClose > 0 else { return false }
         return abs(price - previousClose) / previousClose <= 0.35
+    }
+
+    /// Reject clearly corrupted/mismatched `previousClose` values (e.g. BTCUSDT +1088% from a stale bar).
+    nonisolated static func isPlausibleDailyMove(for symbol: String, price: Double, previousClose: Double) -> Bool {
+        guard price.isFinite, previousClose.isFinite, price > 0, previousClose > 0 else { return false }
+        let ratio = abs(price - previousClose) / previousClose
+        if isSyntheticCryptoIndex(symbol) { return ratio <= 0.35 }
+        let upper = symbol.uppercased().replacingOccurrences(of: "/", with: "")
+        if upper == "BTCUSDT" || upper == "ETHUSDT" || upper == "SOLUSDT" || upper == "BNBUSDT"
+            || upper == "XRPUSDT" || upper == "ADAUSDT" || upper == "DOGEUSDT" || upper == "BCHUSDT"
+            || upper.hasPrefix("XAU") || upper.hasPrefix("XAG")
+            || upper == "EURUSD" || upper == "GBPUSD" || upper == "USDJPY" || upper == "USDCHF" {
+            return ratio <= 0.50
+        }
+        return ratio <= 2.0
     }
 
     private static func sampleSparkline(from candles: [MarketCandle], points: Int = 7) -> [Double] {
@@ -242,10 +266,25 @@ nonisolated final class RESTMarketDataProvider: MarketDataProvider {
         }
 
         let candles = try await fetchCandles(symbol: symbol, interval: "1d", limit: 8)
-        guard let last = candles.last else { throw MarketDataError.empty(symbol) }
-        let prev = candles.count >= 2 ? candles[candles.count - 2].close : last.open
-        let change = last.close - prev
-        let pct = prev != 0 ? change / prev * 100 : 0
+        guard let last = candles.last, last.close.isFinite, last.close > 0 else {
+            throw MarketDataError.empty(symbol)
+        }
+        let candidatePrev = candles.count >= 2 ? candles[candles.count - 2].close : last.open
+        let prev: Double?
+        if Self.isPlausibleDailyMove(for: symbol, price: last.close, previousClose: candidatePrev) {
+            prev = candidatePrev
+        } else if Self.isPlausibleDailyMove(for: symbol, price: last.close, previousClose: last.open) {
+            prev = last.open
+        } else {
+            prev = nil
+        }
+        let change = prev.map { last.close - $0 } ?? 0
+        let pct = prev.flatMap { $0 != 0 ? (last.close - $0) / $0 * 100 : nil } ?? 0
+        // For the active daily bar, stamp with `Date()` rather than the bar's 00:00 UTC open time
+        // so a stale cached quote from earlier today cannot overwrite this freshly fetched price.
+        let now = Date()
+        let barDate = Date(timeIntervalSince1970: last.time)
+        let quoteTimestamp = now.timeIntervalSince(barDate) <= 48 * 3600 ? now : barDate
         return MarketQuote(
             symbol: symbol,
             price: last.close,
@@ -253,7 +292,7 @@ nonisolated final class RESTMarketDataProvider: MarketDataProvider {
             changePercent: pct,
             previousClose: prev,
             sparkline: candles.suffix(7).map(\.close),
-            updatedAt: Date(timeIntervalSince1970: last.time)
+            updatedAt: quoteTimestamp
         )
     }
 
@@ -290,12 +329,14 @@ nonisolated final class RESTMarketDataProvider: MarketDataProvider {
         }
         let now = Date()
         return decoded.compactMap { item -> MarketQuote? in
+            let key = item.symbol.uppercased()
             guard let price = Double(item.lastPrice), price.isFinite, price > 0,
-                  let open = Double(item.openPrice), open.isFinite, open > 0 else { return nil }
+                  let open = Double(item.openPrice), open.isFinite, open > 0,
+                  Self.isPlausibleDailyMove(for: key, price: price, previousClose: open) else { return nil }
             let change = Double(item.priceChange) ?? (price - open)
             let pct = Double(item.priceChangePercent) ?? ((price - open) / open * 100)
             return MarketQuote(
-                symbol: item.symbol.uppercased(),
+                symbol: key,
                 price: price,
                 change: change,
                 changePercent: pct,
@@ -421,9 +462,12 @@ nonisolated final class BinanceWebSocketProvider: NSObject, @unchecked Sendable 
     private struct TickerEnvelope: Decodable {
         struct Payload: Decodable {
             let s: String
-            let c: String
+            /// `c` = miniTicker close price, `p` = aggTrade execution price.
+            let c: String?
+            let p: String?
             let o: String?
-            let v: String
+            let v: String?
+            let q: String?
         }
         let data: Payload
     }
@@ -446,7 +490,7 @@ nonisolated final class BinanceWebSocketProvider: NSObject, @unchecked Sendable 
     /// Start a reconnecting tick stream for `symbols`, e.g. `["BTCUSDT", "SOLUSDT", "BNBBTC"]`.
     func tickStream(symbols: [String]) -> AsyncStream<MarketTick> {
         var seen = Set<String>()
-        let nextStreams = symbols
+        let validSymbols = symbols
             .map { $0.uppercased() }
             .filter { upper in
                 guard !upper.contains("."), !upper.contains("TOTAL") else { return false }
@@ -455,7 +499,14 @@ nonisolated final class BinanceWebSocketProvider: NSObject, @unchecked Sendable 
                 guard validUSDT || validBTC else { return false }
                 return seen.insert(upper).inserted
             }
-            .map { $0.lowercased() + "@miniTicker" }
+        // Pair `@miniTicker` (24h open/change) with `@aggTrade` (sub-second real-time cents)
+        // when comfortably under Binance's 1024-stream combined WebSocket limit.
+        let includeAggTrade = validSymbols.count <= 200
+        let nextStreams = validSymbols
+            .flatMap { sym -> [String] in
+                let lower = sym.lowercased()
+                return includeAggTrade ? ["\(lower)@miniTicker", "\(lower)@aggTrade"] : ["\(lower)@miniTicker"]
+            }
             .joined(separator: "/")
 
         return AsyncStream { continuation in
@@ -563,12 +614,14 @@ nonisolated final class BinanceWebSocketProvider: NSObject, @unchecked Sendable 
     private func handle(_ text: String) {
         guard let data = text.data(using: .utf8),
               let env = try? decoder.decode(TickerEnvelope.self, from: data),
-              let price = Double(env.data.c) else { return }
+              let priceString = env.data.p ?? env.data.c,
+              let price = Double(priceString),
+              price.isFinite, price > 0 else { return }
         let cont = lock.withLock { continuation }
         cont?.yield(MarketTick(
             symbol: env.data.s,
             price: price,
-            volume: Double(env.data.v) ?? 0,
+            volume: (env.data.q ?? env.data.v).flatMap(Double.init) ?? 0,
             openPrice: env.data.o.flatMap(Double.init)
         ))
     }
@@ -580,8 +633,19 @@ nonisolated final class BinanceWebSocketProvider: NSObject, @unchecked Sendable 
             return (false, reconnectAttempt)
         }
         guard !state.cancelled else { return }
-        let delay = min(pow(2, Double(max(0, state.attempt - 1))), 30)
+        let delay = min(pow(2, Double(max(0, state.attempt - 1))), 10)
         queue.asyncAfter(deadline: .now() + delay) { [weak self] in self?.connect() }
+    }
+
+    /// Immediately resets backoff and reconnects if a stream subscription is active (e.g. when VPN connects).
+    func reconnectNow() {
+        let shouldConnect = lock.withLock { () -> Bool in
+            guard !isCancelled, !streams.isEmpty else { return false }
+            reconnectAttempt = 0
+            return true
+        }
+        guard shouldConnect else { return }
+        connect()
     }
 
     private func disconnect() {
@@ -795,8 +859,19 @@ nonisolated final class BinanceKlineWebSocket: NSObject, @unchecked Sendable {
             return (false, reconnectAttempt)
         }
         guard !state.cancelled else { return }
-        let delay = min(pow(2, Double(max(0, state.attempt - 1))), 30)
+        let delay = min(pow(2, Double(max(0, state.attempt - 1))), 10)
         queue.asyncAfter(deadline: .now() + delay) { [weak self] in self?.connect() }
+    }
+
+    /// Immediately resets backoff and reconnects if a stream subscription is active (e.g. when VPN connects).
+    func reconnectNow() {
+        let shouldConnect = lock.withLock { () -> Bool in
+            guard !isCancelled, !streamPath.isEmpty else { return false }
+            reconnectAttempt = 0
+            return true
+        }
+        guard shouldConnect else { return }
+        connect()
     }
 
     private func disconnect() {
@@ -972,18 +1047,28 @@ final class MarketDataService: ObservableObject {
         @Published fileprivate(set) var isWebSocketLive = false
     }
 
+    /// Lightweight pulse bumped only when an auxiliary-streamed symbol (e.g. open Forward Test trades) ticks.
+    final class LiveQuotePulse: ObservableObject {
+        @Published fileprivate(set) var version: Int = 0
+    }
+
     static let shared = MarketDataService()
 
     private(set) var provider: MarketDataProvider
     private let wsProvider = BinanceWebSocketProvider()
+    private let auxWSProvider = BinanceWebSocketProvider()
     let chart = ChartStore()
     let connection = ConnectionStore()
+    let auxPulse = LiveQuotePulse()
 
     private var cells: [String: SymbolQuoteCell] = [:]
     private var pendingTicks: [String: MarketTick] = [:]
     private var flushTask: Task<Void, Never>?
     private var tickTask: Task<Void, Never>?
     private var wsTask: Task<Void, Never>?
+    private var auxWSTask: Task<Void, Never>?
+    private var auxStreamOwners: [String: Set<String>] = [:]
+    private var activeAuxSymbols: Set<String> = []
     private var subscribedSymbols: Set<String> = []
     private var isPollingActive = true
     private var chartTask: Task<Void, Never>?
@@ -1003,6 +1088,10 @@ final class MarketDataService: ObservableObject {
     private var hasLoadedCache = false
     private var loadCacheTask: Task<Void, Never>?
     private var persistTask: Task<Void, Never>?
+    private let pathMonitor = NWPathMonitor()
+    private let pathMonitorQueue = DispatchQueue(label: "market.network.monitor")
+    private var lastPathSignature = ""
+    private var reconnectRetryTask: Task<Void, Never>?
 
     nonisolated private static let utcCalendar: Calendar = {
         var calendar = Calendar(identifier: .gregorian)
@@ -1021,17 +1110,73 @@ final class MarketDataService: ObservableObject {
             self.updateRESTTickStream()
         }
         loadCachedQuotesSynchronously()
+        startNetworkMonitor()
     }
 
     deinit {
+        pathMonitor.cancel()
+        reconnectRetryTask?.cancel()
         flushTask?.cancel()
         tickTask?.cancel()
         wsTask?.cancel()
+        auxWSTask?.cancel()
         chartTask?.cancel()
         backgroundRefreshTask?.cancel()
         loadCacheTask?.cancel()
         persistTask?.cancel()
         for task in hydrationBatchTasks.values { task.cancel() }
+    }
+
+    private func startNetworkMonitor() {
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            let interfaces = path.availableInterfaces.map { "\($0.name):\($0.type)" }.sorted().joined(separator: ",")
+            let signature = "\(path.status)|\(path.isExpensive)|\(path.isConstrained)|\(interfaces)"
+            let satisfied = path.status == .satisfied
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let changed = self.lastPathSignature != signature
+                let hadPrevious = !self.lastPathSignature.isEmpty
+                self.lastPathSignature = signature
+                guard satisfied else {
+                    self.reconnectRetryTask?.cancel()
+                    self.reconnectRetryTask = nil
+                    return
+                }
+                if changed && hadPrevious {
+                    self.triggerNetworkReconnect()
+                }
+                self.ensureReconnectRetryLoop()
+            }
+        }
+        pathMonitor.start(queue: pathMonitorQueue)
+    }
+
+    /// Immediately reconnects WebSockets and re-hydrates Watchlist quotes (e.g. after VPN connects).
+    func triggerNetworkReconnect() {
+        wsProvider.reconnectNow()
+        auxWSProvider.reconnectNow()
+        NotificationCenter.default.post(name: .marketNetworkDidReconnect, object: nil)
+        if isPollingActive && !subscribedSymbols.isEmpty {
+            restartTickStream()
+            hydrateQuotes(symbols: Array(subscribedSymbols))
+        }
+    }
+
+    /// Periodically retries while the WebSocket is disconnected so VPN activation always recovers even if the path signature stays identical.
+    private func ensureReconnectRetryLoop() {
+        guard reconnectRetryTask == nil else { return }
+        reconnectRetryTask = Task { [weak self] in
+            defer { Task { @MainActor [weak self] in self?.reconnectRetryTask = nil } }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(6))
+                guard !Task.isCancelled, let self else { return }
+                guard self.isPollingActive, !self.subscribedSymbols.isEmpty else { continue }
+                if !self.connection.isWebSocketLive {
+                    self.wsProvider.reconnectNow()
+                    self.hydrateQuotes(symbols: Array(self.subscribedSymbols))
+                }
+            }
+        }
     }
 
     /// Point the live provider at the user's configured Structura base URL.
@@ -1059,8 +1204,10 @@ final class MarketDataService: ObservableObject {
             tickTask = nil
             wsTask?.cancel()
             wsTask = nil
-            flushTask?.cancel()
-            flushTask = nil
+            if auxWSTask == nil {
+                flushTask?.cancel()
+                flushTask = nil
+            }
             if connection.isWebSocketLive {
                 connection.isWebSocketLive = false
             }
@@ -1080,7 +1227,9 @@ final class MarketDataService: ObservableObject {
 
     /// Seed a cell with a quote fetched from REST or the legacy quote cache.
     func seedQuote(_ quote: MarketQuote) {
+        guard quote.price.isFinite, quote.price > 0 else { return }
         let key = Self.normalize(quote.symbol)
+        guard !key.isEmpty else { return }
         let cell = cell(for: quote.symbol)
         var normalized = quote
         normalized.symbol = key
@@ -1090,23 +1239,46 @@ final class MarketDataService: ObservableObject {
     /// Seed a cell with a hydrated REST quote while preserving any fresher live tick price
     /// and any richer 7-day sparkline already loaded from cache or daily candles.
     func seedHydratedQuote(_ quote: MarketQuote) {
+        guard quote.price.isFinite, quote.price > 0 else { return }
         let key = Self.normalize(quote.symbol)
+        guard !key.isEmpty else { return }
         let targetCell = cell(for: quote.symbol)
         var normalized = quote
         normalized.symbol = key
+        if let prev = normalized.previousClose,
+           !RESTMarketDataProvider.isPlausibleDailyMove(for: key, price: normalized.price, previousClose: prev) {
+            if let existing = targetCell.quote,
+               let existingPrev = existing.previousClose,
+               RESTMarketDataProvider.isPlausibleDailyMove(for: key, price: normalized.price, previousClose: existingPrev) {
+                normalized.previousClose = existingPrev
+                normalized.change = normalized.price - existingPrev
+                normalized.changePercent = (normalized.price - existingPrev) / existingPrev * 100
+            } else {
+                normalized.previousClose = nil
+                normalized.change = 0
+                normalized.changePercent = 0
+            }
+        }
         if let existing = targetCell.quote {
             if normalized.sparkline.count < 3 && existing.sparkline.count >= 3 {
                 normalized.sparkline = existing.sparkline
             }
-            if existing.updatedAt > normalized.updatedAt {
-                let compatible = !RESTMarketDataProvider.isSyntheticCryptoIndex(key)
-                    || RESTMarketDataProvider.isPlausibleIndexDailyMove(price: existing.price, previousClose: normalized.price)
+            if existing.previousClose != nil,
+               existing.updatedAt > normalized.updatedAt {
+                let compatible = RESTMarketDataProvider.isPlausibleDailyMove(
+                    for: key,
+                    price: existing.price,
+                    previousClose: normalized.previousClose ?? normalized.price
+                )
                 if compatible {
                     normalized = normalized.applyingPrice(existing.price, at: existing.updatedAt)
                 }
             }
         }
         targetCell.apply(normalized)
+        if activeAuxSymbols.contains(key) {
+            auxPulse.version &+= 1
+        }
     }
 
     /// Clear cached candles and persisted quotes (used by Settings cache reset).
@@ -1135,8 +1307,8 @@ final class MarketDataService: ObservableObject {
     func hydrateQuoteIfNeeded(symbol: String) async {
         let key = Self.normalize(symbol)
         guard needsQuoteHydration(for: key) else { return }
-        lastQuoteHydrationAt[key] = Date()
         if let quote = try? await provider.fetchQuote(symbol: symbol) {
+            lastQuoteHydrationAt[key] = Date()
             seedHydratedQuote(quote)
             persistQuotes()
         }
@@ -1160,7 +1332,6 @@ final class MarketDataService: ObservableObject {
         let batchID = UUID()
         for key in pending {
             hydratingSymbols.insert(key)
-            lastQuoteHydrationAt[key] = Date()
         }
         hydrationBatchTasks[batchID] = Task { [weak self] in
             guard let self else { return }
@@ -1178,9 +1349,12 @@ final class MarketDataService: ObservableObject {
                     if Task.isCancelled { return }
                     if !batchQuotes.isEmpty {
                         var seededKeys = Set<String>()
+                        let stampedAt = Date()
                         for quote in batchQuotes {
+                            let normalizedKey = Self.normalize(quote.symbol)
+                            self.lastQuoteHydrationAt[normalizedKey] = stampedAt
                             self.seedHydratedQuote(quote)
-                            seededKeys.insert(Self.normalize(quote.symbol))
+                            seededKeys.insert(normalizedKey)
                             didSeed = true
                         }
                         remaining.removeAll { seededKeys.contains($0) }
@@ -1197,9 +1371,10 @@ final class MarketDataService: ObservableObject {
                             (key, try? await provider.fetchQuote(symbol: key))
                         }
                     }
-                    for await (_, quote) in group {
+                    for await (key, quote) in group {
                         if Task.isCancelled { return }
                         if let quote {
+                            self.lastQuoteHydrationAt[key] = Date()
                             self.seedHydratedQuote(quote)
                             didSeed = true
                         }
@@ -1207,6 +1382,48 @@ final class MarketDataService: ObservableObject {
                 }
             }
             if didSeed { self.persistQuotes() }
+        }
+    }
+
+    /// Lightweight one-shot quote refresh for arbitrary symbols (e.g. open Forward Test trades)
+    /// without altering the active Watchlist tick subscription or polling state.
+    func refreshQuotesNow(symbols: [String]) async {
+        var seen = Set<String>()
+        var remaining = symbols
+            .map(Self.normalize)
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
+        guard !remaining.isEmpty else { return }
+
+        if let restProvider = provider as? RESTMarketDataProvider {
+            let binanceCandidates = remaining.filter(Self.isBinanceStreamable)
+            if !binanceCandidates.isEmpty {
+                let batchQuotes = await restProvider.fetchBinance24hrQuotes(symbols: binanceCandidates)
+                if Task.isCancelled { return }
+                var updatedKeys = Set<String>()
+                for quote in batchQuotes {
+                    seedHydratedQuote(quote)
+                    updatedKeys.insert(Self.normalize(quote.symbol))
+                }
+                remaining.removeAll { updatedKeys.contains($0) }
+            }
+        }
+
+        for start in stride(from: 0, to: remaining.count, by: maxConcurrentHydrations) {
+            if Task.isCancelled { return }
+            let chunk = Array(remaining[start..<min(start + maxConcurrentHydrations, remaining.count)])
+            await withTaskGroup(of: MarketQuote?.self) { group in
+                for key in chunk {
+                    group.addTask { [provider = self.provider] in
+                        try? await provider.fetchQuote(symbol: key)
+                    }
+                }
+                for await quote in group {
+                    if Task.isCancelled { return }
+                    if let quote {
+                        seedHydratedQuote(quote)
+                    }
+                }
+            }
         }
     }
 
@@ -1229,15 +1446,25 @@ final class MarketDataService: ObservableObject {
     }
 
     private func applyCachedQuotes(_ decoded: [String: MarketQuote]) {
-        for (_, quote) in decoded {
+        let now = Date()
+        let maxCacheAge: TimeInterval = 24 * 3600
+        for (dictKey, quote) in decoded {
             let key = Self.normalize(quote.symbol)
-            // Drop poisoned synthetic-index cache entries (e.g. from older mismatched 1d baskets).
-            if RESTMarketDataProvider.isSyntheticCryptoIndex(key) {
-                if abs(quote.changePercent) > 35 { continue }
-                if let prev = quote.previousClose,
-                   !RESTMarketDataProvider.isPlausibleIndexDailyMove(price: quote.price, previousClose: prev) {
+            guard !key.isEmpty,
+                  Self.normalize(dictKey) == key,
+                  quote.price.isFinite, quote.price > 0,
+                  now.timeIntervalSince(quote.updatedAt) <= maxCacheAge else {
+                continue
+            }
+            // Drop poisoned cache entries (e.g. from older mismatched 1d bars or partial index baskets).
+            if let prev = quote.previousClose {
+                guard prev.isFinite, prev > 0,
+                      RESTMarketDataProvider.isPlausibleDailyMove(for: key, price: quote.price, previousClose: prev) else {
                     continue
                 }
+            }
+            if RESTMarketDataProvider.isSyntheticCryptoIndex(key) && abs(quote.changePercent) > 35 {
+                continue
             }
             if self.cells[key]?.quote == nil {
                 self.seedQuote(quote)
@@ -1267,7 +1494,10 @@ final class MarketDataService: ObservableObject {
         persistTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(400))
             guard !Task.isCancelled, let self else { return }
-            let snapshot = cells.compactMapValues(\.quote)
+            let snapshot = cells.compactMapValues { cell -> MarketQuote? in
+                guard let quote = cell.quote, quote.price.isFinite, quote.price > 0 else { return nil }
+                return quote
+            }
             guard !snapshot.isEmpty else { return }
             let url = Self.quoteCacheURL
             await Task.detached(priority: .utility) {
@@ -1329,6 +1559,43 @@ final class MarketDataService: ObservableObject {
         }
     }
 
+    /// Reference-counted auxiliary Binance WebSocket stream for views outside Watchlist
+    /// (e.g. Forward Test journal & open trade detail chart). Streams real-time `@miniTicker`
+    /// + `@aggTrade` ticks directly into `SymbolQuoteCell` without altering Watchlist state.
+    func setAuxiliaryStream(owner: String, symbols: [String]) {
+        let normalized = Set(symbols.map(Self.normalize).filter { !$0.isEmpty })
+        if normalized.isEmpty {
+            auxStreamOwners.removeValue(forKey: owner)
+        } else {
+            auxStreamOwners[owner] = normalized
+        }
+        let merged = auxStreamOwners.values.reduce(into: Set<String>()) { $0.formUnion($1) }
+        guard merged != activeAuxSymbols else { return }
+        let added = merged.subtracting(activeAuxSymbols)
+        activeAuxSymbols = merged
+
+        // Ensure cells exist eagerly for every streamed symbol so ticks update immediately.
+        for sym in merged { _ = cell(for: sym) }
+
+        auxWSTask?.cancel()
+        auxWSTask = nil
+        let cryptoSymbols = merged.filter(Self.isBinanceStreamable).sorted()
+        guard !cryptoSymbols.isEmpty else { return }
+
+        if provider is RESTMarketDataProvider {
+            let wsStream = auxWSProvider.tickStream(symbols: cryptoSymbols)
+            auxWSTask = Task { [weak self] in
+                for await tick in wsStream {
+                    if Task.isCancelled { return }
+                    self?.enqueue(tick)
+                }
+            }
+        }
+        if !added.isEmpty {
+            hydrateQuotes(symbols: Array(added))
+        }
+    }
+
     private func restartTickStream() {
         tickTask?.cancel()
         tickTask = nil
@@ -1377,26 +1644,27 @@ final class MarketDataService: ObservableObject {
         guard !pendingTicks.isEmpty else { return }
         let ticks = pendingTicks
         pendingTicks.removeAll(keepingCapacity: true)
+        var didUpdateAux = false
         for (key, tick) in ticks {
             guard let cell = cells[key] else { continue }
             let next: MarketQuote
             if let current = cell.quote {
-                if RESTMarketDataProvider.isSyntheticCryptoIndex(key) {
-                    let isMismatched = current.previousClose.map {
-                        !RESTMarketDataProvider.isPlausibleIndexDailyMove(price: tick.price, previousClose: $0)
-                    } ?? false
-                    let isOutlier = current.price > 0 && abs(tick.price - current.price) / current.price > 0.25
-                    if isMismatched || isOutlier {
-                        // Basket/scale mismatch or outlier from a partial backend basket —
-                        // never display a bogus +1000% jump; throttle re-hydration to once per 15s.
-                        if Date().timeIntervalSince(lastQuoteHydrationAt[key] ?? .distantPast) >= 15 {
-                            lastQuoteHydrationAt[key] = nil
-                            Task { [weak self] in
-                                await self?.hydrateQuoteIfNeeded(symbol: key)
-                            }
+                let isMismatched = current.previousClose.map {
+                    !RESTMarketDataProvider.isPlausibleDailyMove(for: key, price: tick.price, previousClose: $0)
+                } ?? false
+                let isOutlier = RESTMarketDataProvider.isSyntheticCryptoIndex(key)
+                    && current.price > 0
+                    && abs(tick.price - current.price) / current.price > 0.25
+                if isMismatched || isOutlier {
+                    // Basket/scale mismatch or poisoned previousClose —
+                    // never display a bogus +1000% jump; throttle re-hydration to once per 15s.
+                    if Date().timeIntervalSince(lastQuoteHydrationAt[key] ?? .distantPast) >= 15 {
+                        lastQuoteHydrationAt[key] = nil
+                        Task { [weak self] in
+                            await self?.hydrateQuoteIfNeeded(symbol: key)
                         }
-                        continue
                     }
+                    continue
                 }
                 next = current.applyingPrice(tick.price, openPrice: tick.openPrice, at: tick.timestamp)
             } else {
@@ -1417,7 +1685,11 @@ final class MarketDataService: ObservableObject {
                 }
             }
             cell.apply(next)
+            if activeAuxSymbols.contains(key) { didUpdateAux = true }
             PriceAlertStore.shared.evaluate(symbol: key, price: tick.price)
+        }
+        if didUpdateAux {
+            auxPulse.version &+= 1
         }
     }
 

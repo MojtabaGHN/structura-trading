@@ -64,6 +64,7 @@ struct MarketCandleChartView: View {
     @State private var selectionStart: CGPoint? = nil
     @State private var selectionCurrent: CGPoint? = nil
     @State private var zoomAnimationTask: Task<Void, Never>? = nil
+    @AppStorage("market_chart_log_scale_v1") private var isLogScale = false
 
     private enum DragMode {
         case none
@@ -128,10 +129,15 @@ struct MarketCandleChartView: View {
                 MarketChartControlsOverlay(
                     crosshair: crosshair,
                     rangeZoomMode: $rangeZoomMode,
+                    isLogScale: isLogScale,
                     isViewportModified: isViewportModified,
                     rightOffset: rightOffset,
                     priceAxisOnLeading: priceAxisOnLeading,
                     axisWidth: axisWidth,
+                    onToggleLogScale: {
+                        priceOffset = 0.0
+                        isLogScale.toggle()
+                    },
                     onToggleRangeZoom: {
                         withAnimation(.easeInOut(duration: 0.15)) {
                             rangeZoomMode.toggle()
@@ -272,6 +278,7 @@ struct MarketCandleChartView: View {
                     rightOffset: rightOffset,
                     priceScale: priceScale,
                     priceOffset: priceOffset,
+                    isLogScale: isLogScale,
                     axisWidth: axisWidth,
                     priceAxisOnLeading: priceAxisOnLeading,
                     size: size,
@@ -357,19 +364,17 @@ struct MarketCandleChartView: View {
             if c.low < hMin { hMin = c.low }
             if c.high > hMax { hMax = c.high }
         }
-        let basePad = max((hMax - hMin) * 0.08, hMax * 0.0005)
-        let baseMin = hMin - basePad
-        let baseMax = hMax + basePad
-        let baseMid = (baseMin + baseMax) / 2
-        let baseHalf = max((baseMax - baseMin) / 2, .ulpOfOne)
-        let scaledHalf = baseHalf * priceScale
-        let minP = baseMid - scaledHalf + priceOffset
-        let maxP = baseMid + scaledHalf + priceOffset
-        let priceSpan = max(maxP - minP, .ulpOfOne)
+        let axis = PriceAxisScale.make(
+            minLow: hMin,
+            maxHigh: hMax,
+            priceScale: priceScale,
+            priceOffset: priceOffset,
+            requestLog: isLogScale
+        )
 
         @inline(__always)
         func y(_ price: Double) -> CGFloat {
-            plotRect.maxY - CGFloat((price - minP) / priceSpan) * plotRect.height
+            axis.y(for: price, in: plotRect)
         }
 
         // Background
@@ -379,7 +384,8 @@ struct MarketCandleChartView: View {
         let gridRows = 5
         var gridPath = Path()
         for row in 0...gridRows {
-            let value = minP + priceSpan * Double(row) / Double(gridRows)
+            let frac = Double(row) / Double(gridRows)
+            let value = axis.price(atFraction: frac)
             let gy = y(value)
             gridPath.move(to: CGPoint(x: plotRect.minX, y: gy))
             gridPath.addLine(to: CGPoint(x: plotRect.maxX, y: gy))
@@ -598,9 +604,15 @@ struct MarketCandleChartView: View {
                                 lo = min(lo, candles[i].low)
                                 hi = max(hi, candles[i].high)
                             }
-                            let span = max((hi - lo) * 1.16 * priceScale, max(abs(hi) * 0.001, 1e-12))
+                            let axis = PriceAxisScale.make(
+                                minLow: lo,
+                                maxHigh: hi,
+                                priceScale: priceScale,
+                                priceOffset: 0,
+                                requestLog: isLogScale
+                            )
                             let dy = Double(value.translation.height / max(plotRect.height, 1))
-                            priceOffset = (dragStartPriceOffset ?? priceOffset) + dy * span
+                            priceOffset = (dragStartPriceOffset ?? priceOffset) + dy * axis.span
                         }
                     }
                 case .none:
@@ -686,25 +698,22 @@ struct MarketCandleChartView: View {
         let targetCount = Double(max(8, min(total, idxB - idxA + 1)))
         let targetOffset = Double(total - (idxB + 1))
 
-        // Invert the active price mapping (including user vertical scale/offset).
+        // Invert the active price mapping (including user vertical scale/offset and log10 mode).
         var hMin = candles[startIdx].low
         var hMax = candles[startIdx].high
         for i in (startIdx + 1)..<endIdx {
             hMin = min(hMin, candles[i].low)
             hMax = max(hMax, candles[i].high)
         }
-        let basePad = max((hMax - hMin) * 0.08, hMax * 0.0005)
-        let baseMid = (hMin + hMax) / 2
-        let baseHalf = max((hMax - hMin + basePad * 2) / 2, .ulpOfOne)
-        let minP = baseMid - baseHalf * priceScale + priceOffset
-        let maxP = baseMid + baseHalf * priceScale + priceOffset
-        let priceSpan = max(maxP - minP, .ulpOfOne)
-        func priceAt(y: CGFloat) -> Double {
-            let frac = Double((plotRect.maxY - y) / plotRect.height)
-            return minP + frac * priceSpan
-        }
-        let highPrice = priceAt(y: minY)
-        let lowPrice = priceAt(y: maxY)
+        let currentAxis = PriceAxisScale.make(
+            minLow: hMin,
+            maxHigh: hMax,
+            priceScale: priceScale,
+            priceOffset: priceOffset,
+            requestLog: isLogScale
+        )
+        let highPrice = currentAxis.price(atY: minY, in: plotRect)
+        let lowPrice = currentAxis.price(atY: maxY, in: plotRect)
 
         // Recompute the base range of the newly selected candles so we can set
         // priceScale/priceOffset that frame the chosen vertical range exactly.
@@ -714,18 +723,24 @@ struct MarketCandleChartView: View {
             nMin = min(nMin, candles[i].low)
             nMax = max(nMax, candles[i].high)
         }
-        let nPad = max((nMax - nMin) * 0.08, nMax * 0.0005)
-        let nBaseMin = nMin - nPad
-        let nBaseMax = nMax + nPad
-        let nBaseMid = (nBaseMin + nBaseMax) / 2
-        let nBaseHalf = max((nBaseMax - nBaseMin) / 2, .ulpOfOne)
+        let nextBaseAxis = PriceAxisScale.make(
+            minLow: nMin,
+            maxHigh: nMax,
+            priceScale: 1.0,
+            priceOffset: 0.0,
+            requestLog: currentAxis.isLog
+        )
+        let nBaseMid = (nextBaseAxis.minBound + nextBaseAxis.maxBound) / 2
+        let nBaseHalf = max(nextBaseAxis.span / 2, currentAxis.isLog ? 1e-6 : .ulpOfOne)
 
         var targetScale = priceScale
         var targetPriceOffset = priceOffset
         if highPrice.isFinite, lowPrice.isFinite, highPrice > lowPrice {
-            let selHalf = (highPrice - lowPrice) / 2
+            let selHigh = currentAxis.isLog ? log10(max(highPrice, 1e-12)) : highPrice
+            let selLow = currentAxis.isLog ? log10(max(lowPrice, 1e-12)) : lowPrice
+            let selHalf = (selHigh - selLow) / 2
             targetScale = max(0.25, min(4.0, selHalf / nBaseHalf))
-            targetPriceOffset = (highPrice + lowPrice) / 2 - nBaseMid
+            targetPriceOffset = (selHigh + selLow) / 2 - nBaseMid
         }
 
         animateViewport(
@@ -803,13 +818,75 @@ struct MarketCandleChartView: View {
     }
 }
 
+private struct PriceAxisScale {
+    let isLog: Bool
+    let minBound: Double
+    let maxBound: Double
+    let span: Double
+
+    static func make(
+        minLow: Double,
+        maxHigh: Double,
+        priceScale: Double,
+        priceOffset: Double,
+        requestLog: Bool
+    ) -> PriceAxisScale {
+        let canUseLog = requestLog && minLow.isFinite && maxHigh.isFinite && minLow > 0 && maxHigh > 0
+        if canUseLog {
+            let lLo = log10(minLow)
+            let lHi = log10(maxHigh)
+            let rawSpan = max(lHi - lLo, 1e-6)
+            let pad = max(rawSpan * 0.08, 1e-4)
+            let baseMin = lLo - pad
+            let baseMax = lHi + pad
+            let mid = (baseMin + baseMax) / 2
+            let half = max((baseMax - baseMin) / 2, 1e-6) * priceScale
+            let lo = mid - half + priceOffset
+            let hi = mid + half + priceOffset
+            return PriceAxisScale(isLog: true, minBound: lo, maxBound: hi, span: max(hi - lo, 1e-6))
+        }
+        let basePad = max((maxHigh - minLow) * 0.08, abs(maxHigh) * 0.0005)
+        let baseMin = minLow - basePad
+        let baseMax = maxHigh + basePad
+        let mid = (baseMin + baseMax) / 2
+        let half = max((baseMax - baseMin) / 2, .ulpOfOne) * priceScale
+        let lo = mid - half + priceOffset
+        let hi = mid + half + priceOffset
+        return PriceAxisScale(isLog: false, minBound: lo, maxBound: hi, span: max(hi - lo, .ulpOfOne))
+    }
+
+    @inline(__always)
+    func y(for price: Double, in plotRect: CGRect) -> CGFloat {
+        let mapped = isLog ? log10(max(price, 1e-12)) : price
+        let frac = (mapped - minBound) / span
+        return plotRect.maxY - CGFloat(frac) * plotRect.height
+    }
+
+    @inline(__always)
+    func price(atFraction frac: Double) -> Double {
+        let bound = minBound + span * frac
+        if isLog {
+            return pow(10.0, max(-12.0, min(12.0, bound)))
+        }
+        return bound
+    }
+
+    @inline(__always)
+    func price(atY y: CGFloat, in plotRect: CGRect) -> Double {
+        let frac = Double((plotRect.maxY - y) / max(plotRect.height, 1))
+        return price(atFraction: frac)
+    }
+}
+
 private struct MarketChartControlsOverlay: View {
     let crosshair: MarketCrosshairState
     @Binding var rangeZoomMode: Bool
+    let isLogScale: Bool
     let isViewportModified: Bool
     let rightOffset: Double
     let priceAxisOnLeading: Bool
     let axisWidth: CGFloat
+    let onToggleLogScale: () -> Void
     let onToggleRangeZoom: () -> Void
     let onReset: () -> Void
     let onJumpToLatest: () -> Void
@@ -824,6 +901,22 @@ private struct MarketChartControlsOverlay: View {
                         active: rangeZoomMode,
                         action: onToggleRangeZoom
                     )
+                    Button(action: onToggleLogScale) {
+                        HStack(spacing: 3) {
+                            if isLogScale {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 9, weight: .bold))
+                            }
+                            Text("Log")
+                                .font(.system(size: 11, weight: .bold))
+                        }
+                        .foregroundStyle(isLogScale ? MarketTheme.ctaText : MarketTheme.text)
+                        .padding(.horizontal, 9)
+                        .frame(height: 30)
+                        .background(isLogScale ? MarketTheme.cta : MarketTheme.chip, in: RoundedRectangle(cornerRadius: 8))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(isLogScale ? "غیرفعال کردن مقیاس لگاریتمی" : "فعال کردن مقیاس لگاریتمی")
                     if isViewportModified {
                         chartControlButton(
                             icon: "arrow.counterclockwise",
@@ -887,6 +980,7 @@ private struct MarketCrosshairOverlay: View {
     let rightOffset: Double
     let priceScale: Double
     let priceOffset: Double
+    let isLogScale: Bool
     let axisWidth: CGFloat
     let priceAxisOnLeading: Bool
     let size: CGSize
@@ -915,20 +1009,20 @@ private struct MarketCrosshairOverlay: View {
                     if c.low < hMin { hMin = c.low }
                     if c.high > hMax { hMax = c.high }
                 }
-                let basePad = max((hMax - hMin) * 0.08, hMax * 0.0005)
-                let baseMid = (hMin + hMax) / 2
-                let baseHalf = max((hMax - hMin + basePad * 2) / 2, .ulpOfOne)
-                let scaledHalf = baseHalf * priceScale
-                let minP = baseMid - scaledHalf + priceOffset
-                let maxP = baseMid + scaledHalf + priceOffset
-                let priceSpan = max(maxP - minP, .ulpOfOne)
+                let axis = PriceAxisScale.make(
+                    minLow: hMin,
+                    maxHigh: hMax,
+                    priceScale: priceScale,
+                    priceOffset: priceOffset,
+                    requestLog: isLogScale
+                )
 
                 let slot = candlePlotRect.width / CGFloat(max(count, 1))
                 let shiftX = CGFloat(fracShift) * slot
                 let rightPadSlots = CGFloat(max(0, count - shown))
                 let candle = candles[index]
                 let cx = min(max(candlePlotRect.minX + (CGFloat(localIdx) + rightPadSlots + 0.5) * slot + shiftX, plotRect.minX), plotRect.maxX)
-                let rawCloseY = plotRect.maxY - CGFloat((candle.close - minP) / priceSpan) * plotRect.height
+                let rawCloseY = axis.y(for: candle.close, in: plotRect)
                 let closeY = min(max(rawCloseY, plotRect.minY + 9), plotRect.maxY - 9)
 
                 var crossPath = Path()

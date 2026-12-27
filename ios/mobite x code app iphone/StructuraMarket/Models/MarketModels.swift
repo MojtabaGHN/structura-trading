@@ -320,16 +320,17 @@ nonisolated enum MarketTimeRange: String, CaseIterable, Identifiable, Codable, S
 
 nonisolated enum MarketFormat {
     static let posix = Locale(identifier: "en_US_POSIX")
-    private static let integerStyle = FloatingPointFormatStyle<Double>(locale: posix)
+    private static let groupingLocale = Locale(identifier: "en_US")
+    private static let integerStyle = FloatingPointFormatStyle<Double>(locale: groupingLocale)
         .grouping(.automatic)
         .precision(.fractionLength(0))
-    private static let twoDecimalGrouped = FloatingPointFormatStyle<Double>(locale: posix)
+    private static let twoDecimalGrouped = FloatingPointFormatStyle<Double>(locale: groupingLocale)
         .grouping(.automatic)
         .precision(.fractionLength(2))
-    private static let oneDecimalGrouped = FloatingPointFormatStyle<Double>(locale: posix)
+    private static let oneDecimalGrouped = FloatingPointFormatStyle<Double>(locale: groupingLocale)
         .grouping(.automatic)
         .precision(.fractionLength(1))
-    private static let threeDecimalGrouped = FloatingPointFormatStyle<Double>(locale: posix)
+    private static let threeDecimalGrouped = FloatingPointFormatStyle<Double>(locale: groupingLocale)
         .grouping(.automatic)
         .precision(.fractionLength(3))
 
@@ -350,7 +351,7 @@ nonisolated enum MarketFormat {
             return integerStyle.format(value)
         }
         if symbol.isMarketCapIndex {
-            return value >= 1000 ? String(format: "%.3fT", value / 1000) : String(format: "%.2fB", value)
+            return value >= 1000 ? String(format: "%.3f T", value / 1000) : String(format: "%.3f B", value)
         }
         if symbol.isDominanceIndex {
             return String(format: "%.2f%%", value)
@@ -368,7 +369,7 @@ nonisolated enum MarketFormat {
             return sign + integerStyle.format(displayMag)
         }
         if symbol.isMarketCapIndex {
-            return sign + (displayMag >= 1000 ? String(format: "%.3fT", displayMag / 1000) : String(format: "%.2fB", displayMag))
+            return sign + (displayMag >= 1000 ? String(format: "%.3f T", displayMag / 1000) : String(format: "%.3f B", displayMag))
         }
         if symbol.isDominanceIndex {
             return sign + String(format: "%.2f", displayMag)

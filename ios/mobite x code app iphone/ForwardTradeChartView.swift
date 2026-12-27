@@ -143,6 +143,14 @@ struct ForwardTradeChartView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
                         tradeHeader(trade)
+                        if trade.status == .open && trade.serverStatus != "unresolved" {
+                            ForwardTradeLivePnLCard(
+                                trade: trade,
+                                cell: MarketDataService.shared.cell(for: trade.symbol),
+                                fallbackPrice: (interval == "5m" ? verificationFeed.candles.last?.close : feed.candles.last?.close),
+                                execRecord: LBankExecutionStore.shared.submittedRecord(for: trade.signalId)
+                            )
+                        }
                         if trade.serverStatus == "unresolved" {
                             unresolvedActionsCard(trade)
                         }
@@ -242,6 +250,31 @@ struct ForwardTradeChartView: View {
                     if frozenAnalysis == nil { await loadAnalysis(trade: trade) }
                 }
                 .task(id: "\(tradeID)|\(baseURL)|\(trade.status.rawValue)") { await loadAnalysis(trade: trade) }
+                .onDisappear {
+                    MarketDataService.shared.setAuxiliaryStream(owner: "forward_detail", symbols: [])
+                }
+                .task(id: "live-quote|\(trade.symbol)|\(baseURL)|\(scenePhase == .active)|\(trade.status.rawValue)|\(trade.serverStatus ?? "")") {
+                    guard scenePhase == .active,
+                          trade.status == .open,
+                          trade.serverStatus != "unresolved" else {
+                        MarketDataService.shared.setAuxiliaryStream(owner: "forward_detail", symbols: [])
+                        return
+                    }
+                    MarketDataService.shared.configure(baseURL: baseURL)
+                    MarketDataService.shared.setAuxiliaryStream(owner: "forward_detail", symbols: [trade.symbol])
+                    defer {
+                        MarketDataService.shared.setAuxiliaryStream(owner: "forward_detail", symbols: [])
+                    }
+                    while !Task.isCancelled {
+                        let isBinance = MarketDataService.isBinanceStreamable(trade.symbol)
+                        let quoteAge = MarketDataService.shared.cell(for: trade.symbol).quote.map { Date().timeIntervalSince($0.updatedAt) } ?? .infinity
+                        if !isBinance || quoteAge > 15 {
+                            await MarketDataService.shared.refreshQuotesNow(symbols: [trade.symbol])
+                        }
+                        do { try await Task.sleep(for: .seconds(10)) }
+                        catch { return }
+                    }
+                }
                 .task(id: "\(tradeID)|\(baseURL)|\(interval)|\(focus)|\(showWideChart)|\(scenePhase == .active)|\(trade.status.rawValue)") {
                     guard scenePhase == .active else { return }
                     if (trade.status == .open && focus == .live) || frozenAnalysis == nil {
@@ -597,10 +630,34 @@ struct ForwardTradeChartView: View {
     }
 
     private func tradeLevels(_ trade: ConfirmedTrade) -> some View {
-        VStack(spacing: 10) {
+        let livePrice = MarketDataService.shared.cell(for: trade.symbol).quote?.price
+            ?? feed.candles.last?.close
+            ?? verificationFeed.candles.last?.close
+        return VStack(spacing: 10) {
             level("ورود", color: .accentColor, price: trade.entryPrice, reference: trade.priceReference)
             level("حد ضرر", color: ChartPalette.down, price: trade.stopLoss, reference: trade.priceReference)
             level("تارگت", color: ChartPalette.up, price: trade.takeProfit, reference: trade.priceReference)
+            if trade.status == .open && trade.serverStatus != "unresolved",
+               let livePrice,
+               let pnl = LiveTradePnL.compute(
+                for: trade,
+                livePrice: livePrice,
+                executionRecord: LBankExecutionStore.shared.submittedRecord(for: trade.signalId)
+               ) {
+                Divider()
+                level("قیمت لحظه‌ای", color: pnl.tintColor, price: livePrice, reference: trade.priceReference)
+                LabeledContent("سود/ضرر شناور") {
+                    HStack(spacing: 4) {
+                        Text(pnl.signedPercentText)
+                        if let rText = pnl.signedRText {
+                            Text("(\(rText))")
+                        }
+                    }
+                    .font(.subheadline.weight(.bold).monospacedDigit())
+                    .foregroundStyle(pnl.tintColor)
+                    .environment(\.layoutDirection, .leftToRight)
+                }
+            }
             Divider()
             LabeledContent("نسبت سود به ریسک") {
                 Text("1 : \(trade.rrRatio, format: .number.precision(.fractionLength(0...2)))")
@@ -800,3 +857,81 @@ struct ForwardTradeChartView: View {
         await analysisLoad
     }
 }
+private struct ForwardTradeLivePnLCard: View {
+    let trade: ConfirmedTrade
+    @ObservedObject var cell: MarketDataService.SymbolQuoteCell
+    let fallbackPrice: Double?
+    let execRecord: LBankExecutionRecord?
+
+    private var effectivePrice: Double? {
+        if let quotePrice = cell.quote?.price, quotePrice.isFinite, quotePrice > 0 {
+            return quotePrice
+        }
+        if let fallbackPrice, fallbackPrice.isFinite, fallbackPrice > 0 {
+            return fallbackPrice
+        }
+        return nil
+    }
+
+    var body: some View {
+        if let price = effectivePrice,
+           let pnl = LiveTradePnL.compute(for: trade, livePrice: price, executionRecord: execRecord) {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("قیمت لحظه‌ای")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Text(PriceFormatterHelper.format(price, reference: trade.priceReference))
+                        .font(.headline.weight(.bold).monospacedDigit())
+                        .foregroundStyle(.primary)
+                        .environment(\.layoutDirection, .leftToRight)
+                }
+
+                Spacer(minLength: 8)
+
+                VStack(alignment: .trailing, spacing: 3) {
+                    HStack(spacing: 4) {
+                        Image(systemName: pnl.iconName)
+                            .font(.caption)
+                        Text(pnl.statusLabel)
+                            .font(.caption.weight(.bold))
+                    }
+                    .foregroundStyle(pnl.tintColor)
+
+                    HStack(spacing: 6) {
+                        Text(pnl.signedPercentText)
+                            .font(.subheadline.weight(.bold).monospacedDigit())
+                        if let rText = pnl.signedRText {
+                            Text("· \(rText)")
+                                .font(.caption.weight(.semibold).monospacedDigit())
+                        }
+                        if let usdText = pnl.signedUsdText {
+                            Text("(\(usdText))")
+                                .font(.caption.weight(.semibold).monospacedDigit())
+                        }
+                    }
+                    .foregroundStyle(pnl.tintColor)
+                    .environment(\.layoutDirection, .leftToRight)
+                }
+            }
+            .padding(12)
+            .background(pnl.tintColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12)
+                    .stroke(pnl.tintColor.opacity(0.22), lineWidth: 1)
+            )
+        } else {
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("در حال دریافت قیمت زنده و محاسبه سود/ضرر شناور…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+            .padding(12)
+            .background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 12))
+        }
+    }
+}
+

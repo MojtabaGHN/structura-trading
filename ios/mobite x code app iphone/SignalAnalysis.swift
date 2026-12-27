@@ -1,5 +1,6 @@
 import SwiftUI
 import CryptoKit
+import os
 
 // All chart coordinates in this API are Unix seconds; metadata timestamps are milliseconds.
 nonisolated struct SignalAnalysisResponse: Codable {
@@ -325,6 +326,32 @@ nonisolated struct PairConfluenceWitness: Codable {
     let aligned: Bool?
     let strongOte: Bool?
     let verdictFa: String?
+    let geometry: AnalysisGeometry?
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        symbol = try container.decode(String.self, forKey: .symbol)
+        ticker = try container.decodeIfPresent(String.self, forKey: .ticker)
+        faName = try container.decodeIfPresent(String.self, forKey: .faName)
+        role = try container.decodeIfPresent(String.self, forKey: .role)
+        relation = try container.decodeIfPresent(String.self, forKey: .relation)
+        trend = try container.decodeIfPresent(String.self, forKey: .trend)
+        price = try container.decodeIfPresent(Double.self, forKey: .price)
+        ote = try container.decodeIfPresent(PairConfluenceZone.self, forKey: .ote)
+        pendingOte = try container.decodeIfPresent(PairConfluenceZone.self, forKey: .pendingOte)
+        aligned = try container.decodeIfPresent(Bool.self, forKey: .aligned)
+        strongOte = try container.decodeIfPresent(Bool.self, forKey: .strongOte)
+        verdictFa = try container.decodeIfPresent(String.self, forKey: .verdictFa)
+        // Decode geometry lossily so a malformed nested field does not drop the entire confluence snapshot.
+        do {
+            geometry = try container.decodeIfPresent(AnalysisGeometry.self, forKey: .geometry)
+        } catch {
+            #if DEBUG
+            print("[PairConfluence] geometry decode failed for \(symbol): \(error)")
+            #endif
+            geometry = nil
+        }
+    }
 }
 
 nonisolated struct PairConfluenceZone: Codable {
@@ -396,6 +423,11 @@ enum PairConfluenceService {
             await cache.set(key, snapshot)
             return snapshot
         } catch {
+            #if DEBUG
+            if !(error is CancellationError) {
+                print("[PairConfluence] fetch/decode failed for \(symbol) \(timeframe): \(error)")
+            }
+            #endif
             return nil
         }
     }
@@ -420,6 +452,7 @@ enum SignalAnalysisService {
         private var entries: [String: Entry] = [:]
         private var inFlight: [String: InFlightEntry] = [:]
         private var lastPrefetch: [String: Date] = [:]
+        private var lastDiskWrite: [String: Date] = [:]
         private var writesSincePrune = 0
         private let cacheDecoder = JSONDecoder()
 
@@ -471,6 +504,14 @@ enum SignalAnalysisService {
         }
 
         private func persistSnapshot(key: String, response: SignalAnalysisResponse) {
+            let now = Date()
+            if let last = lastDiskWrite[key], now.timeIntervalSince(last) < 30 {
+                return
+            }
+            lastDiskWrite[key] = now
+            if lastDiskWrite.count > 64 {
+                lastDiskWrite = lastDiskWrite.filter { now.timeIntervalSince($0.value) < 180 }
+            }
             let dir = Self.snapshotDirectory
             let fileURL = Self.snapshotFileURL(for: key)
             writesSincePrune += 1
@@ -800,12 +841,25 @@ enum SignalAnalysisService {
     }
 }
 
+private nonisolated let analysisColorCache = OSAllocatedUnfairLock(initialState: [String: (Double, Double, Double)]())
+
 nonisolated func analysisColor(_ hex: String?, fallback: Color) -> Color {
-    guard let hex, hex.hasPrefix("#"), hex.count == 7,
-          let value = UInt64(hex.dropFirst(), radix: 16) else { return fallback }
-    return Color(red: Double((value >> 16) & 255) / 255,
-                 green: Double((value >> 8) & 255) / 255,
-                 blue: Double(value & 255) / 255)
+    guard let hex, hex.hasPrefix("#"), hex.count == 7 else { return fallback }
+    if let cached = analysisColorCache.withLock({ $0[hex] }) {
+        return Color(red: cached.0, green: cached.1, blue: cached.2)
+    }
+    guard let value = UInt64(hex.dropFirst(), radix: 16) else { return fallback }
+    let rgb = (
+        Double((value >> 16) & 255) / 255,
+        Double((value >> 8) & 255) / 255,
+        Double(value & 255) / 255
+    )
+    analysisColorCache.withLock { cache in
+        if cache.count < 128 {
+            cache[hex] = rgb
+        }
+    }
+    return Color(red: rgb.0, green: rgb.1, blue: rgb.2)
 }
 
 /// Rounded label in the server chart style (white pill with a coloured border, or a solid badge).

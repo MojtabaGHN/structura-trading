@@ -137,21 +137,38 @@ nonisolated enum WatchlistLogoKind: Equatable, Sendable {
         case .usdCoin:
             return AnyShapeStyle(Color(red: 0.153, green: 0.459, blue: 0.792)) // #2775CA
         case .total:
-            return AnyShapeStyle(Color(red: 0.16, green: 0.38, blue: 1.0)) // #2962FF
+            return AnyShapeStyle(LinearGradient(
+                colors: [Color(red: 0.22, green: 0.48, blue: 1.0), Color(red: 0.11, green: 0.28, blue: 0.85)],
+                startPoint: .topLeading, endPoint: .bottomTrailing
+            ))
         case .total2:
-            return AnyShapeStyle(Color(red: 0.42, green: 0.36, blue: 0.91))
+            return AnyShapeStyle(LinearGradient(
+                colors: [Color(red: 0.45, green: 0.36, blue: 0.96), Color(red: 0.26, green: 0.20, blue: 0.72)],
+                startPoint: .topLeading, endPoint: .bottomTrailing
+            ))
         case .total3:
-            return AnyShapeStyle(Color(red: 0.05, green: 0.65, blue: 0.91))
+            return AnyShapeStyle(LinearGradient(
+                colors: [Color(red: 0.08, green: 0.72, blue: 0.95), Color(red: 0.02, green: 0.45, blue: 0.76)],
+                startPoint: .topLeading, endPoint: .bottomTrailing
+            ))
         case .dominance:
             return AnyShapeStyle(Color(red: 0.392, green: 0.455, blue: 0.545))
         case .gold:
             return AnyShapeStyle(LinearGradient(
-                colors: [Color(red: 1.0, green: 0.85, blue: 0.42), Color(red: 0.79, green: 0.59, blue: 0.0)],
+                colors: [
+                    Color(red: 1.0, green: 0.89, blue: 0.45),
+                    Color(red: 0.91, green: 0.67, blue: 0.12),
+                    Color(red: 0.72, green: 0.48, blue: 0.04)
+                ],
                 startPoint: .topLeading, endPoint: .bottomTrailing
             ))
         case .silver:
             return AnyShapeStyle(LinearGradient(
-                colors: [Color(red: 0.91, green: 0.92, blue: 0.94), Color(red: 0.6, green: 0.63, blue: 0.67)],
+                colors: [
+                    Color(red: 0.95, green: 0.96, blue: 0.98),
+                    Color(red: 0.73, green: 0.76, blue: 0.81),
+                    Color(red: 0.48, green: 0.52, blue: 0.58)
+                ],
                 startPoint: .topLeading, endPoint: .bottomTrailing
             ))
         case .forex:
@@ -251,14 +268,7 @@ struct WatchlistAssetLogoView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     private static let indexBadgeStyles: [String: (text: String, bg: AnyShapeStyle)] = [
-        "TOTAL": ("T", AnyShapeStyle(LinearGradient(colors: [Color(red: 0.16, green: 0.38, blue: 1.0), Color(red: 0.10, green: 0.25, blue: 0.78)], startPoint: .topLeading, endPoint: .bottomTrailing))),
-        "TOTAL1": ("T1", AnyShapeStyle(LinearGradient(colors: [Color(red: 0.25, green: 0.44, blue: 0.96), Color(red: 0.18, green: 0.30, blue: 0.72)], startPoint: .topLeading, endPoint: .bottomTrailing))),
-        "TOTAL2": ("T2", AnyShapeStyle(LinearGradient(colors: [Color(red: 0.48, green: 0.36, blue: 0.95), Color(red: 0.32, green: 0.22, blue: 0.72)], startPoint: .topLeading, endPoint: .bottomTrailing))),
-        "TOTAL3": ("T3", AnyShapeStyle(LinearGradient(colors: [Color(red: 0.06, green: 0.65, blue: 0.91), Color(red: 0.02, green: 0.44, blue: 0.70)], startPoint: .topLeading, endPoint: .bottomTrailing))),
-        "OTHERS": ("OTH", AnyShapeStyle(LinearGradient(colors: [Color(red: 0.36, green: 0.41, blue: 0.52), Color(red: 0.20, green: 0.25, blue: 0.33)], startPoint: .topLeading, endPoint: .bottomTrailing))),
-        "XAUUSD": ("Au", AnyShapeStyle(LinearGradient(colors: [Color(red: 0.99, green: 0.80, blue: 0.28), Color(red: 0.76, green: 0.52, blue: 0.02)], startPoint: .topLeading, endPoint: .bottomTrailing))),
-        "GOLD18IRR": ("Au", AnyShapeStyle(LinearGradient(colors: [Color(red: 0.99, green: 0.80, blue: 0.28), Color(red: 0.76, green: 0.52, blue: 0.02)], startPoint: .topLeading, endPoint: .bottomTrailing))),
-        "XAGUSD": ("Ag", AnyShapeStyle(LinearGradient(colors: [Color(red: 0.82, green: 0.85, blue: 0.89), Color(red: 0.48, green: 0.52, blue: 0.58)], startPoint: .topLeading, endPoint: .bottomTrailing)))
+        "OTHERS": ("OTH", AnyShapeStyle(LinearGradient(colors: [Color(red: 0.36, green: 0.41, blue: 0.52), Color(red: 0.20, green: 0.25, blue: 0.33)], startPoint: .topLeading, endPoint: .bottomTrailing)))
     ]
 
     private static let iranStockBadgeStyles: [String: AnyShapeStyle] = [
@@ -380,8 +390,35 @@ struct WatchlistAssetLogoView: View {
             } else {
                 ZStack {
                     Circle().fill(kind.backgroundStyle)
-                    WatchlistLogoMark(kind: kind)
-                        .frame(width: size * 0.68, height: size * 0.68)
+                    if kind == .gold || kind == .silver {
+                        Circle()
+                            .strokeBorder(.white.opacity(kind == .gold ? 0.35 : 0.45), lineWidth: max(0.8, size * 0.04))
+                            .padding(size * 0.06)
+                    }
+                    if kind == .total || kind == .total2 || kind == .total3 {
+                        VStack(spacing: 0) {
+                            HStack(alignment: .firstTextBaseline, spacing: 0.5) {
+                                Text("T")
+                                    .font(.system(size: size * 0.42, weight: .black, design: .rounded))
+                                if kind == .total2 || kind == .total3 {
+                                    Text(kind == .total2 ? "2" : "3")
+                                        .font(.system(size: size * 0.28, weight: .heavy, design: .rounded))
+                                        .baselineOffset(-size * 0.04)
+                                }
+                            }
+                            .foregroundStyle(.white)
+                            HStack(alignment: .bottom, spacing: max(1.5, size * 0.05)) {
+                                RoundedRectangle(cornerRadius: 1).frame(width: size * 0.08, height: size * 0.07)
+                                RoundedRectangle(cornerRadius: 1).frame(width: size * 0.08, height: size * 0.11)
+                                RoundedRectangle(cornerRadius: 1).frame(width: size * 0.08, height: size * 0.15)
+                            }
+                            .foregroundStyle(.white.opacity(0.85))
+                            .offset(y: -size * 0.04)
+                        }
+                    } else {
+                        WatchlistLogoMark(kind: kind)
+                            .frame(width: size * 0.68, height: size * 0.68)
+                    }
                     if kind == .btcDominance || kind == .usdtDominance {
                         Text(kind == .btcDominance ? "₿" : "₮")
                             .font(.system(size: size * 0.30, weight: .black, design: .rounded))
@@ -600,17 +637,45 @@ private struct WatchlistLogoMark: View {
                     context.fill(wlCircle(50, 50, 10).applying(t), with: .color(solidWhite))
                 }
             case .gold, .silver:
-                let ingotColor: Color = kind == .gold
-                    ? Color(red: 1.0, green: 0.95, blue: 0.72)
-                    : Color(red: 0.96, green: 0.97, blue: 0.99)
-                let ingot = wlPoly([(14, 76), (86, 76), (72, 40), (28, 40)])
-                context.fill(ingot.applying(t), with: .color(ingotColor))
-                let line = wlPath { p in
-                    p.move(to: CGPoint(x: 26, y: 52))
-                    p.addLine(to: CGPoint(x: 74, y: 52))
+                let isGold = kind == .gold
+                let topFace = isGold
+                    ? Color(red: 1.0, green: 0.96, blue: 0.74)
+                    : Color(red: 0.98, green: 0.99, blue: 1.0)
+                let frontFace = isGold
+                    ? Color(red: 0.94, green: 0.72, blue: 0.16)
+                    : Color(red: 0.80, green: 0.83, blue: 0.88)
+                let shadowFace = isGold
+                    ? Color(red: 0.58, green: 0.38, blue: 0.02)
+                    : Color(red: 0.42, green: 0.46, blue: 0.52)
+
+                let bodyPath = wlPoly([(12, 72), (88, 72), (76, 36), (24, 36)])
+                context.fill(bodyPath.applying(t), with: .color(shadowFace.opacity(0.32)))
+
+                let topPath = wlPoly([(24, 36), (76, 36), (82, 52), (18, 52)])
+                context.fill(topPath.applying(t), with: .color(topFace))
+
+                let frontPath = wlPoly([(18, 52), (82, 52), (88, 72), (12, 72)])
+                context.fill(frontPath.applying(t), with: .color(frontFace))
+
+                let bevel = wlPath { p in
+                    p.move(to: CGPoint(x: 18, y: 52))
+                    p.addLine(to: CGPoint(x: 82, y: 52))
                 }
-                context.stroke(line.applying(t), with: .color(cut.opacity(0.55)), style: StrokeStyle(lineWidth: 5 * s, lineCap: .round))
-                context.fill(wlPoly([(40, 44), (50, 44), (50, 48), (40, 48)]).applying(t), with: .color(cut.opacity(0.5)))
+                context.stroke(bevel.applying(t), with: .color(.white.opacity(0.85)), style: StrokeStyle(lineWidth: 2.5 * s, lineCap: .round))
+
+                let sheen = wlPoly([(31, 36), (44, 36), (37, 72), (24, 72)])
+                context.fill(sheen.applying(t), with: .color(.white.opacity(0.28)))
+
+                context.stroke(bodyPath.applying(t), with: .color(shadowFace.opacity(0.55)), style: StrokeStyle(lineWidth: 3 * s, lineJoin: .round))
+
+                let stamp = isGold ? "Au" : "Ag"
+                context.draw(
+                    Text(stamp)
+                        .font(.system(size: 16 * s, weight: .black, design: .rounded))
+                        .foregroundColor(shadowFace.opacity(0.88)),
+                    at: CGPoint(x: 50 * s, y: 62 * s),
+                    anchor: .center
+                )
             case .stockIndex:
                 let zig = wlPath { p in
                     p.move(to: CGPoint(x: 14, y: 70))

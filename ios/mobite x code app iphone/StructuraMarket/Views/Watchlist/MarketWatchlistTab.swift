@@ -34,6 +34,7 @@ struct MarketWatchlistTab: View {
             MarketWatchlistScreen(
                 vm: watchlistVM,
                 signalSymbols: signalSymbols,
+                isActive: isActive,
                 onOpenSymbol: { symbol in selectedSymbol = symbol },
                 onOpenSettings: { showSettings = true }
             )
