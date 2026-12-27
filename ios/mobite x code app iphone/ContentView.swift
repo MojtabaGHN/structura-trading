@@ -179,6 +179,7 @@ nonisolated struct OteSignal: Codable, Identifiable, Hashable {
     let kind: String
     let scope: String?
     let label: String
+    var bosNumber: Int? = nil
     let direction: String
     let price: Double
     let priceFormatted: String?
@@ -209,6 +210,21 @@ nonisolated struct OteSignal: Codable, Identifiable, Hashable {
     var signalReason: SignalReason? = nil
 
     var isBuy: Bool { direction == "bullish" }
+    /// Compact strategy label including BOS sequence number when present (e.g. `OTE BOS 1`, `OTE BOS 2`, `OTE CHoCH`).
+    var strategyDisplayTitle: String {
+        if let cls = strategy {
+            if cls.family == "BOS" {
+                if let n = bosNumber, n > 0 { return "OTE BOS \(n)" }
+                return "OTE BOS"
+            }
+            if cls.family == "CHoCH" { return "OTE CHoCH" }
+            return cls.nameFa ?? cls.name
+        }
+        if kind.uppercased() == "BOS", let n = bosNumber, n > 0 {
+            return label.contains("\(n)") ? label : "\(label) \(n)"
+        }
+        return label
+    }
     var isIranStock: Bool {
         let cat = category?.lowercased() ?? ""
         if ["iran_stocks", "iran_stock", "bourse", "tse"].contains(cat) { return true }
@@ -437,6 +453,7 @@ final class SignalsViewModel: ObservableObject {
     @Published private(set) var pairedPowerVerifiedBySignalID: [String: Bool] = [:]
     @Published private(set) var pairedPowerMetricsBySignalID: [String: PairedPowerMetrics] = [:]
     @Published var isLoading = false
+    @Published var isManualRefreshing = false
     @Published var isLoadingAlerts = false
     @Published var isServerScanning = false
     @Published var isSubmitting = false
@@ -459,6 +476,7 @@ final class SignalsViewModel: ObservableObject {
     let tradeStore = TradeStore()
 
     private var isFetchInFlight = false
+    private var fetchGeneration: Int = 0
     private var isAlertsFetchInFlight = false
     private var lastAlertsFetchAttempt: Date?
     private var lastSnapshotVersion: Int?
@@ -487,18 +505,14 @@ final class SignalsViewModel: ObservableObject {
 
     private static let networkSession: URLSession = AppNetwork.session
 
-    /// Adaptive polling delay: stays at `baseInterval` when data is active, gently backs off
-    /// when the server reports `notModified` repeatedly or returns errors.
+    /// Adaptive polling delay: keeps foreground polling responsive (5s–8s) and caps error backoff at 15s.
     func nextSyncDelaySeconds(baseInterval: Int) -> Int {
         if consecutiveFetchErrors > 0 {
-            let backoff = baseInterval * (1 << min(consecutiveFetchErrors, 3))
-            return min(backoff, 30)
+            let backoff = baseInterval * (1 << min(consecutiveFetchErrors, 2))
+            return min(backoff, 15)
         }
         if consecutiveNotModifiedCount >= 6 {
-            return min(baseInterval * 3, 40)
-        }
-        if consecutiveNotModifiedCount >= 3 {
-            return min(baseInterval * 2, 30)
+            return min(max(baseInterval, 8), 20)
         }
         return baseInterval
     }
@@ -1196,26 +1210,37 @@ final class SignalsViewModel: ObservableObject {
         throw lastError
     }
 
-    func fetchSignals(forceScan: Bool = false) async {
-        guard !isFetchInFlight else { return }
+    func fetchSignals(forceScan: Bool = false, manual: Bool = false) async {
+        // Manual refresh supersedes any stalled background poll instead of being silently dropped.
+        if isFetchInFlight && !manual && !forceScan { return }
         guard !cleanedBaseURL.isEmpty else {
             errorMessage = "آدرس سرور (Base URL) را در تنظیمات وارد کنید."
             return
         }
 
+        fetchGeneration += 1
+        let myGeneration = fetchGeneration
         isFetchInFlight = true
         let requestedRevision = signalDecisionRevision
         if signals.isEmpty { isLoading = true }
+        if manual || forceScan {
+            isManualRefreshing = true
+            consecutiveFetchErrors = 0
+            consecutiveNotModifiedCount = 0
+        }
         defer {
-            if isLoading { isLoading = false }
-            isFetchInFlight = false
+            if fetchGeneration == myGeneration {
+                if isLoading { isLoading = false }
+                if isManualRefreshing { isManualRefreshing = false }
+                isFetchInFlight = false
+            }
         }
 
         let cacheBust = Int64(Date().timeIntervalSince1970 * 1000)
         var feedQuery = "_t=\(cacheBust)"
         if forceScan {
             feedQuery += "&refresh=1"
-        } else if hasSyncedLiveFeed, !signals.isEmpty, let version = lastSnapshotVersion {
+        } else if !manual, hasSyncedLiveFeed, !signals.isEmpty, let version = lastSnapshotVersion {
             feedQuery += "&sinceVersion=\(version)"
         }
 
@@ -1225,20 +1250,20 @@ final class SignalsViewModel: ObservableObject {
         }
 
         var feedRequest = URLRequest(url: feedURL)
-        feedRequest.timeoutInterval = forceScan ? 150 : 25
+        feedRequest.timeoutInterval = forceScan ? 90 : 10
         feedRequest.cachePolicy = .reloadIgnoringLocalCacheData
         feedRequest.setValue("no-cache, no-store", forHTTPHeaderField: "Cache-Control")
         feedRequest.setValue("no-cache", forHTTPHeaderField: "Pragma")
 
         do {
-            let (data, http) = try await fetchWithRetry(feedRequest, retries: forceScan ? 1 : 2)
-            if Task.isCancelled { return }
+            let (data, http) = try await fetchWithRetry(feedRequest, retries: 1)
+            if Task.isCancelled || fetchGeneration != myGeneration { return }
 
             if (200...299).contains(http.statusCode) {
                 let decoded = try await Task.detached(priority: .userInitiated) {
                     try JSONDecoder().decode(SignalsFeedResponse.self, from: data)
                 }.value
-                if Task.isCancelled { return }
+                if Task.isCancelled || fetchGeneration != myGeneration { return }
                 guard decoded.ok else {
                     errorMessage = decoded.error ?? "خطا در دریافت لیست سیگنال‌ها"
                     return
@@ -1294,7 +1319,7 @@ final class SignalsViewModel: ObservableObject {
         } catch let urlError as URLError where urlError.code == .cancelled {
             return
         } catch {
-            if Task.isCancelled { return }
+            if Task.isCancelled || fetchGeneration != myGeneration { return }
             consecutiveFetchErrors += 1
             errorMessage = "خطای ارتباط با سرور: \(error.localizedDescription)"
             return
@@ -1309,14 +1334,14 @@ final class SignalsViewModel: ObservableObject {
             return
         }
         var request = URLRequest(url: url)
-        request.timeoutInterval = forceScan ? 150 : 25
+        request.timeoutInterval = forceScan ? 90 : 10
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue("no-cache, no-store", forHTTPHeaderField: "Cache-Control")
         request.setValue("no-cache", forHTTPHeaderField: "Pragma")
 
         do {
             let (data, http) = try await fetchWithRetry(request, retries: 1)
-            if Task.isCancelled { return }
+            if Task.isCancelled || fetchGeneration != myGeneration { return }
             guard (200...299).contains(http.statusCode) else {
                 errorMessage = "خطای سرور (کد \(http.statusCode)) — مطمئن شوید آدرس سرور در دسترس است."
                 return
@@ -1755,9 +1780,11 @@ struct SignalsListView: View {
                         .fill(vm.errorMessage == nil ? SignalPalette.green : SignalPalette.orange)
                         .frame(width: 7, height: 7)
                     Text(
-                        vm.isServerScanning
-                            ? "سرور در حال اسکن..."
-                            : (vm.isLoading && vm.signals.isEmpty ? "در حال همگام‌سازی..." : "سینک زنده (هر ۵ ثانیه)")
+                        vm.isManualRefreshing
+                            ? "در حال بروزرسانی..."
+                            : (vm.isServerScanning
+                                ? "سرور در حال اسکن..."
+                                : (vm.isLoading && vm.signals.isEmpty ? "در حال همگام‌سازی..." : "سینک زنده (هر ۵ ثانیه)"))
                     )
                         .font(.caption2)
                         .foregroundStyle(.secondary)
@@ -1919,7 +1946,7 @@ struct SignalsListView: View {
                         }
                         .listStyle(.plain)
                         .refreshable {
-                            await vm.fetchSignals(forceScan: false)
+                            await vm.fetchSignals(forceScan: false, manual: true)
                         }
                         .onChange(of: isActive) { _, active in
                             guard active, let firstID = vm.filteredSignals.first?.id else { return }
@@ -1941,9 +1968,9 @@ struct SignalsListView: View {
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
-                        Task { await vm.fetchSignals(forceScan: false) }
+                        Task { await vm.fetchSignals(forceScan: false, manual: true) }
                     } label: {
-                        if vm.isLoading && vm.signals.isEmpty {
+                        if vm.isManualRefreshing || (vm.isLoading && vm.signals.isEmpty) {
                             ProgressView()
                         } else {
                             Image(systemName: "arrow.clockwise")
@@ -2296,12 +2323,7 @@ struct SignalCardRow: View {
     var onOpenPairedSignal: (() -> Void)? = nil
 
     private var strategyTitle: String {
-        if let cls = signal.strategy {
-            if cls.family == "BOS" { return "OTE BOS" }
-            if cls.family == "CHoCH" { return "OTE CHoCH" }
-            return cls.nameFa ?? cls.name
-        }
-        return signal.label
+        signal.strategyDisplayTitle
     }
 
     private var isDualPair: Bool {
@@ -2776,7 +2798,7 @@ struct ExpiredAlertDetailSheet: View {
                         Text("مشخصات لحظهٔ اعلان")
                             .font(.subheadline.bold())
 
-                        infoRow("استراتژی", signal.strategy?.nameFa ?? signal.strategy?.name ?? signal.label)
+                        infoRow("استراتژی", signal.strategyDisplayTitle)
                         infoRow("جهت", signal.isBuy ? "خرید (صعودی)" : "فروش (نزولی)", valueColor: signal.isBuy ? SignalPalette.green : SignalPalette.red)
                         if let priceStr = signal.priceFormatted {
                             infoRow("قیمت در لحظهٔ اعلان", priceStr, monospaced: true)
@@ -3360,14 +3382,7 @@ struct SignalDetailSheet: View {
         let accent: Color = signal.isBuy ? SignalPalette.green : SignalPalette.red
         let accentBg: Color = signal.isBuy ? SignalPalette.greenBg : SignalPalette.redBg
         let accentBorder: Color = signal.isBuy ? SignalPalette.greenBorder : SignalPalette.redBorder
-        let strategyName: String = {
-            if let cls = signal.strategy {
-                if cls.family == "BOS" { return "OTE BOS" }
-                if cls.family == "CHoCH" { return "OTE CHoCH" }
-                return cls.nameFa ?? cls.name
-            }
-            return signal.label
-        }()
+        let strategyName: String = signal.strategyDisplayTitle
 
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .center, spacing: 8) {

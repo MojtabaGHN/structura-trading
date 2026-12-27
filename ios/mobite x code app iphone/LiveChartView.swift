@@ -1683,7 +1683,21 @@ nonisolated struct DrawingAnchor: Codable {
 }
 
 nonisolated enum DrawingTool: String, Codable, CaseIterable {
-    case pan, trend, horizontal, vertical, rectangle, fibonacci, fibonacciExtension, brush, eraser
+    case pan, trend, horizontal, vertical, rectangle, fibonacci, fibonacciExtension, longPosition, shortPosition, ruler, brush, eraser
+
+    /// Curated toolbar order (keeps `vertical` and `fibonacciExtension` for saved-data Codable compatibility).
+    static let toolbarTools: [DrawingTool] = [
+        .pan,
+        .trend,
+        .horizontal,
+        .rectangle,
+        .fibonacci,
+        .longPosition,
+        .shortPosition,
+        .ruler,
+        .brush,
+        .eraser
+    ]
 
     var title: LocalizedStringResource {
         switch self {
@@ -1692,10 +1706,13 @@ nonisolated enum DrawingTool: String, Codable, CaseIterable {
         case .horizontal: return "خط افقی"
         case .vertical: return "خط عمودی"
         case .rectangle: return "مستطیل"
-        case .fibonacci: return "فیبوناچی اصلاحی"
+        case .fibonacci: return "فیبوناچی OTE"
         case .fibonacciExtension: return "فیبوناچی گسترشی"
+        case .longPosition: return "پوزیشن خرید (Long)"
+        case .shortPosition: return "پوزیشن فروش (Short)"
+        case .ruler: return "متر (اندازه‌گیری)"
         case .brush: return "قلم آزاد (رسم دستی)"
-        case .eraser: return "پاک‌کن (حذف با لمس)"
+        case .eraser: return "پاک کردن همه رسم‌ها"
         }
     }
 
@@ -1708,6 +1725,9 @@ nonisolated enum DrawingTool: String, Codable, CaseIterable {
         case .rectangle: return "rectangle"
         case .fibonacci: return "list.number"
         case .fibonacciExtension: return "arrow.up.right"
+        case .longPosition: return "arrow.up.right.square"
+        case .shortPosition: return "arrow.down.right.square"
+        case .ruler: return "ruler"
         case .brush: return "scribble.variable"
         case .eraser: return "eraser"
         }
@@ -1721,6 +1741,37 @@ nonisolated struct ChartDrawing: Codable, Identifiable {
     let second: DrawingAnchor
     /// Extra trail points for freehand brush strokes (nil for 2-point tools).
     var points: [DrawingAnchor]? = nil
+    /// Optional explicit TP price for manual Long/Short position tools.
+    var targetPrice: Double? = nil
+
+    func manualPositionPrices() -> (entry: Double, stop: Double, target: Double, isLong: Bool) {
+        let isLong = tool == .longPosition
+        let entry = first.price
+        let minRisk = max(abs(entry) * 0.002, 1e-8)
+        let rawDiff = abs(second.price - entry)
+        let fallbackRisk = max(rawDiff, minRisk)
+        let stop: Double
+        if isLong {
+            stop = second.price < entry ? second.price : max(entry * 0.02, entry - fallbackRisk)
+        } else {
+            stop = second.price > entry ? second.price : entry + fallbackRisk
+        }
+        let actualRisk = max(abs(entry - stop), minRisk)
+        let defaultTarget = isLong ? entry + 2.0 * actualRisk : max(entry * 0.02, entry - 2.0 * actualRisk)
+        let target: Double
+        if let saved = targetPrice, saved.isFinite, saved > 0 {
+            if isLong && saved > entry {
+                target = saved
+            } else if !isLong && saved < entry {
+                target = saved
+            } else {
+                target = defaultTarget
+            }
+        } else {
+            target = defaultTarget
+        }
+        return (entry, stop, target, isLong)
+    }
 }
 
 // MARK: - Interactive Candle Chart (pinch zoom + pan)
@@ -1888,8 +1939,8 @@ struct CandleChartCanvas: View {
     @State private var crosshairState = ChartCrosshairState()
     @State private var lastTargetHapticAt: Date = .distantPast
 
-    private enum ChartDragMode {
-        case pan, drawing, priceAxis, timeAxis, crosshair, dragTarget, dragStop, ignored
+    private enum ChartDragMode: Equatable {
+        case pan, drawing, priceAxis, timeAxis, crosshair, dragTarget, dragStop, dragManualTarget(UUID), dragManualStop(UUID), ignored
     }
 
     private func dragMode(at point: CGPoint, frame: CandleChartFrame) -> ChartDragMode {
@@ -1900,14 +1951,13 @@ struct CandleChartCanvas: View {
         }
         if location.x >= frame.plotSize.width { return .priceAxis }
         if crosshairEnabled { return .crosshair }
-        if selectedTool == .pan,
-           let pos = position,
-           pos.isProjection,
-           let layout = makeLayout(),
-           (pos.isTargetDraggable && onTargetPriceDrag != nil) || (pos.isStopDraggable && onStopPriceDrag != nil) {
+        if selectedTool == .pan, let layout = makeLayout() {
             let plotRect = CGRect(origin: .zero, size: frame.plotSize)
             let step = frame.plotSize.width / CGFloat(max(layout.slots, 1))
-            if let rightEdge = forwardPositionRightEdge(position: pos, layout: layout, plot: plotRect, step: step) {
+            if let pos = position,
+               pos.isProjection,
+               (pos.isTargetDraggable && onTargetPriceDrag != nil) || (pos.isStopDraggable && onStopPriceDrag != nil),
+               let rightEdge = forwardPositionRightEdge(position: pos, layout: layout, plot: plotRect, step: step) {
                 let targetY = frame.plotSize.height * CGFloat(layout.yFraction(for: pos.target))
                 let stopY = frame.plotSize.height * CGFloat(layout.yFraction(for: pos.stop))
                 let tpRect = forwardPositionHandleRect(right: rightEdge, y: targetY, plot: plotRect, serverStyle: layout.serverStyle)
@@ -1921,6 +1971,33 @@ struct CandleChartCanvas: View {
                 }
                 if hitTP { return .dragTarget }
                 if hitSL { return .dragStop }
+            }
+
+            // Manual Long/Short drawing TP/SL handle hit testing
+            if layout.slice.count > 1 {
+                for drawing in drawings.reversed() where drawing.tool == .longPosition || drawing.tool == .shortPosition {
+                    let levels = drawing.manualPositionPrices()
+                    let xRange = manualPositionXRange(
+                        drawing: drawing,
+                        plotWidth: frame.plotSize.width,
+                        layout: layout
+                    )
+                    let tpY = frame.plotSize.height * CGFloat(layout.yFraction(for: levels.target))
+                    let slY = frame.plotSize.height * CGFloat(layout.yFraction(for: levels.stop))
+                    let tpRect = forwardPositionHandleRect(right: xRange.right, y: tpY, plot: plotRect, serverStyle: layout.serverStyle)
+                        .insetBy(dx: -16, dy: -16)
+                    let slRect = forwardPositionHandleRect(right: xRange.right, y: slY, plot: plotRect, serverStyle: layout.serverStyle)
+                        .insetBy(dx: -16, dy: -16)
+                    let hitTP = tpRect.contains(location)
+                    let hitSL = slRect.contains(location)
+                    if hitTP && hitSL {
+                        return abs(location.y - tpY) <= abs(location.y - slY)
+                            ? .dragManualTarget(drawing.id)
+                            : .dragManualStop(drawing.id)
+                    }
+                    if hitTP { return .dragManualTarget(drawing.id) }
+                    if hitSL { return .dragManualStop(drawing.id) }
+                }
             }
         }
         return selectedTool == .pan ? .pan : .drawing
@@ -2156,6 +2233,60 @@ struct CandleChartCanvas: View {
                                     }
                                 }
                             }
+                        case .dragManualTarget(let drawingID):
+                            if let idx = drawings.firstIndex(where: { $0.id == drawingID }),
+                               let layout = makeLayout() {
+                                let levels = drawings[idx].manualPositionPrices()
+                                let localY = min(max(frame.local(value.location).y, 0), frame.plotSize.height)
+                                let rawTarget = layout.price(atYFraction: Double(localY / max(frame.plotSize.height, 1)))
+                                let minSpan = max(abs(levels.entry) * 0.0005, 1e-8)
+                                let maxSpan = max(abs(levels.entry) * 5.0, minSpan * 50)
+                                let clamped: Double
+                                if levels.isLong {
+                                    clamped = min(max(rawTarget, levels.entry + minSpan), levels.entry + maxSpan)
+                                } else {
+                                    clamped = max(min(rawTarget, levels.entry - minSpan), max(levels.entry * 0.02, levels.entry - maxSpan))
+                                }
+                                if clamped.isFinite && clamped > 0 {
+                                    drawings[idx].targetPrice = clamped
+                                    let now = Date()
+                                    if now.timeIntervalSince(lastTargetHapticAt) > 0.14 {
+                                        lastTargetHapticAt = now
+                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    }
+                                }
+                            }
+                        case .dragManualStop(let drawingID):
+                            if let idx = drawings.firstIndex(where: { $0.id == drawingID }),
+                               let layout = makeLayout() {
+                                let old = drawings[idx]
+                                let levels = old.manualPositionPrices()
+                                let localY = min(max(frame.local(value.location).y, 0), frame.plotSize.height)
+                                let rawStop = layout.price(atYFraction: Double(localY / max(frame.plotSize.height, 1)))
+                                let minSpan = max(abs(levels.entry) * 0.0005, 1e-8)
+                                let maxSpan = max(abs(levels.entry) * 0.9, minSpan * 20)
+                                let clamped: Double
+                                if levels.isLong {
+                                    clamped = max(min(rawStop, levels.entry - minSpan), max(levels.entry * 0.02, levels.entry - maxSpan))
+                                } else {
+                                    clamped = min(max(rawStop, levels.entry + minSpan), levels.entry + maxSpan)
+                                }
+                                if clamped.isFinite && clamped > 0 {
+                                    drawings[idx] = ChartDrawing(
+                                        id: old.id,
+                                        tool: old.tool,
+                                        first: old.first,
+                                        second: DrawingAnchor(time: old.second.time, price: clamped),
+                                        points: old.points,
+                                        targetPrice: old.targetPrice ?? levels.target
+                                    )
+                                    let now = Date()
+                                    if now.timeIntervalSince(lastTargetHapticAt) > 0.14 {
+                                        lastTargetHapticAt = now
+                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    }
+                                }
+                            }
                         case .ignored:
                             break
                         }
@@ -2172,6 +2303,10 @@ struct CandleChartCanvas: View {
                             } else {
                                 addAnchor(at: frame.local(value.location), plot: frame.plotSize, layout: layout)
                             }
+                        } else if case .dragManualTarget = mode {
+                            saveDrawings()
+                        } else if case .dragManualStop = mode {
+                            saveDrawings()
                         }
                         if mode != .ignored {
                             onInteractionChange?(false)
@@ -2244,8 +2379,40 @@ struct CandleChartCanvas: View {
                     serverStyle: serverStyle,
                     timeText: timeText
                 ) {
-                    if serverStyle { zoomControls }
+                    EmptyView()
                 }
+            }
+            .overlay(alignment: .topTrailing) {
+                Button {
+                    priceOffset = 0
+                    viewportAdjusted = true
+                    logScaleOverride = !effectiveLogScale
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                } label: {
+                    HStack(spacing: 3) {
+                        if effectiveLogScale {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 8.5, weight: .bold))
+                        }
+                        Text("Log")
+                            .font(.system(size: serverStyle ? 10.5 : 10, weight: .bold))
+                    }
+                    .foregroundStyle(effectiveLogScale ? .white : .primary)
+                    .padding(.horizontal, serverStyle ? 8 : 7)
+                    .frame(height: serverStyle ? 24 : 22)
+                    .background(
+                        effectiveLogScale ? Color.accentColor : Color(.secondarySystemBackground).opacity(0.82),
+                        in: RoundedRectangle(cornerRadius: 6)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(effectiveLogScale ? Color.clear : Color.primary.opacity(0.14), lineWidth: 0.7)
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(effectiveLogScale ? "غیرفعال کردن مقیاس لگاریتمی" : "فعال کردن مقیاس لگاریتمی")
+                .padding(.trailing, frame.axisWidth + 6)
+                .padding(.top, 6)
             }
             .onAppear {
                 loadDrawings()
@@ -2304,6 +2471,20 @@ struct CandleChartCanvas: View {
             if !serverStyle {
                 floatingGlassDrawingRail
                     .padding(.leading, 6)
+            }
+        }
+        .overlay(alignment: .bottomLeading) {
+            if !serverStyle && selectedTool != .pan {
+                Text(toolPromptText)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .glassEffect(.regular, in: Capsule())
+                    .environment(\.layoutDirection, .rightToLeft)
+                    .padding(.leading, 44)
+                    .padding(.bottom, 26)
+                    .allowsHitTesting(false)
             }
         }
         .overlay(alignment: .bottomLeading) {
@@ -2598,7 +2779,7 @@ struct CandleChartCanvas: View {
             let padBars = max(6, Int((Double(rawSpan) * 0.12).rounded(.up)))
             let paddedLeft = max(0, structureIdx - padBars)
             let paddedRight = min(lastIdx, max(1, rightIdx + padBars))
-            let targetVisible = min(450, max(55, paddedRight - paddedLeft + 1))
+            let targetVisible = min(1200, max(55, paddedRight - paddedLeft + 1))
             visibleCount = Double(targetVisible)
             scrollBack = min(maximumScrollBack, Double(max(0, lastIdx - paddedRight)))
             return
@@ -2620,10 +2801,27 @@ struct CandleChartCanvas: View {
                 let padRight = max(4, Int((Double(rawSpan) * 0.10).rounded(.up)))
                 let paddedLeft = max(0, coreStart - padLeft)
                 let paddedRight = min(lastIdx, coreEnd + padRight)
-                let targetVisible = min(450, max(45, paddedRight - paddedLeft + 1))
+                let targetVisible = min(1200, max(45, paddedRight - paddedLeft + 1))
                 visibleCount = Double(targetVisible)
                 let desiredBack = max(0, lastIdx - paddedRight)
                 scrollBack = min(maximumScrollBack, Double(desiredBack))
+                return
+            }
+        }
+
+        // Also auto-frame the full Fib wave (origin + break peak + OTE zone) on mobile live charts.
+        if !serverStyle, let analysis, chartCandles.count >= 2 {
+            let lastIdx = chartCandles.count - 1
+            if let box = computeSignalBoundingBox(analysis: analysis, position: position),
+               let minIdx = chartCandles.firstIndex(where: { $0.time >= box.minTime }) {
+                let coreEnd = max(minIdx, chartCandles.lastIndex(where: { $0.time <= box.maxTime }) ?? lastIdx)
+                let rightIdx = max(coreEnd, lastIdx)
+                let rawSpan = max(1, rightIdx - minIdx + 1)
+                let padLeft = max(6, Int((Double(rawSpan) * 0.10).rounded(.up)))
+                let paddedLeft = max(0, minIdx - padLeft)
+                let targetVisible = min(1200, max(100, rightIdx - paddedLeft + 1))
+                visibleCount = Double(targetVisible)
+                scrollBack = 0
                 return
             }
         }
@@ -2666,6 +2864,25 @@ struct CandleChartCanvas: View {
     /// How far (in candle slots) the chart can be dragged past the latest candle to reveal empty space.
     private var futureLimit: Double { min(max(visibleCount, 15), 400) * 0.5 }
 
+    private var toolPromptText: String {
+        switch selectedTool {
+        case .eraser:
+            return "روی رسم بزنید"
+        case .horizontal:
+            return "روی قیمت بزنید"
+        case .brush:
+            return "روی نمودار بکشید"
+        case .longPosition, .shortPosition:
+            return firstAnchor == nil ? "نقطه ورود (Entry)" : "نقطه حد ضرر (SL)"
+        case .ruler:
+            return firstAnchor == nil ? "شروع متر" : "پایان متر"
+        case .fibonacci:
+            return firstAnchor == nil ? "شروع فیبو (0)" : "پایان فیبو (1)"
+        default:
+            return firstAnchor == nil ? "نقطه اول" : "نقطه دوم"
+        }
+    }
+
     private var floatingGlassDrawingRail: some View {
         VStack(spacing: 4) {
             Button {
@@ -2687,11 +2904,16 @@ struct CandleChartCanvas: View {
                         .frame(width: 18)
                         .opacity(0.45)
 
-                    ForEach(DrawingTool.allCases, id: \.self) { tool in
+                    ForEach(DrawingTool.toolbarTools, id: \.self) { tool in
                         let isSelected = selectedTool == tool
                         Button {
-                            selectedTool = tool
-                            firstAnchor = nil
+                            if tool == .eraser {
+                                clearAllDrawings()
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            } else {
+                                selectedTool = tool
+                                firstAnchor = nil
+                            }
                         } label: {
                             Image(systemName: tool.systemImage)
                                 .font(.system(size: 11.5, weight: isSelected ? .bold : .medium))
@@ -2762,7 +2984,7 @@ struct CandleChartCanvas: View {
     private var serverGlassDrawingBar: some View {
         VStack(alignment: .leading, spacing: 5) {
             if selectedTool != .pan {
-                Text(selectedTool == .eraser ? "روی رسم بزنید" : (firstAnchor == nil ? "نقطه اول" : "نقطه دوم"))
+                Text(toolPromptText)
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(.primary)
                     .padding(.horizontal, 8)
@@ -2789,11 +3011,16 @@ struct CandleChartCanvas: View {
                     if isServerDrawingBarExpanded {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 2) {
-                                ForEach(DrawingTool.allCases, id: \.self) { tool in
+                                ForEach(DrawingTool.toolbarTools, id: \.self) { tool in
                                     let isSelected = selectedTool == tool
                                     Button {
-                                        selectedTool = tool
-                                        firstAnchor = nil
+                                        if tool == .eraser {
+                                            clearAllDrawings()
+                                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                        } else {
+                                            selectedTool = tool
+                                            firstAnchor = nil
+                                        }
                                     } label: {
                                         Image(systemName: tool.systemImage)
                                             .font(.system(size: 11.5, weight: isSelected ? .bold : .medium))
@@ -2880,14 +3107,21 @@ struct CandleChartCanvas: View {
     private var drawingControls: some View {
         HStack(spacing: serverStyle ? 8 : 6) {
             Menu {
-                ForEach(DrawingTool.allCases, id: \.self) { tool in
-                    Button(String(localized: tool.title)) { selectedTool = tool }
+                ForEach(DrawingTool.toolbarTools, id: \.self) { tool in
+                    Button(String(localized: tool.title)) {
+                        if tool == .eraser {
+                            clearAllDrawings()
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        } else {
+                            selectedTool = tool
+                        }
+                    }
                 }
             } label: {
                 Label { Text(selectedTool.title) } icon: { Image(systemName: "pencil.tip.crop.circle") }
             }
             if selectedTool != .pan {
-                Text(selectedTool == .eraser ? "روی رسم بزنید" : (firstAnchor == nil ? "نقطه اول" : "نقطه دوم"))
+                Text(toolPromptText)
             }
             if !drawings.isEmpty {
                 Button("حذف آخرین رسم", systemImage: "arrow.uturn.backward") {
@@ -2953,24 +3187,74 @@ struct CandleChartCanvas: View {
         return hypot(p.x - projX, p.y - projY)
     }
 
-    private func eraseDrawing(at point: CGPoint, plot: CGSize, layout: ChartLayout) {
-        guard !drawings.isEmpty, plot.width > 0, plot.height > 0,
-              let first = layout.slice.first, let last = layout.slice.last, layout.slice.count > 1 else { return }
-        let step = plot.width / CGFloat(layout.slots)
-        func x(_ time: Double) -> CGFloat {
-            let slice = layout.slice
+    private func plotX(for time: Double, plotWidth: CGFloat, layout: ChartLayout) -> CGFloat {
+        guard let first = layout.slice.first, let last = layout.slice.last, layout.slice.count > 1 else { return 0 }
+        let step = plotWidth / CGFloat(max(layout.slots, 1))
+        let slice = layout.slice
+        let clampedIndex: Double
+        if time < first.time {
+            let dt = max(slice[1].time - slice[0].time, 1)
+            clampedIndex = (time - first.time) / dt
+        } else if time > last.time {
+            let dt = max(slice[slice.count - 1].time - slice[slice.count - 2].time, 1)
+            clampedIndex = Double(slice.count - 1) + (time - last.time) / dt
+        } else {
             var lower = 0
             var upper = slice.count - 1
             while upper - lower > 1 {
                 let middle = (lower + upper) / 2
                 if slice[middle].time <= time { lower = middle } else { upper = middle }
             }
-            if time <= first.time { lower = 0; upper = 1 }
-            if time >= last.time { lower = slice.count - 2; upper = slice.count - 1 }
             let duration = slice[upper].time - slice[lower].time
             guard duration > 0 else { return 0 }
-            let index = Double(lower) + (time - slice[lower].time) / duration
-            return (CGFloat(index) + CGFloat(layout.pad) + 0.5) * step
+            clampedIndex = Double(lower) + (time - slice[lower].time) / duration
+        }
+        let rawX = (CGFloat(clampedIndex) + CGFloat(layout.pad) + 0.5) * step
+        guard rawX.isFinite else { return 0 }
+        return min(max(rawX, -plotWidth * 4), plotWidth * 5)
+    }
+
+    private func manualPositionXRange(drawing: ChartDrawing, plotWidth: CGFloat, layout: ChartLayout) -> (left: CGFloat, right: CGFloat) {
+        let step = plotWidth / CGFloat(max(layout.slots, 1))
+        let xA = plotX(for: drawing.first.time, plotWidth: plotWidth, layout: layout)
+        let xB = plotX(for: drawing.second.time, plotWidth: plotWidth, layout: layout)
+        let left = min(xA, xB)
+        let minWidth = max(step * 12, 92)
+        let right = max(max(xA, xB), left + minWidth)
+        return (left, right)
+    }
+
+    private func intervalDurationSeconds(layout: ChartLayout) -> Double {
+        let slice = layout.slice
+        if slice.count >= 3 {
+            let sample = slice.suffix(min(slice.count, 30))
+            let diffs = zip(sample, sample.dropFirst()).map { $1.time - $0.time }.filter { $0 > 0 }.sorted()
+            if !diffs.isEmpty { return diffs[diffs.count / 2] }
+        }
+        if slice.count >= 2, slice[1].time > slice[0].time {
+            return slice[1].time - slice[0].time
+        }
+        return 300
+    }
+
+    private func formatElapsedDuration(_ seconds: Double) -> String {
+        let totalMinutes = max(0, Int((seconds / 60.0).rounded()))
+        let days = totalMinutes / (24 * 60)
+        let hours = (totalMinutes % (24 * 60)) / 60
+        let minutes = totalMinutes % 60
+        if days > 0 {
+            return hours > 0 ? "\(days)d \(hours)h" : "\(days)d"
+        }
+        if hours > 0 {
+            return minutes > 0 ? "\(hours)h \(minutes)m" : "\(hours)h"
+        }
+        return "\(minutes)m"
+    }
+
+    private func eraseDrawing(at point: CGPoint, plot: CGSize, layout: ChartLayout) {
+        guard !drawings.isEmpty, plot.width > 0, plot.height > 0, layout.slice.count > 1 else { return }
+        func x(_ time: Double) -> CGFloat {
+            plotX(for: time, plotWidth: plot.width, layout: layout)
         }
         func y(_ price: Double) -> CGFloat {
             plot.height * CGFloat(layout.yFraction(for: price))
@@ -2993,20 +3277,24 @@ struct CandleChartCanvas: View {
                 dist = abs(point.x - x(a.time))
             case .trend:
                 dist = distanceFromPoint(point, toSegment: CGPoint(x: x(a.time), y: y(a.price)), CGPoint(x: x(b.time), y: y(b.price)))
-            case .rectangle:
+            case .rectangle, .ruler:
                 let x1 = min(x(a.time), x(b.time)), x2 = max(x(a.time), x(b.time))
                 let y1 = min(y(a.price), y(b.price)), y2 = max(y(a.price), y(b.price))
                 let box = CGRect(x: x1, y: y1, width: x2 - x1, height: y2 - y1)
-                if box.insetBy(dx: -8, dy: -8).contains(point) {
-                    dist = 0
-                } else {
-                    dist = .infinity
-                }
+                dist = box.insetBy(dx: -8, dy: -8).contains(point) ? 0 : .infinity
+            case .longPosition, .shortPosition:
+                let levels = drawing.manualPositionPrices()
+                let xRange = manualPositionXRange(drawing: drawing, plotWidth: plot.width, layout: layout)
+                let yValues = [y(levels.entry), y(levels.stop), y(levels.target)]
+                let y1 = yValues.min() ?? 0
+                let y2 = yValues.max() ?? 0
+                let box = CGRect(x: xRange.left, y: y1, width: xRange.right - xRange.left, height: y2 - y1)
+                dist = box.insetBy(dx: -8, dy: -8).contains(point) ? 0 : .infinity
             case .fibonacci, .fibonacciExtension:
                 let left = min(x(a.time), x(b.time))
                 let right = max(x(a.time), x(b.time))
                 let levels = drawing.tool == .fibonacci
-                    ? [0.0, 0.236, 0.382, 0.5, 0.618, 0.786, 1.0]
+                    ? [0.0, 0.618, 0.705, 0.786, 1.0]
                     : [0.0, 1.0, 1.272, 1.618, 2.0, 2.618]
                 dist = levels.map { level in
                     let py = y(a.price + (b.price - a.price) * level)
@@ -3073,11 +3361,39 @@ struct CandleChartCanvas: View {
             drawings.append(ChartDrawing(tool: selectedTool, first: anchor, second: anchor))
             saveDrawings()
         } else if let firstAnchor {
-            drawings.append(ChartDrawing(tool: selectedTool, first: firstAnchor, second: anchor))
-            self.firstAnchor = nil
-            saveDrawings()
+            if selectedTool == .longPosition || selectedTool == .shortPosition {
+                let isLong = selectedTool == .longPosition
+                let entry = firstAnchor.price
+                let minRisk = max(abs(entry) * 0.002, 1e-8)
+                let rawDiff = abs(anchor.price - entry)
+                let safeRisk = max(rawDiff, minRisk)
+                let stopPrice: Double
+                if isLong {
+                    stopPrice = anchor.price < entry ? anchor.price : max(entry * 0.02, entry - safeRisk)
+                } else {
+                    stopPrice = anchor.price > entry ? anchor.price : entry + safeRisk
+                }
+                let actualRisk = max(abs(entry - stopPrice), minRisk)
+                let defaultTarget = isLong ? entry + 2.0 * actualRisk : max(entry * 0.02, entry - 2.0 * actualRisk)
+                let drawing = ChartDrawing(
+                    tool: selectedTool,
+                    first: firstAnchor,
+                    second: DrawingAnchor(time: anchor.time, price: stopPrice),
+                    targetPrice: defaultTarget
+                )
+                drawings.append(drawing)
+                self.firstAnchor = nil
+                selectedTool = .pan
+                saveDrawings()
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            } else {
+                drawings.append(ChartDrawing(tool: selectedTool, first: firstAnchor, second: anchor))
+                self.firstAnchor = nil
+                saveDrawings()
+            }
         } else {
             firstAnchor = anchor
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
         }
     }
 
@@ -3130,42 +3446,37 @@ struct CandleChartCanvas: View {
     private func drawAnnotations(_ context: inout GraphicsContext, plot: CGSize, layout: ChartLayout) {
         let width = plot.width
         let height = plot.height
-        guard width > 0, height > 0, let first = layout.slice.first,
-              let last = layout.slice.last, layout.slice.count > 1 else { return }
-        // Map actual candle times, including market closures, to their plotted slots.
-        let step = width / CGFloat(layout.slots)
+        guard width > 0, height > 0, layout.slice.count > 1 else { return }
+        let plotRect = CGRect(x: 0, y: 0, width: width, height: height)
         func x(_ time: Double) -> CGFloat {
-            let slice = layout.slice
-            var lower = 0
-            var upper = slice.count - 1
-            while upper - lower > 1 {
-                let middle = (lower + upper) / 2
-                if slice[middle].time <= time { lower = middle } else { upper = middle }
-            }
-            if time <= first.time { lower = 0; upper = 1 }
-            if time >= last.time { lower = slice.count - 2; upper = slice.count - 1 }
-            let duration = slice[upper].time - slice[lower].time
-            guard duration > 0 else { return 0 }
-            let index = Double(lower) + (time - slice[lower].time) / duration
-            let rawX = (CGFloat(index) + CGFloat(layout.pad) + 0.5) * step
-            guard rawX.isFinite else { return 0 }
-            return min(max(rawX, -width * 4), width * 5)
+            plotX(for: time, plotWidth: width, layout: layout)
         }
         func y(_ price: Double) -> CGFloat {
             height * CGFloat(layout.yFraction(for: price))
         }
+        let barSeconds = intervalDurationSeconds(layout: layout)
         var clipped = context
-        clipped.clip(to: Path(CGRect(x: 0, y: 0, width: width, height: height)))
+        clipped.clip(to: Path(plotRect))
         for drawing in drawings {
             let a = drawing.first
             let b = drawing.second
             switch drawing.tool {
             case .pan, .eraser: break
             case .horizontal:
+                let py = y(a.price)
                 var line = Path()
-                line.move(to: CGPoint(x: 0, y: y(a.price)))
-                line.addLine(to: CGPoint(x: width, y: y(a.price)))
-                clipped.stroke(line, with: .color(.cyan), lineWidth: 1)
+                line.move(to: CGPoint(x: 0, y: py))
+                line.addLine(to: CGPoint(x: width, y: py))
+                clipped.stroke(line, with: .color(.cyan), lineWidth: 1.1)
+                let label = clipped.resolve(
+                    Text(verbatim: layout.priceText(a.price))
+                        .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                        .foregroundColor(.white)
+                )
+                let size = label.measure(in: CGSize(width: 90, height: 14))
+                let tag = CGRect(x: max(2, width - size.width - 10), y: min(max(py - 8, 2), height - 16), width: size.width + 6, height: 14)
+                clipped.fill(Path(roundedRect: tag, cornerRadius: 3), with: .color(Color.cyan.opacity(0.85)))
+                clipped.draw(label, at: CGPoint(x: tag.midX, y: tag.midY), anchor: .center)
             case .vertical:
                 var line = Path()
                 line.move(to: CGPoint(x: x(a.time), y: 0))
@@ -3181,22 +3492,211 @@ struct CandleChartCanvas: View {
                 line.move(to: CGPoint(x: x(a.time), y: y(a.price)))
                 line.addLine(to: CGPoint(x: x(b.time), y: y(b.price)))
                 clipped.stroke(line, with: .color(.cyan), lineWidth: 1.5)
-            case .fibonacci, .fibonacciExtension:
+            case .fibonacci:
                 let left = min(x(a.time), x(b.time))
                 let right = max(x(a.time), x(b.time))
-                let levels = drawing.tool == .fibonacci
-                    ? [0.0, 0.236, 0.382, 0.5, 0.618, 0.786, 1.0]
-                    : [0.0, 1.0, 1.272, 1.618, 2.0, 2.618]
+                let y618 = y(a.price + (b.price - a.price) * 0.618)
+                let y786 = y(a.price + (b.price - a.price) * 0.786)
+                if right > left {
+                    let oteRect = CGRect(
+                        x: left,
+                        y: min(y618, y786),
+                        width: right - left,
+                        height: abs(y786 - y618)
+                    )
+                    clipped.fill(Path(oteRect), with: .color(.purple.opacity(0.14)))
+                }
+                let levels: [Double] = [0.0, 0.618, 0.705, 0.786, 1.0]
                 for level in levels {
                     let price = a.price + (b.price - a.price) * level
-                    let position = y(price)
+                    let py = y(price)
+                    let isMidOTE = level == 0.705
+                    let isOTEEdge = level == 0.618 || level == 0.786
+                    let color: Color = isMidOTE ? .orange : (isOTEEdge ? .purple : .yellow.opacity(0.92))
                     var line = Path()
-                    line.move(to: CGPoint(x: left, y: position))
-                    line.addLine(to: CGPoint(x: right, y: position))
-                    clipped.stroke(line, with: .color(.yellow.opacity(0.9)), lineWidth: 1)
-                    clipped.draw(Text(level.formatted(.number.precision(.fractionLength(0...3)))).font(.caption2).foregroundColor(.yellow),
-                                 at: CGPoint(x: left + 3, y: position - 6), anchor: .leading)
+                    line.move(to: CGPoint(x: left, y: py))
+                    line.addLine(to: CGPoint(x: right, y: py))
+                    if isMidOTE {
+                        clipped.stroke(line, with: .color(color), style: StrokeStyle(lineWidth: 1.4, dash: [4, 3]))
+                    } else {
+                        clipped.stroke(line, with: .color(color), lineWidth: isOTEEdge ? 1.2 : 1.05)
+                    }
+                    let levelText = isMidOTE
+                        ? "0.705 OTE"
+                        : level.formatted(.number.precision(.fractionLength(0...3)))
+                    let label = clipped.resolve(
+                        Text(verbatim: "\(levelText)  \(layout.priceText(price))")
+                            .font(.system(size: 8.5, weight: (isMidOTE || isOTEEdge) ? .bold : .semibold, design: .monospaced))
+                            .foregroundColor(color)
+                    )
+                    let size = label.measure(in: CGSize(width: 150, height: 14))
+                    let tagX = min(max(left + 3, 2), max(2, width - size.width - 8))
+                    let tagY = min(max(py - size.height - 2, 2), height - size.height - 2)
+                    let tag = CGRect(x: tagX, y: tagY, width: size.width + 6, height: size.height + 1)
+                    clipped.fill(Path(roundedRect: tag, cornerRadius: 3), with: .color(Color.black.opacity(0.55)))
+                    clipped.draw(label, at: CGPoint(x: tag.midX, y: tag.midY), anchor: .center)
                 }
+            case .fibonacciExtension:
+                let left = min(x(a.time), x(b.time))
+                let right = max(x(a.time), x(b.time))
+                let levels = [0.0, 1.0, 1.272, 1.618, 2.0, 2.618]
+                for level in levels {
+                    let price = a.price + (b.price - a.price) * level
+                    let py = y(price)
+                    var line = Path()
+                    line.move(to: CGPoint(x: left, y: py))
+                    line.addLine(to: CGPoint(x: right, y: py))
+                    clipped.stroke(line, with: .color(.yellow.opacity(0.9)), lineWidth: 1)
+                    clipped.draw(
+                        Text(level.formatted(.number.precision(.fractionLength(0...3))))
+                            .font(.caption2)
+                            .foregroundColor(.yellow),
+                        at: CGPoint(x: left + 3, y: py - 6),
+                        anchor: .leading
+                    )
+                }
+            case .longPosition, .shortPosition:
+                let levels = drawing.manualPositionPrices()
+                let xRange = manualPositionXRange(drawing: drawing, plotWidth: width, layout: layout)
+                let left = xRange.left
+                let right = xRange.right
+                let boxWidth = max(0, right - left)
+                let entryY = y(levels.entry)
+                let tpY = y(levels.target)
+                let slY = y(levels.stop)
+
+                // Shaded TP & SL zones
+                if boxWidth > 0 {
+                    let tpRect = CGRect(x: left, y: min(entryY, tpY), width: boxWidth, height: abs(tpY - entryY))
+                    let slRect = CGRect(x: left, y: min(entryY, slY), width: boxWidth, height: abs(slY - entryY))
+                    clipped.fill(Path(tpRect), with: .color(ChartPalette.up.opacity(0.16)))
+                    clipped.fill(Path(slRect), with: .color(ChartPalette.down.opacity(0.16)))
+
+                    for (lineY, color, lineWidth) in [(tpY, ChartPalette.up, CGFloat(1.4)), (slY, ChartPalette.down, CGFloat(1.4)), (entryY, Color.blue, CGFloat(1.3))] {
+                        var line = Path()
+                        line.move(to: CGPoint(x: left, y: lineY))
+                        line.addLine(to: CGPoint(x: right, y: lineY))
+                        clipped.stroke(line, with: .color(color), lineWidth: lineWidth)
+                    }
+                }
+
+                // Entry dot on left
+                let dotR: CGFloat = layout.serverStyle ? 3.5 : 2.8
+                let dot = Path(ellipseIn: CGRect(x: left - dotR, y: entryY - dotR, width: dotR * 2, height: dotR * 2))
+                clipped.fill(dot, with: .color(.blue))
+                clipped.stroke(dot, with: .color(ChartPalette.background), lineWidth: 1)
+
+                let risk = max(abs(levels.entry - levels.stop), 1e-12)
+                let reward = abs(levels.target - levels.entry)
+                let rr = reward / risk
+                let rrText = rr.formatted(.number.precision(.fractionLength(1...2)))
+                let tpPct = abs(levels.target - levels.entry) / max(abs(levels.entry), 1e-12) * 100
+                let slPct = abs(levels.entry - levels.stop) / max(abs(levels.entry), 1e-12) * 100
+
+                // Entry header badge (LONG 1:X / SHORT 1:X)
+                let entryLabel = clipped.resolve(
+                    Text(verbatim: "\(levels.isLong ? "LONG" : "SHORT") 1:\(rrText)")
+                        .font(.system(size: layout.serverStyle ? 9.5 : 8.5, weight: .bold, design: .monospaced))
+                        .foregroundColor(.white)
+                )
+                let entrySize = entryLabel.measure(in: CGSize(width: 140, height: 16))
+                let entryTagX = max(2, min(left + 4, width - entrySize.width - 10))
+                let entryTagY = min(max(entryY - entrySize.height * 0.5, 2), height - entrySize.height - 2)
+                let entryTag = CGRect(x: entryTagX, y: entryTagY, width: entrySize.width + 8, height: entrySize.height + 2)
+                clipped.fill(Path(roundedRect: entryTag, cornerRadius: 3), with: .color(Color.blue.opacity(0.88)))
+                clipped.draw(entryLabel, at: CGPoint(x: entryTag.midX, y: entryTag.midY), anchor: .center)
+
+                // TP / SL % labels on left
+                let pctFont = Font.system(size: layout.serverStyle ? 9 : 8, weight: .bold, design: .monospaced)
+                let textX = max(2, min(left + 4, width - 90))
+                if tpY >= 0 && tpY <= height {
+                    let tpText = String(format: "TP +%.2f%%", tpPct)
+                    clipped.draw(
+                        Text(verbatim: tpText).font(pctFont).foregroundColor(ChartPalette.up),
+                        at: CGPoint(x: textX, y: levels.isLong ? tpY - 7 : tpY + 7),
+                        anchor: .leading
+                    )
+                    let handleRect = forwardPositionHandleRect(right: right, y: tpY, plot: plotRect, serverStyle: layout.serverStyle)
+                    let handlePath = Path(roundedRect: handleRect, cornerRadius: handleRect.height / 2)
+                    clipped.fill(handlePath, with: .color(ChartPalette.up))
+                    clipped.stroke(handlePath, with: .color(Color.white.opacity(0.92)), lineWidth: 1.0)
+                    clipped.draw(
+                        Text(verbatim: "⇅ TP")
+                            .font(.system(size: layout.serverStyle ? 10 : 8.5, weight: .bold, design: .monospaced))
+                            .foregroundColor(.white),
+                        at: CGPoint(x: handleRect.midX, y: handleRect.midY),
+                        anchor: .center
+                    )
+                }
+                if slY >= 0 && slY <= height {
+                    let slText = String(format: "SL -%.2f%%", slPct)
+                    clipped.draw(
+                        Text(verbatim: slText).font(pctFont).foregroundColor(ChartPalette.down),
+                        at: CGPoint(x: textX, y: levels.isLong ? slY + 7 : slY - 7),
+                        anchor: .leading
+                    )
+                    let handleRect = forwardPositionHandleRect(right: right, y: slY, plot: plotRect, serverStyle: layout.serverStyle)
+                    let handlePath = Path(roundedRect: handleRect, cornerRadius: handleRect.height / 2)
+                    clipped.fill(handlePath, with: .color(ChartPalette.down))
+                    clipped.stroke(handlePath, with: .color(Color.white.opacity(0.92)), lineWidth: 1.0)
+                    clipped.draw(
+                        Text(verbatim: "⇅ SL")
+                            .font(.system(size: layout.serverStyle ? 10 : 8.5, weight: .bold, design: .monospaced))
+                            .foregroundColor(.white),
+                        at: CGPoint(x: handleRect.midX, y: handleRect.midY),
+                        anchor: .center
+                    )
+                }
+            case .ruler:
+                let x1 = x(a.time), x2 = x(b.time)
+                let y1 = y(a.price), y2 = y(b.price)
+                let isUp = b.price >= a.price
+                let tint = isUp ? ChartPalette.up : ChartPalette.down
+                let box = CGRect(x: min(x1, x2), y: min(y1, y2), width: abs(x2 - x1), height: abs(y2 - y1))
+                clipped.fill(Path(box), with: .color(tint.opacity(0.14)))
+                clipped.stroke(Path(box), with: .color(tint.opacity(0.75)), lineWidth: 1)
+
+                var diag = Path()
+                diag.move(to: CGPoint(x: x1, y: y1))
+                diag.addLine(to: CGPoint(x: x2, y: y2))
+                clipped.stroke(diag, with: .color(tint), style: StrokeStyle(lineWidth: 1.2, dash: [4, 3]))
+
+                for pt in [CGPoint(x: x1, y: y1), CGPoint(x: x2, y: y2)] {
+                    let dot = Path(ellipseIn: CGRect(x: pt.x - 3, y: pt.y - 3, width: 6, height: 6))
+                    clipped.fill(dot, with: .color(tint))
+                    clipped.stroke(dot, with: .color(.white), lineWidth: 0.8)
+                }
+
+                let delta = b.price - a.price
+                let sign = delta >= 0 ? "+" : "-"
+                let absDeltaText = layout.priceText(abs(delta))
+                let pct = abs(a.price) > 1e-12 ? (delta / abs(a.price)) * 100 : 0
+                let elapsed = abs(b.time - a.time)
+                let bars = max(0, Int((elapsed / max(barSeconds, 1)).rounded()))
+                let line1 = "\(sign)\(absDeltaText) (\(String(format: "%+.2f%%", pct)))"
+                let line2 = "\(bars) bars · \(formatElapsedDuration(elapsed))"
+                let pillText = clipped.resolve(
+                    Text(verbatim: "\(line1)\n\(line2)")
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .foregroundColor(.white)
+                )
+                let pillSize = pillText.measure(in: CGSize(width: 190, height: 40))
+                let pillW = pillSize.width + 12
+                let pillH = pillSize.height + 6
+                let pillX = min(max(box.midX - pillW / 2, 4), max(4, width - pillW - 4))
+                let preferredY = isUp ? box.minY - pillH - 6 : box.maxY + 6
+                let pillY: CGFloat
+                if preferredY < 4 {
+                    pillY = min(height - pillH - 4, box.maxY + 6)
+                } else if preferredY + pillH > height - 4 {
+                    pillY = max(4, box.minY - pillH - 6)
+                } else {
+                    pillY = preferredY
+                }
+                let pillRect = CGRect(x: pillX, y: pillY, width: pillW, height: pillH)
+                clipped.fill(Path(roundedRect: pillRect, cornerRadius: 6), with: .color(tint.opacity(0.92)))
+                clipped.stroke(Path(roundedRect: pillRect, cornerRadius: 6), with: .color(Color.white.opacity(0.35)), lineWidth: 0.75)
+                clipped.draw(pillText, at: CGPoint(x: pillRect.midX, y: pillRect.midY), anchor: .center)
             case .brush:
                 let anchors = drawing.points ?? [a, b]
                 let pts = anchors.map { CGPoint(x: x($0.time), y: y($0.price)) }
@@ -3215,6 +3715,15 @@ struct CandleChartCanvas: View {
                 with: .color(.cyan.opacity(0.85)),
                 style: StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round)
             )
+        }
+        // First anchor visual preview marker while awaiting the second tap.
+        if let firstAnchor {
+            let pt = CGPoint(x: x(firstAnchor.time), y: y(firstAnchor.price))
+            let ring = Path(ellipseIn: CGRect(x: pt.x - 6, y: pt.y - 6, width: 12, height: 12))
+            let dot = Path(ellipseIn: CGRect(x: pt.x - 3.5, y: pt.y - 3.5, width: 7, height: 7))
+            clipped.fill(ring, with: .color(Color.accentColor.opacity(0.28)))
+            clipped.fill(dot, with: .color(Color.accentColor))
+            clipped.stroke(dot, with: .color(.white), lineWidth: 1.2)
         }
     }
 
@@ -3527,7 +4036,7 @@ struct LiveChartPanel: View {
                         position: position, analysis: analysis,
                         serverHeader: customServerHeader ?? (usesServerStyle ? signal : nil).map {
                             ServerTradeChartHeader(ticker: $0.ticker, timeframe: $0.tfLabel, priceReference: $0.priceFormatted,
-                                                   label: $0.label, direction: $0.direction, analysis: analysis)
+                                                   label: $0.strategyDisplayTitle, direction: $0.direction, analysis: analysis)
                         },
                         initialVisibleBars: comparisonVisibleBars,
                         synchronizedVisibleBars: synchronizedVisibleBars,
@@ -3924,6 +4433,7 @@ nonisolated enum ChartSymbolCatalog {
     ]
 
     static let iranStockSymbols: [ChartSymbolEntry] = [
+        // Existing top 10
         ChartSymbolEntry(id: "فولاد", ticker: "فولاد", name: "Mobarakeh Steel", faName: "فولاد مبارکه اصفهان", category: .iranStocks),
         ChartSymbolEntry(id: "فملی", ticker: "فملی", name: "National Copper", faName: "ملی صنایع مس ایران", category: .iranStocks),
         ChartSymbolEntry(id: "شستا", ticker: "شستا", name: "Shasta", faName: "سرمایه‌گذاری تأمین اجتماعی", category: .iranStocks),
@@ -3933,7 +4443,54 @@ nonisolated enum ChartSymbolCatalog {
         ChartSymbolEntry(id: "وبملت", ticker: "وبملت", name: "Bank Mellat", faName: "بانک ملت", category: .iranStocks),
         ChartSymbolEntry(id: "وتجارت", ticker: "وتجارت", name: "Bank Tejarat", faName: "بانک تجارت", category: .iranStocks),
         ChartSymbolEntry(id: "خودرو", ticker: "خودرو", name: "Iran Khodro", faName: "ایران خودرو", category: .iranStocks),
-        ChartSymbolEntry(id: "خساپا", ticker: "خساپا", name: "SAIPA", faName: "سایپا", category: .iranStocks)
+        ChartSymbolEntry(id: "خساپا", ticker: "خساپا", name: "SAIPA", faName: "سایپا", category: .iranStocks),
+        // Metals & Mining
+        ChartSymbolEntry(id: "کگل", ticker: "کگل", name: "Golgohar Mining", faName: "معدنی و صنعتی گل‌گهر", category: .iranStocks),
+        ChartSymbolEntry(id: "کچاد", ticker: "کچاد", name: "Chadormalu Mining", faName: "معدنی و صنعتی چادرملو", category: .iranStocks),
+        ChartSymbolEntry(id: "فخوز", ticker: "فخوز", name: "Khuzestan Steel", faName: "فولاد خوزستان", category: .iranStocks),
+        ChartSymbolEntry(id: "ذوب", ticker: "ذوب", name: "Esfahan Steel", faName: "ذوب‌آهن اصفهان", category: .iranStocks),
+        ChartSymbolEntry(id: "کاوه", ticker: "کاوه", name: "Kaveh South Steel", faName: "فولاد کاوه جنوب کیش", category: .iranStocks),
+        ChartSymbolEntry(id: "فخاس", ticker: "فخاس", name: "Khorasan Steel", faName: "فولاد خراسان", category: .iranStocks),
+        ChartSymbolEntry(id: "کگهر", ticker: "کگهر", name: "Gohar Zamin Iron Ore", faName: "سنگ‌آهن گهرزمین", category: .iranStocks),
+        ChartSymbolEntry(id: "ارفع", ticker: "ارفع", name: "Arfa Iron & Steel", faName: "آهن و فولاد ارفع", category: .iranStocks),
+        // Oil Refining & Lubricants
+        ChartSymbolEntry(id: "شتران", ticker: "شتران", name: "Tehran Oil Refining", faName: "پالایش نفت تهران", category: .iranStocks),
+        ChartSymbolEntry(id: "شبریز", ticker: "شبریز", name: "Tabriz Oil Refining", faName: "پالایش نفت تبریز", category: .iranStocks),
+        ChartSymbolEntry(id: "شراز", ticker: "شراز", name: "Shiraz Oil Refining", faName: "پالایش نفت شیراز", category: .iranStocks),
+        ChartSymbolEntry(id: "شبهرن", ticker: "شبهرن", name: "Behran Oil", faName: "نفت بهران", category: .iranStocks),
+        // Petrochemicals
+        ChartSymbolEntry(id: "نوری", ticker: "نوری", name: "Nouri Petrochemical", faName: "پتروشیمی نوری", category: .iranStocks),
+        ChartSymbolEntry(id: "شپدیس", ticker: "شپدیس", name: "Pardis Petrochemical", faName: "پتروشیمی پردیس", category: .iranStocks),
+        ChartSymbolEntry(id: "زاگرس", ticker: "زاگرس", name: "Zagros Petrochemical", faName: "پتروشیمی زاگرس", category: .iranStocks),
+        ChartSymbolEntry(id: "پارس", ticker: "پارس", name: "Pars Petrochemical", faName: "پتروشیمی پارس", category: .iranStocks),
+        ChartSymbolEntry(id: "آریا", ticker: "آریا", name: "Arya Sasol Polymer", faName: "پلیمر آریا ساسول", category: .iranStocks),
+        ChartSymbolEntry(id: "بوعلی", ticker: "بوعلی", name: "Bu-Ali Sina Petrochemical", faName: "پتروشیمی بوعلی سینا", category: .iranStocks),
+        ChartSymbolEntry(id: "جم", ticker: "جم", name: "Jam Petrochemical", faName: "پتروشیمی جم", category: .iranStocks),
+        ChartSymbolEntry(id: "شگویا", ticker: "شگویا", name: "Shahid Tondgooyan Petro", faName: "پتروشیمی شهید تندگویان", category: .iranStocks),
+        ChartSymbolEntry(id: "مارون", ticker: "مارون", name: "Marun Petrochemical", faName: "پتروشیمی مارون", category: .iranStocks),
+        ChartSymbolEntry(id: "کرماشا", ticker: "کرماشا", name: "Kermanshah Petrochemical", faName: "پتروشیمی کرمانشاه", category: .iranStocks),
+        // Banks & Major Holdings
+        ChartSymbolEntry(id: "وبصادر", ticker: "وبصادر", name: "Bank Saderat Iran", faName: "بانک صادرات ایران", category: .iranStocks),
+        ChartSymbolEntry(id: "وپاسار", ticker: "وپاسار", name: "Bank Pasargad", faName: "بانک پاسارگاد", category: .iranStocks),
+        ChartSymbolEntry(id: "وکار", ticker: "وکار", name: "Karafarin Bank", faName: "بانک کارآفرین", category: .iranStocks),
+        ChartSymbolEntry(id: "وسینا", ticker: "وسینا", name: "Sina Bank", faName: "بانک سینا", category: .iranStocks),
+        ChartSymbolEntry(id: "وغدیر", ticker: "وغدیر", name: "Ghadir Investment", faName: "سرمایه‌گذاری غدیر", category: .iranStocks),
+        ChartSymbolEntry(id: "تاپیکو", ticker: "تاپیکو", name: "Tapico Holding", faName: "سرمایه‌گذاری نفت و گاز تأمین", category: .iranStocks),
+        ChartSymbolEntry(id: "ومعادن", ticker: "ومعادن", name: "Metals & Mining Inv", faName: "سرمایه‌گذاری توسعه معادن و فلزات", category: .iranStocks),
+        ChartSymbolEntry(id: "ومپنا", ticker: "ومپنا", name: "MAPNA Investment", faName: "سرمایه‌گذاری مپنا", category: .iranStocks),
+        // Auto, Telecom, Industrial, Cement, Pharma
+        ChartSymbolEntry(id: "خگستر", ticker: "خگستر", name: "IKCO Investment", faName: "گسترش سرمایه‌گذاری ایران خودرو", category: .iranStocks),
+        ChartSymbolEntry(id: "رمپنا", ticker: "رمپنا", name: "MAPNA Group", faName: "گروه مپنا", category: .iranStocks),
+        ChartSymbolEntry(id: "اخابر", ticker: "اخابر", name: "TCI Telecom", faName: "مخابرات ایران", category: .iranStocks),
+        ChartSymbolEntry(id: "همراه", ticker: "همراه", name: "MCI Mobile", faName: "ارتباطات سیار ایران", category: .iranStocks),
+        ChartSymbolEntry(id: "تایرا", ticker: "تایرا", name: "Iran Tractor Mfg", faName: "تراکتورسازی ایران", category: .iranStocks),
+        ChartSymbolEntry(id: "سفارس", ticker: "سفارس", name: "Fars & Khuzestan Cement", faName: "سیمان فارس و خوزستان", category: .iranStocks),
+        ChartSymbolEntry(id: "برکت", ticker: "برکت", name: "Barkat Pharmaceutical", faName: "گروه دارویی برکت", category: .iranStocks),
+        // Liquid Gold & Leveraged ETFs
+        ChartSymbolEntry(id: "عیار", ticker: "عیار", name: "Ayar Gold ETF", faName: "صندوق طلای عیار مفید", category: .iranStocks),
+        ChartSymbolEntry(id: "طلا", ticker: "طلا", name: "Lotus Gold ETF", faName: "صندوق طلای لوتوس", category: .iranStocks),
+        ChartSymbolEntry(id: "اهرم", ticker: "اهرم", name: "Ahrom Leveraged ETF", faName: "صندوق اهرمی کاریزما", category: .iranStocks),
+        ChartSymbolEntry(id: "شتاب", ticker: "شتاب", name: "Shetab Leveraged ETF", faName: "صندوق اهرمی شتاب آگاه", category: .iranStocks)
     ]
 
     static let cryptoAllSymbols: [ChartSymbolEntry] = cryptoUSDTSymbols + indexSymbols + cryptoBTCSymbols
@@ -4550,7 +5107,7 @@ private struct NativeChartsView: View {
 
     private var marketCategoryPickerBinding: Binding<ChartMarketCategory> {
         Binding(
-            get: { selectedCategory },
+            get: { selectedCategory == .all ? .crypto : selectedCategory },
             set: { newCategory in
                 guard newCategory != selectedCategory else { return }
                 selectedCategory = newCategory
@@ -4701,7 +5258,7 @@ private struct NativeChartsView: View {
 
             // Always-Visible 3-Tab Category Picker (Zero Horizontal Scroll) + Collapsible Quick Symbol Strip
             Picker("بازار", selection: marketCategoryPickerBinding) {
-                ForEach(ChartMarketCategory.allCases) { category in
+                ForEach(ChartMarketCategory.allCases.filter { $0 != .all }) { category in
                     Text(category.title).tag(category)
                 }
             }
@@ -4875,26 +5432,13 @@ private struct NativeChartsView: View {
             .background((signal.isBuy ? Color.green : Color.red).opacity(0.15), in: Capsule())
             .foregroundStyle(signal.isBuy ? .green : .red)
 
-            if let classification = signal.strategy {
-                let strategyText = classification.family == "BOS" ? "OTE BOS" :
-                    classification.family == "CHoCH" ? "OTE CHoCH" :
-                    (classification.nameFa ?? classification.name)
-                Text(strategyText)
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(Color.accentColor.opacity(0.12), in: Capsule())
-                    .foregroundStyle(Color.accentColor)
-                    .environment(\.layoutDirection, .leftToRight)
-            } else {
-                Text(signal.label)
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(Color.accentColor.opacity(0.12), in: Capsule())
-                    .foregroundStyle(Color.accentColor)
-                    .environment(\.layoutDirection, .leftToRight)
-            }
+            Text(signal.strategyDisplayTitle)
+                .font(.system(size: 10.5, weight: .semibold))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(Color.accentColor.opacity(0.12), in: Capsule())
+                .foregroundStyle(Color.accentColor)
+                .environment(\.layoutDirection, .leftToRight)
 
             Spacer(minLength: 4)
 

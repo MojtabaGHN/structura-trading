@@ -254,9 +254,11 @@ struct JournalStatistics: Equatable {
         let worstSymbolLabel = (worstSymbol.flatMap { $0.value < 0 ? "\($0.key) \($0.value.formatted(oneDecimalStyle))R" : nil })
 
         let bosWinRate = bosCount > 0 ? Int((Double(bosWins) / Double(bosCount) * 100).rounded()) : 0
-        let bosValueText = "\(bosWinRate)٪ | \(bosNetR >= 0 ? "+" : "")\(bosNetR.formatted(oneDecimalStyle))R"
+        let bosNetText = "\u{2066}\(bosNetR >= 0 ? "+" : "")\(bosNetR.formatted(oneDecimalStyle))R\u{2069}"
+        let bosValueText = "برد \(bosWinRate)٪ · \(bosNetText)"
         let chochWinRate = chochCount > 0 ? Int((Double(chochWins) / Double(chochCount) * 100).rounded()) : 0
-        let chochValueText = "\(chochWinRate)٪ | \(chochNetR >= 0 ? "+" : "")\(chochNetR.formatted(oneDecimalStyle))R"
+        let chochNetText = "\u{2066}\(chochNetR >= 0 ? "+" : "")\(chochNetR.formatted(oneDecimalStyle))R\u{2069}"
+        let chochValueText = "برد \(chochWinRate)٪ · \(chochNetText)"
 
         return JournalStatistics(
             totalCount: trades.count,
@@ -1396,10 +1398,10 @@ struct TradesJournalView: View {
                         metricPill("ضعیف‌ترین نماد", value: worstLabel, tint: ChartPalette.down)
                     }
                     if stats.bosCount > 0 {
-                        metricPill("BOS · \(stats.bosCount) معامله", value: stats.bosValueText, tint: stats.bosNetR >= 0 ? ChartPalette.up : ChartPalette.down)
+                        metricPill("BOS · \(stats.bosCount) معامله", value: stats.bosValueText, tint: stats.bosNetR >= 0 ? ChartPalette.up : ChartPalette.down, isRTLValue: true)
                     }
                     if stats.chochCount > 0 {
-                        metricPill("CHoCH · \(stats.chochCount) معامله", value: stats.chochValueText, tint: stats.chochNetR >= 0 ? ChartPalette.up : ChartPalette.down)
+                        metricPill("CHoCH · \(stats.chochCount) معامله", value: stats.chochValueText, tint: stats.chochNetR >= 0 ? ChartPalette.up : ChartPalette.down, isRTLValue: true)
                     }
                 }
             }
@@ -1430,50 +1432,164 @@ struct TradesJournalView: View {
     }
 
     private func equityCurveCard(points: [Double], totalR: Double) -> some View {
-        let lineColor = totalR >= 0 ? ChartPalette.up : ChartPalette.down
-        let minV = min(points.min() ?? 0, 0)
-        let maxV = max(points.max() ?? 0, 0)
+        let lineColor: Color = totalR > 0 ? ChartPalette.up : (totalR < 0 ? ChartPalette.down : .blue)
+        let rawMin = min(points.min() ?? 0, 0)
+        let rawMax = max(points.max() ?? 0, 0)
+        let padding = max((rawMax - rawMin) * 0.18, 0.35)
+        let minV = rawMin - padding
+        let maxV = rawMax + padding
         let span = max(maxV - minV, 0.001)
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text("منحنی رشد سرمایه (R تجمعی)")
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(.secondary)
-                Spacer()
+        let formatR: (Double) -> String = { val in
+            if abs(val) < 0.005 { return "0R" }
+            let sign = val > 0 ? "+" : ""
+            return "\(sign)\(val.formatted(.number.precision(.fractionLength(0...1))))R"
+        }
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("منحنی سود و زیان تجمعی (بر حسب R)")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    Text("شروع از 0R · بالا = سود (+R)، پایین = ضرر (-R)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 6)
                 Text("\(points.count - 1) معامله بسته")
-                    .font(.caption2.monospacedDigit())
+                    .font(.caption2.weight(.medium).monospacedDigit())
                     .foregroundStyle(.secondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(Color(.tertiarySystemGroupedBackground), in: Capsule())
             }
-            GeometryReader { geo in
-                let w = geo.size.width
-                let h = geo.size.height
-                let zeroY = h - CGFloat((0 - minV) / span) * h
-                let stepX = points.count > 1 ? w / CGFloat(points.count - 1) : w
-                let curvePath = Path { path in
-                    for (i, val) in points.enumerated() {
-                        let x = CGFloat(i) * stepX
-                        let y = h - CGFloat((val - minV) / span) * h
-                        if i == 0 { path.move(to: CGPoint(x: x, y: y)) }
-                        else { path.addLine(to: CGPoint(x: x, y: y)) }
+
+            HStack(alignment: .center, spacing: 6) {
+                // Y-axis reference labels
+                VStack(alignment: .trailing, spacing: 0) {
+                    Text(formatR(rawMax))
+                        .foregroundStyle(rawMax > 0 ? ChartPalette.up : .secondary)
+                    Spacer()
+                    Text("0R")
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text(formatR(rawMin))
+                        .foregroundStyle(rawMin < 0 ? ChartPalette.down : .secondary)
+                }
+                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                .frame(width: 38, height: 92)
+                .environment(\.layoutDirection, .leftToRight)
+
+                GeometryReader { geo in
+                    let w = geo.size.width
+                    let h = geo.size.height
+                    let yFor: (Double) -> CGFloat = { val in
+                        h - CGFloat((val - minV) / span) * h
+                    }
+                    let zeroY = yFor(0)
+                    let topY = yFor(rawMax)
+                    let bottomY = yFor(rawMin)
+                    let stepX = points.count > 1 ? w / CGFloat(points.count - 1) : w
+                    let coords: [CGPoint] = points.enumerated().map { i, val in
+                        CGPoint(x: CGFloat(i) * stepX, y: yFor(val))
+                    }
+                    let curvePath = Path { path in
+                        for (i, pt) in coords.enumerated() {
+                            if i == 0 { path.move(to: pt) }
+                            else { path.addLine(to: pt) }
+                        }
+                    }
+                    let fillPath = Path { path in
+                        guard let first = coords.first, let last = coords.last else { return }
+                        path.addPath(curvePath)
+                        path.addLine(to: CGPoint(x: last.x, y: zeroY))
+                        path.addLine(to: CGPoint(x: first.x, y: zeroY))
+                        path.closeSubpath()
+                    }
+                    ZStack {
+                        // Subtle top/bottom reference gridlines
+                        Path { p in
+                            if abs(topY - zeroY) > 6 {
+                                p.move(to: CGPoint(x: 0, y: topY))
+                                p.addLine(to: CGPoint(x: w, y: topY))
+                            }
+                            if abs(bottomY - zeroY) > 6 {
+                                p.move(to: CGPoint(x: 0, y: bottomY))
+                                p.addLine(to: CGPoint(x: w, y: bottomY))
+                            }
+                        }
+                        .stroke(Color.secondary.opacity(0.16), lineWidth: 0.7)
+
+                        // Clear 0R baseline
+                        Path { p in
+                            p.move(to: CGPoint(x: 0, y: zeroY))
+                            p.addLine(to: CGPoint(x: w, y: zeroY))
+                        }
+                        .stroke(Color.secondary.opacity(0.55), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+
+                        // Area fill
+                        fillPath.fill(
+                            LinearGradient(
+                                colors: [lineColor.opacity(0.20), lineColor.opacity(0.02)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+
+                        // Cumulative curve
+                        curvePath.stroke(
+                            lineColor,
+                            style: StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round)
+                        )
+
+                        // Trade points + readable value tags when few trades
+                        ForEach(Array(points.enumerated()), id: \.offset) { idx, val in
+                            let pt = coords[idx]
+                            let isStart = idx == 0
+                            let prev = isStart ? 0.0 : points[idx - 1]
+                            let dotColor: Color = isStart ? .secondary : (val >= prev ? ChartPalette.up : ChartPalette.down)
+                            Circle()
+                                .fill(dotColor)
+                                .frame(width: isStart ? 6 : 8, height: isStart ? 6 : 8)
+                                .overlay(Circle().stroke(Color(.secondarySystemGroupedBackground), lineWidth: 1.5))
+                                .position(pt)
+
+                            if points.count <= 10 {
+                                let delta = val - prev
+                                let labelText = isStart ? "شروع" : formatR(val)
+                                let tagY: CGFloat = isStart
+                                    ? max(9, min(h - 9, pt.y - 12))
+                                    : (delta >= 0 ? max(9, pt.y - 12) : min(h - 9, pt.y + 12))
+                                let tagX = min(max(pt.x, 16), max(16, w - 16))
+                                Text(labelText)
+                                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(isStart ? Color.secondary : dotColor)
+                                    .padding(.horizontal, 3)
+                                    .padding(.vertical, 1)
+                                    .background(Color(.secondarySystemGroupedBackground).opacity(0.88), in: Capsule())
+                                    .position(x: tagX, y: tagY)
+                            }
+                        }
                     }
                 }
-                let fillPath = Path { path in
-                    path.addPath(curvePath)
-                    path.addLine(to: CGPoint(x: w, y: zeroY))
-                    path.addLine(to: CGPoint(x: 0, y: zeroY))
-                    path.closeSubpath()
-                }
-                ZStack {
-                    Path { p in
-                        p.move(to: CGPoint(x: 0, y: zeroY))
-                        p.addLine(to: CGPoint(x: w, y: zeroY))
-                    }
-                    .stroke(Color.secondary.opacity(0.35), style: StrokeStyle(lineWidth: 0.8, dash: [3, 3]))
-                    fillPath.fill(LinearGradient(colors: [lineColor.opacity(0.22), lineColor.opacity(0.02)], startPoint: .top, endPoint: .bottom))
-                    curvePath.stroke(lineColor, style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
-                }
+                .frame(height: 92)
             }
-            .frame(height: 62)
+            .environment(\.layoutDirection, .leftToRight)
+
+            // X-axis caption aligned left-to-right with the curve
+            HStack {
+                Text("شروع (0R)")
+                Spacer()
+                if points.count > 2 {
+                    Text("ترتیب بسته‌شدن معاملات →")
+                        .foregroundStyle(.tertiary)
+                    Spacer()
+                }
+                Text("معامله \(points.count - 1)")
+            }
+            .font(.system(size: 9.5))
+            .foregroundStyle(.secondary)
+            .padding(.leading, 44)
             .environment(\.layoutDirection, .leftToRight)
         }
         .padding(12)
@@ -1500,7 +1616,7 @@ struct TradesJournalView: View {
         .buttonStyle(.plain)
     }
 
-    private func metricPill(_ title: String, value: String, tint: Color) -> some View {
+    private func metricPill(_ title: String, value: String, tint: Color, isRTLValue: Bool = false) -> some View {
         HStack(spacing: 6) {
             Text(title)
                 .font(.caption2)
@@ -1512,7 +1628,7 @@ struct TradesJournalView: View {
                 .foregroundStyle(tint)
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
-                .environment(\.layoutDirection, .leftToRight)
+                .environment(\.layoutDirection, isRTLValue ? .rightToLeft : .leftToRight)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)

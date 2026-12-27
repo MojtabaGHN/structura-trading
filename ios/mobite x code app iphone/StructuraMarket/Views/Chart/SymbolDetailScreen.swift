@@ -1,4 +1,52 @@
 import SwiftUI
+import UIKit
+
+// MARK: - Native Interactive Pop Gesture Enabler (safe with hidden nav bar)
+
+private struct InteractivePopGestureEnabler: UIViewControllerRepresentable {
+    var isEnabled: Bool
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIViewController(context: Context) -> Controller {
+        let vc = Controller()
+        vc.coordinator = context.coordinator
+        vc.gestureEnabled = isEnabled
+        return vc
+    }
+
+    func updateUIViewController(_ uiViewController: Controller, context: Context) {
+        uiViewController.gestureEnabled = isEnabled
+        uiViewController.applyPopGesture()
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        weak var navigationController: UINavigationController?
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard let nav = navigationController else { return false }
+            return nav.viewControllers.count > 1
+        }
+    }
+
+    final class Controller: UIViewController {
+        weak var coordinator: Coordinator?
+        var gestureEnabled: Bool = true
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            applyPopGesture()
+        }
+
+        func applyPopGesture() {
+            guard let nav = navigationController,
+                  let pop = nav.interactivePopGestureRecognizer else { return }
+            coordinator?.navigationController = nav
+            pop.delegate = coordinator
+            pop.isEnabled = gestureEnabled && nav.viewControllers.count > 1
+        }
+    }
+}
 
 // MARK: - Symbol Detail & Chart Screen
 
@@ -110,42 +158,13 @@ struct MarketSymbolDetailScreen: View {
             .scrollDisabled(isChartInteracting)
         }
         .background(MarketTheme.canvas)
+        .background(InteractivePopGestureEnabler(isEnabled: !isChartInteracting))
         .sensoryFeedback(.selection, trigger: vm.range)
         .environment(\.layoutDirection, .rightToLeft)
         .navigationBarBackButtonHidden(true)
         .toolbar(.hidden, for: .navigationBar)
         .onAppear { vm.onAppear() }
         .onDisappear { vm.onDisappear() }
-        .overlay(alignment: .leading) {
-            Color.clear
-                .frame(width: 22)
-                .contentShape(Rectangle())
-                .gesture(
-                    DragGesture(minimumDistance: 16)
-                        .onEnded { value in
-                            guard !isChartInteracting else { return }
-                            if abs(value.translation.width) > 55,
-                               abs(value.translation.width) > abs(value.translation.height) * 1.2 {
-                                dismiss()
-                            }
-                        }
-                )
-        }
-        .overlay(alignment: .trailing) {
-            Color.clear
-                .frame(width: 22)
-                .contentShape(Rectangle())
-                .gesture(
-                    DragGesture(minimumDistance: 16)
-                        .onEnded { value in
-                            guard !isChartInteracting else { return }
-                            if abs(value.translation.width) > 55,
-                               abs(value.translation.width) > abs(value.translation.height) * 1.2 {
-                                dismiss()
-                            }
-                        }
-                )
-        }
         .fullScreenCover(isPresented: $isFullscreen) {
             MarketFullscreenChartScreen(symbol: vm.symbol, range: vm.range, chart: vm.chart, onRetry: { vm.retry() })
         }
@@ -246,6 +265,15 @@ struct MarketSymbolDetailScreen: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
+        .contentShape(Rectangle())
+        .gesture(
+            DragGesture(minimumDistance: 18)
+                .onEnded { value in
+                    guard value.translation.height > 44,
+                          abs(value.translation.height) > abs(value.translation.width) * 1.25 else { return }
+                    dismiss()
+                }
+        )
     }
 
     // MARK: Timeframes

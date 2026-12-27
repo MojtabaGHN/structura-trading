@@ -275,6 +275,7 @@ nonisolated struct AnalysisCallouts: Codable {
 }
 nonisolated struct AnalysisCallout: Codable {
     let label: String
+    var value: Double? = nil
     let startTime: Double
     let endTime: Double
     let startPrice: Double
@@ -1090,16 +1091,77 @@ nonisolated func drawSignalAnalysis(_ context: inout GraphicsContext, geometry: 
         }
     }
 
-    // Impulse / pullback power callouts: shown on full server charts; hidden on compact mobile charts to reduce clutter.
-    if serverStyle {
-        for callout in [geometry.powerCallouts?.impulse, geometry.powerCallouts?.pullback].compactMap({ $0 }) {
-            guard let start = x(callout.startTime), let end = x(callout.endTime) else { continue }
-            let border = analysisColor(callout.borderHex, fallback: .secondary)
-            drawPill(&clipped, callout.label,
-                     at: CGPoint(x: (start + end) / 2, y: (priceY(callout.startPrice) + priceY(callout.endPrice)) / 2),
-                     textColor: analysisColor(callout.textHex, fallback: .primary),
-                     fill: analysisColor(callout.bgHex, fallback: pillFill), border: border,
-                     size: pillSize, compact: compact, within: plot, avoiding: &occupiedLabels)
+    // Impulse / pullback power numbers: always shown as clean, frameless bold text (no box/border)
+    // with a subtle light halo so both impulse and pullback values stay readable from any angle.
+    func drawFramelessPowerNumber(
+        _ text: String,
+        at point: CGPoint,
+        color: Color,
+        fontSize: CGFloat
+    ) {
+        let font = ServerChartFonts.mono(fontSize, bold: true)
+        let haloResolved = clipped.resolve(Text(verbatim: text).font(font).foregroundColor(ChartPalette.background))
+        let fgResolved = clipped.resolve(Text(verbatim: text).font(font).foregroundColor(color))
+        let measured = fgResolved.measure(in: CGSize(width: 120, height: 32))
+        let clampedX = min(max(point.x, plot.minX + measured.width / 2 + 4), plot.maxX - measured.width / 2 - 4)
+        let clampedY = min(max(point.y, plot.minY + measured.height / 2 + 3), plot.maxY - measured.height / 2 - 3)
+        let target = CGPoint(x: clampedX, y: clampedY)
+        let rect = CGRect(x: clampedX - measured.width / 2 - 2, y: clampedY - measured.height / 2 - 1, width: measured.width + 4, height: measured.height + 2)
+        // Skip only if directly on top of a higher-priority pill (never hide unnecessarily when shifted slightly).
+        var drawPoint = target
+        var drawRect = rect
+        if occupiedLabels.contains(where: { $0.intersects(drawRect) }) {
+            for dy in [CGFloat(-16), CGFloat(16), CGFloat(-28), CGFloat(28)] {
+                let candidateY = min(max(clampedY + dy, plot.minY + measured.height / 2 + 3), plot.maxY - measured.height / 2 - 3)
+                let candidateRect = CGRect(x: clampedX - measured.width / 2 - 2, y: candidateY - measured.height / 2 - 1, width: measured.width + 4, height: measured.height + 2)
+                if !occupiedLabels.contains(where: { $0.intersects(candidateRect) }) {
+                    drawPoint = CGPoint(x: clampedX, y: candidateY)
+                    drawRect = candidateRect
+                    break
+                }
+            }
+        }
+        occupiedLabels.append(drawRect)
+        let haloOffset: CGFloat = serverStyle ? 1.5 : 1.1
+        for dx in [-haloOffset, 0, haloOffset] {
+            for dy in [-haloOffset, 0, haloOffset] where dx != 0 || dy != 0 {
+                clipped.draw(haloResolved, at: CGPoint(x: drawPoint.x + dx, y: drawPoint.y + dy), anchor: .center)
+            }
+        }
+        clipped.draw(fgResolved, at: drawPoint, anchor: .center)
+    }
+
+    let powerFontSize: CGFloat = serverStyle ? 15.0 : 12.0
+    let calloutEntries: [(callout: AnalysisCallout?, fallbackLeg: AnalysisLeg?, defaultColor: Color)] = [
+        (geometry.powerCallouts?.impulse,
+         geometry.waveLegs?.first(where: { $0.isSignalImpulse == true }),
+         Color(red: 0.02, green: 0.59, blue: 0.41)),
+        (geometry.powerCallouts?.pullback,
+         geometry.waveLegs?.first(where: { $0.isSignalPullback == true }),
+         Color(red: 0.86, green: 0.34, blue: 0.05))
+    ]
+    for entry in calloutEntries {
+        if let callout = entry.callout {
+            let startX = x(callout.startTime) ?? plot.minX
+            let endX = x(callout.endTime) ?? plot.maxX
+            let midX = (startX + endX) / 2
+            let midY = (priceY(callout.startPrice) + priceY(callout.endPrice)) / 2
+            let text: String = {
+                if let val = callout.value, val.isFinite {
+                    return String(format: "%.1f", val)
+                }
+                let digits = callout.label.replacingOccurrences(of: "IMP ", with: "").replacingOccurrences(of: "PB ", with: "")
+                return digits.trimmingCharacters(in: .whitespacesAndNewlines)
+            }()
+            let color = analysisColor(callout.textHex ?? callout.borderHex, fallback: entry.defaultColor)
+            drawFramelessPowerNumber(text, at: CGPoint(x: midX, y: midY), color: color, fontSize: powerFontSize)
+        } else if let leg = entry.fallbackLeg, let power = leg.power, power.isFinite {
+            let startX = x(leg.startTime) ?? plot.minX
+            let endX = x(leg.endTime) ?? plot.maxX
+            let midX = (startX + endX) / 2
+            let midY = (priceY(leg.startPrice) + priceY(leg.endPrice)) / 2
+            let color = analysisColor(leg.colorHex, fallback: entry.defaultColor)
+            drawFramelessPowerNumber(String(format: "%.1f", power), at: CGPoint(x: midX, y: midY), color: color, fontSize: powerFontSize)
         }
     }
 
