@@ -168,7 +168,7 @@ function setBoundedMapEntry<K, V>(map: Map<K, V>, key: K, value: V, maxEntries: 
 }
 
 // In-memory cache: keep historical archive and refresh live tail every 60s
-const MAX_KLINE_CACHE_ENTRIES = 250;
+const MAX_KLINE_CACHE_ENTRIES = 450;
 const klineCache = new Map<string, { fetchedAt: number; source: string; candles: CandleRecord[] }>();
 function setKlineCache(key: string, entry: { fetchedAt: number; source: string; candles: CandleRecord[] }): void {
   setBoundedMapEntry(klineCache, key, entry, MAX_KLINE_CACHE_ENTRIES);
@@ -2263,7 +2263,7 @@ const TELEGRAM_CHAT_ID_RE = /^(-?\d{5,20}|@[A-Za-z0-9_]{5,32})$/;
 const SCANNER_CACHE_TTL_MS = 45_000;
 const SCAN_CONCURRENCY = 10;
 
-const MAX_SCANNER_CACHE_ENTRIES = 400;
+const MAX_SCANNER_CACHE_ENTRIES = 800;
 const scannerCandleCache = new Map<string, { fetchedAt: number; candles: CandleRecord[] }>();
 const scannerCandleInFlight = new Map<string, Promise<CandleRecord[]>>();
 
@@ -3368,12 +3368,17 @@ async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
       const targetTimeframes =
         telegramState.timeframes.length > 0 ? telegramState.timeframes : ALL_SCAN_TIMEFRAMES;
 
-      const jobs: Array<{ symDef: SymbolDefinition; tf: TimeframeId }> = [];
+      const mainJobs: Array<{ symDef: SymbolDefinition; tf: TimeframeId }> = [];
+      const iranJobs: Array<{ symDef: SymbolDefinition; tf: TimeframeId }> = [];
       for (const tf of targetTimeframes) {
         for (const symDef of targetSymbols) {
-          if (symDef.category === 'iran_stocks' && tf !== '1d') continue;
+          if (symDef.category === 'iran_stocks') {
+            if (tf !== '1d') continue;
+            iranJobs.push({ symDef, tf });
+            continue;
+          }
           if (symDef.supportedTimeframes && !symDef.supportedTimeframes.includes(tf)) continue;
-          jobs.push({ symDef, tf });
+          mainJobs.push({ symDef, tf });
         }
       }
 
@@ -3393,16 +3398,12 @@ async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
       const witnessPendingBySymTf = new Map<string, WitnessPendingOte[]>();
       const successfulPairsSet = new Set<string>();
       let scannedPairs = 0;
-      let cursor = 0;
 
-      const worker = async () => {
-        while (cursor < jobs.length) {
-          const idx = cursor++;
-          const { symDef, tf } = jobs[idx];
-          try {
-            const candles = await fetchScannerCandles(symDef, tf);
-            if (candles.length < 40) continue;
-            scannedPairs++;
+      const processJob = async (symDef: SymbolDefinition, tf: TimeframeId) => {
+        try {
+          const candles = await fetchScannerCandles(symDef, tf);
+          if (candles.length < 40) return;
+          scannedPairs++;
 
             const analysis = analyzeMarketStructure(candles, tf, telegramState.sensitivity);
             const symTfKey = `${symDef.id}:${tf}`;
@@ -3419,7 +3420,7 @@ async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
             }
             if (!analysis.oteZones.length) {
               successfulPairsSet.add(symTfKey);
-              continue;
+              return;
             }
 
             const latestIdx = candles.length - 1;
@@ -3564,13 +3565,35 @@ async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
               });
             }
             successfulPairsSet.add(symTfKey);
-          } catch {
-            // Skip transient upstream fetch failures for individual symbols
-          }
+        } catch {
+          // Skip transient upstream fetch failures for individual symbols
         }
       };
 
-      const workers = Array.from({ length: Math.min(SCAN_CONCURRENCY, Math.max(1, jobs.length)) }, () => worker());
+      let mainCursor = 0;
+      const mainWorker = async () => {
+        while (mainCursor < mainJobs.length) {
+          const idx = mainCursor++;
+          const { symDef, tf } = mainJobs[idx];
+          await processJob(symDef, tf);
+        }
+      };
+
+      // Dedicated serial lane for 1D Iran stocks via mofidQueueTail + 15-min cache
+      // so all 51 TSE/IFB symbols & ETFs run in parallel with crypto/forex without starving worker slots.
+      const iranSerialWorker = async () => {
+        for (const { symDef, tf } of iranJobs) {
+          await processJob(symDef, tf);
+        }
+      };
+
+      const workers = Array.from(
+        { length: Math.min(SCAN_CONCURRENCY, Math.max(1, mainJobs.length)) },
+        () => mainWorker()
+      );
+      if (iranJobs.length > 0) {
+        workers.push(iranSerialWorker());
+      }
       await Promise.all(workers);
       const successfulPairs = Array.from(successfulPairsSet).sort();
 
