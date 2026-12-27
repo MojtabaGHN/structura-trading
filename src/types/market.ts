@@ -176,6 +176,9 @@ export interface OteZone {
   fib786: number;
   comparison?: OtePowerComparison;
   flag?: OteFlagPattern;
+  hasOriginLiquiditySweep?: boolean;
+  originSweepPrice?: number;
+  originSweepTime?: number;
 }
 
 export interface StructureAnalysisResult {
@@ -376,6 +379,8 @@ export interface OteScanHit {
   confluence?: OtePairConfluence;
   strategy?: SignalStrategyInfo;
   signalReason?: SignalReasonInfo;
+  hasOriginLiquiditySweep?: boolean;
+  originSweepPrice?: number;
 }
 
 export interface TelegramScannerConfig {

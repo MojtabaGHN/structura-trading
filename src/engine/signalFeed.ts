@@ -84,6 +84,8 @@ export interface FeedSignalItem {
   scope: 'major' | 'sub';
   label: OteLabel;
   bosNumber?: number;
+  hasOriginLiquiditySweep?: boolean;
+  originSweepPrice?: number;
   strategy: SignalStrategyInfo;
   signalReason: SignalReasonInfo;
   direction: 'bullish' | 'bearish';
@@ -377,6 +379,8 @@ function computeSnapshotContentHash(
       stableZoneId: i.stableZoneId,
       orderIndex: i.orderIndex,
       bosNumber: i.bosNumber ?? null,
+      hasOriginLiquiditySweep: i.hasOriginLiquiditySweep === true,
+      originSweepPrice: i.originSweepPrice ?? null,
       price: i.price,
       retracementPct: i.retracementPct,
       touchLevel: i.touchLevel,
@@ -728,6 +732,14 @@ export class SignalFeedStore {
           ? hit.bosNumber
           : undefined;
 
+      const hasOriginLiq = hit.hasOriginLiquiditySweep === true;
+      const validOriginSweepPrice =
+        hasOriginLiq &&
+        typeof hit.originSweepPrice === 'number' &&
+        Number.isFinite(hit.originSweepPrice)
+          ? hit.originSweepPrice
+          : undefined;
+
       const strategy = hit.strategy ?? buildSignalStrategyInfo(hit.kind, hit.scope);
       const signalReason =
         hit.signalReason ??
@@ -741,6 +753,8 @@ export class SignalFeedStore {
           retracementPct: hit.retracementPct,
           comparison: hit.comparison ?? null,
           confluence: hit.confluence ?? null,
+          hasOriginLiquiditySweep: hasOriginLiq,
+          originSweepPrice: validOriginSweepPrice ?? null,
         });
 
       items.push({
@@ -762,6 +776,8 @@ export class SignalFeedStore {
         scope: hit.scope,
         label: hit.label,
         ...(validBosNumber !== undefined ? { bosNumber: validBosNumber } : {}),
+        ...(hasOriginLiq ? { hasOriginLiquiditySweep: true } : {}),
+        ...(validOriginSweepPrice !== undefined ? { originSweepPrice: validOriginSweepPrice } : {}),
         strategy,
         signalReason,
         direction: hit.direction,

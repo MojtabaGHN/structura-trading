@@ -43,7 +43,8 @@ export type SignalReasonCode =
   | 'ote_level_705'
   | 'ote_level_786'
   | 'impulse_gt_pullback'
-  | 'witness_strong_ote';
+  | 'witness_strong_ote'
+  | 'origin_liquidity_sweep';
 
 export interface SignalReasonVerifiedMetrics {
   triggerBreakType?: BreakType;
@@ -60,6 +61,8 @@ export interface SignalReasonVerifiedMetrics {
   score?: number;
   witnessTicker?: string;
   witnessStatus?: OtePairConfluence['status'];
+  hasOriginLiquiditySweep?: boolean;
+  originSweepPrice?: number;
 }
 
 export interface SignalReasonInfo {
@@ -88,6 +91,8 @@ export interface BuildSignalReasonInput {
   retracementPct?: number | null;
   comparison?: OtePowerComparison | null;
   confluence?: OtePairConfluence | null;
+  hasOriginLiquiditySweep?: boolean | null;
+  originSweepPrice?: number | null;
 }
 
 const CLASSIFICATION_REGISTRY: Record<SignalStrategyId, Readonly<SignalStrategyInfo>> = {
@@ -275,6 +280,16 @@ export function buildSignalReasonInfo(input: BuildSignalReasonInput): SignalReas
     } else {
       parts.push('تأیید گواه در OTE');
     }
+  }
+
+  // 5. Origin Liquidity Sweep — ONLY if explicitly verified at the impulse wave origin
+  if (input.hasOriginLiquiditySweep === true) {
+    codes.push('origin_liquidity_sweep');
+    verifiedMetrics.hasOriginLiquiditySweep = true;
+    if (typeof input.originSweepPrice === 'number' && Number.isFinite(input.originSweepPrice)) {
+      verifiedMetrics.originSweepPrice = input.originSweepPrice;
+    }
+    parts.push('تأیید جمع‌آوری نقدینگی (Liq) در مبدأ موج');
   }
 
   return {

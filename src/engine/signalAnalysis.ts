@@ -539,6 +539,10 @@ export interface AnalysisWaveAnchor {
   priceFormatted: string;
   kind: 'high' | 'low';
   badgeText: string | null;
+  hasLiquiditySweep?: boolean;
+  sweepPrice?: number;
+  sweepTime?: number;
+  liqBadgeText?: string | null;
 }
 
 export interface AnalysisOteLevel {
@@ -570,6 +574,9 @@ export interface AnalysisOteZoneGeometry {
   borderStyle: 'solid' | 'dashed';
   levels: AnalysisOteLevel[];
   colors: OteColorPalette;
+  hasOriginLiquiditySweep?: boolean;
+  originSweepPrice?: number;
+  originSweepTime?: number;
 }
 
 export interface AnalysisBreakLine {
@@ -778,6 +785,8 @@ export interface SignalAnalysisResponse {
     structureScope: 'major' | 'sub';
     label: OteLabel;
     bosNumber?: number;
+    hasOriginLiquiditySweep?: boolean;
+    originSweepPrice?: number;
     strategy?: SignalStrategyInfo;
     signalReason?: SignalReasonInfo;
     sensitivity: SensitivityMode;
@@ -1125,6 +1134,18 @@ export function buildChartAnalysisGeometry(params: {
         priceFormatted: formatPrice(zone.startPrice, symDef.id),
         kind: isBull ? 'low' : 'high',
         badgeText: `ORIGIN ${formatPrice(zone.startPrice, symDef.id)}`,
+        ...(zone.hasOriginLiquiditySweep === true
+          ? {
+              hasLiquiditySweep: true,
+              ...(typeof zone.originSweepPrice === 'number' && Number.isFinite(zone.originSweepPrice)
+                ? { sweepPrice: zone.originSweepPrice }
+                : {}),
+              ...(typeof zone.originSweepTime === 'number' && zone.originSweepTime > 0
+                ? { sweepTime: zone.originSweepTime }
+                : {}),
+              liqBadgeText: 'Liq',
+            }
+          : {}),
       },
       extreme: {
         time: extremeTime,
@@ -1168,6 +1189,17 @@ export function buildChartAnalysisGeometry(params: {
         borderStyle: zone.scope === 'sub' ? 'dashed' : 'solid',
         levels,
         colors: pal,
+        ...(zone.hasOriginLiquiditySweep === true
+          ? {
+              hasOriginLiquiditySweep: true,
+              ...(typeof zone.originSweepPrice === 'number' && Number.isFinite(zone.originSweepPrice)
+                ? { originSweepPrice: zone.originSweepPrice }
+                : {}),
+              ...(typeof zone.originSweepTime === 'number' && zone.originSweepTime > 0
+                ? { originSweepTime: zone.originSweepTime }
+                : {}),
+            }
+          : {}),
       };
     })(),
     triggerBreak: triggerBreakOverlay,

@@ -556,8 +556,8 @@ export function renderStructureOverlay(
 
       // Subtle hollow rings marking the exact wave start & end pivots for this OTE
       const anchorPts = [
-        { idx: oteZone.startIndex, price: oteZone.startPrice },
-        { idx: oteZone.endIndex, price: oteZone.endPrice },
+        { idx: oteZone.startIndex, price: oteZone.startPrice, isOrigin: true },
+        { idx: oteZone.endIndex, price: oteZone.endPrice, isOrigin: false },
       ];
       ctx.strokeStyle = pal.line;
       ctx.lineWidth = 1.25;
@@ -577,6 +577,33 @@ export function renderStructureOverlay(
           ctx.beginPath();
           ctx.arc(Number(ax), Number(ay), 3.1, 0, Math.PI * 2);
           ctx.stroke();
+
+          if (ap.isOrigin && oteZone.hasOriginLiquiditySweep === true) {
+            const liqText = 'Liq';
+            ctx.save();
+            ctx.setLineDash([]);
+            ctx.font = '700 8.5px "JetBrains Mono", ui-monospace, monospace';
+            const tw = ctx.measureText(liqText).width;
+            const bw = Math.ceil(tw + 8);
+            const bh = 13;
+            const isOriginLow = oteZone.direction === 'bullish';
+            const bx = Math.max(4, Math.min(width - bw - 4, Number(ax) + 6));
+            const by = isOriginLow
+              ? Math.min(height - bh - 4, Number(ay) + 3)
+              : Math.max(4, Number(ay) - bh - 3);
+            ctx.fillStyle = darkMode ? 'rgba(245, 158, 11, 0.22)' : 'rgba(254, 243, 199, 0.94)';
+            ctx.strokeStyle = darkMode ? '#F59E0B' : '#D97706';
+            ctx.lineWidth = 0.9;
+            ctx.beginPath();
+            ctx.roundRect(bx, by, bw, bh, 3);
+            ctx.fill();
+            ctx.stroke();
+            ctx.fillStyle = darkMode ? '#FCD34D' : '#92400E';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(liqText, bx + bw / 2, by + bh / 2 + 0.5);
+            ctx.restore();
+          }
         }
       }
       ctx.restore();

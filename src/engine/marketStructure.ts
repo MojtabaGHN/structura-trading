@@ -2184,14 +2184,12 @@ export function analyzeMarketStructure(
   };
 
   /**
-   * Detects whether an OTE zone (0.618 - 0.786) has ALREADY been blown through, tested & rejected,
-   * or chopped through on an earlier cycle (mitigated / exhausted):
-   *  1. Deep OTE Overshoot / Blow-Through: any candle after endIndex closes cleanly beyond 0.84 Fib
-   *     OR wicks beyond 0.886 Fib — the 0.618–0.786 OTE zone has been blown straight through (e.g. WIF 15m 97.2%).
-   *  2. Tested & Rejected Past 0.382 Fib: entered OTE (>= 0.618) and later closed back past 0.382 Fib
-   *     (>= 6 bars after touch extreme) — the one-shot OTE reaction already played out (e.g. FLOKI 30m).
-   *  3. Stale Multi-Cycle Re-Visit: entered OTE (>= 0.618), reacted clearly back past 0.50 Fib for >= 4 closes
-   *     (>= 8 bars after touch extreme), and only later returned to OTE on a stale 2nd/3rd chop cycle.
+   * Detects whether an OTE zone (0.618 - 0.786) has ALREADY been blown through or completed its target:
+   *  1. Deep OTE Body Blow-Through: any candle after endIndex closes its BODY cleanly beyond 0.886 Fib
+   *     — a wick-only sweep that stays inside the wave origin (1.0 Fib) and closes back inside/near OTE
+   *     does NOT invalidate the OTE zone.
+   *  2. Full Target Completion Past Wave Extreme (0.0 Fib): entered OTE (>= 0.618) and later broke
+   *     past the impulse extreme (`endPrice`) — the OTE move has already delivered its full target.
    */
   const hasOteBeenMitigated = (
     endIndex: number,
@@ -2201,25 +2199,20 @@ export function analyzeMarketStructure(
     direction: 'bullish' | 'bearish'
   ): boolean => {
     const span = startPrice - endPrice;
-    const fib382 = endPrice + span * 0.382;
-    const fib500 = endPrice + span * 0.5;
-    const fib840 = endPrice + span * 0.84;
     const fib886 = endPrice + span * 0.886;
 
     let firstTouchIdx = -1;
     let touchExtremeIdx = -1;
     let touchExtreme = direction === 'bullish' ? Infinity : -Infinity;
-    let closesPast50AfterTouch = 0;
-    let departedPast50 = false;
 
     for (let k = endIndex + 1; k < candles.length; k++) {
       const bar = candles[k];
 
-      // Rule 1: Deep OTE blow-through (body close past 0.84 Fib OR wick past 0.886 Fib)
+      // Rule 1: Deep OTE body blow-through (candle body close past 0.886 Fib; wicks inside origin stay valid)
       const blewThrough =
         direction === 'bullish'
-          ? bar.close < fib840 || bar.low < fib886
-          : bar.close > fib840 || bar.high > fib886;
+          ? bar.close < fib886
+          : bar.close > fib886;
       if (blewThrough) {
         return true;
       }
@@ -2237,37 +2230,16 @@ export function analyzeMarketStructure(
       if (direction === 'bullish' && bar.low < touchExtreme) {
         touchExtreme = bar.low;
         touchExtremeIdx = k;
-        closesPast50AfterTouch = 0;
       } else if (direction === 'bearish' && bar.high > touchExtreme) {
         touchExtreme = bar.high;
         touchExtremeIdx = k;
-        closesPast50AfterTouch = 0;
       }
 
-      // Rule 2a: Full target completion past impulse extremum (0.0 Fib) after testing OTE
+      // Rule 2: Full target completion past impulse extremum (0.0 Fib) after testing OTE
       // e.g. wave A->B enters >= 61.8% OTE at C and then breaks past B to B2 — that OTE cycle is 100% finished.
       const completedTargetPastEnd =
         direction === 'bullish' ? bar.high > endPrice : bar.low < endPrice;
       if (completedTargetPastEnd && k > touchExtremeIdx) {
-        return true;
-      }
-
-      // Rule 2b: Strong reaction back past 0.382 Fib after testing OTE
-      const rejectedPast382 =
-        direction === 'bullish' ? bar.close > fib382 : bar.close < fib382;
-      if (rejectedPast382 && k - touchExtremeIdx >= 6) {
-        return true;
-      }
-
-      // Rule 3: Sustained departure back past 0.50 Fib followed by a stale re-visit to OTE
-      const past50 = direction === 'bullish' ? bar.close > fib500 : bar.close < fib500;
-      if (past50 && k - touchExtremeIdx >= 4) {
-        closesPast50AfterTouch += 1;
-        if (closesPast50AfterTouch >= 4 && k - touchExtremeIdx >= 8) {
-          departedPast50 = true;
-        }
-      }
-      if (departedPast50 && touchesOte) {
         return true;
       }
     }
@@ -2463,6 +2435,94 @@ export function analyzeMarketStructure(
     };
   };
 
+  const detectOriginLiquiditySweep = (
+    direction: 'bullish' | 'bearish',
+    startIndex: number,
+    endIndex: number
+  ): { hasOriginLiquiditySweep: true; originSweepPrice: number; originSweepTime: number } | null => {
+    const winStart = Math.max(0, startIndex - 3);
+    const winEnd = Math.min(candles.length - 1, endIndex - 1, startIndex + 3);
+    if (winEnd < winStart) return null;
+
+    // Case A: Explicit `CHoCH / Liq` (bodyConfirmed === false) event connected to the wave origin.
+    // Sell-side sweep below a low (`direction === 'bearish'`) launches a bullish impulse wave;
+    // Buy-side sweep above a high (`direction === 'bullish'`) launches a bearish impulse wave.
+    const expectedSweepBreakDir = direction === 'bullish' ? 'bearish' : 'bullish';
+    for (let i = breaks.length - 1; i >= 0; i--) {
+      const b = breaks[i];
+      if (b.type !== 'CHoCH / Liq' || b.bodyConfirmed !== false) continue;
+      if (b.direction !== expectedSweepBreakDir) continue;
+      if (b.breakIndex >= winStart && b.breakIndex <= winEnd) {
+        const sweepTime = b.breakTime || candles[b.breakIndex]?.time || 0;
+        const sweepPrice = Number.isFinite(b.level) ? b.level : b.breakWick;
+        if (sweepTime > 0 && Number.isFinite(sweepPrice)) {
+          return {
+            hasOriginLiquiditySweep: true,
+            originSweepPrice: sweepPrice,
+            originSweepTime: sweepTime,
+          };
+        }
+      }
+    }
+
+    // Case B (bullish): Origin window (startIndex ± 3) wicked below a prior intact swing low
+    //   (`low < priorLow.price`) and closed back above it (`close >= priorLow.price`).
+    // Case C (bearish): Origin window (startIndex ± 3) wicked above a prior intact swing high
+    //   (`high > priorHigh.price`) and closed back below it (`close <= priorHigh.price`).
+    const targetPivotType = direction === 'bullish' ? 'low' : 'high';
+    for (let pIdx = pivots.length - 1; pIdx >= 0; pIdx--) {
+      const priorPivot = pivots[pIdx];
+      if (priorPivot.type !== targetPivotType) continue;
+      if (priorPivot.index >= winEnd) continue;
+      if (startIndex - priorPivot.index > 240) break;
+
+      const searchFrom = Math.max(winStart, priorPivot.index + 1);
+      if (searchFrom > winEnd) continue;
+
+      let matchedIdx = -1;
+      let bestDist = Infinity;
+      for (let k = searchFrom; k <= winEnd; k++) {
+        const c = candles[k];
+        if (!c) continue;
+        const isSweep =
+          direction === 'bullish'
+            ? c.low < priorPivot.price && c.close >= priorPivot.price
+            : c.high > priorPivot.price && c.close <= priorPivot.price;
+        if (!isSweep) continue;
+
+        // Confirm the prior pivot's liquidity had not already been closed through before candle k
+        let alreadyBrokenByClose = false;
+        for (let m = priorPivot.index + 1; m < k; m++) {
+          const bar = candles[m];
+          if (direction === 'bullish' ? bar.close < priorPivot.price : bar.close > priorPivot.price) {
+            alreadyBrokenByClose = true;
+            break;
+          }
+        }
+        if (alreadyBrokenByClose) continue;
+
+        const dist = Math.abs(k - startIndex);
+        if (dist < bestDist) {
+          bestDist = dist;
+          matchedIdx = k;
+        }
+      }
+
+      if (matchedIdx >= 0) {
+        const sweepBar = candles[matchedIdx];
+        if (sweepBar && sweepBar.time > 0 && Number.isFinite(priorPivot.price)) {
+          return {
+            hasOriginLiquiditySweep: true,
+            originSweepPrice: priorPivot.price,
+            originSweepTime: sweepBar.time,
+          };
+        }
+      }
+    }
+
+    return null;
+  };
+
   const buildOteZone = (
     kind: 'BOS' | 'CHoCH',
     scope: 'major' | 'sub',
@@ -2486,6 +2546,7 @@ export function analyzeMarketStructure(
       fib618,
       fib786
     );
+    const originSweep = detectOriginLiquiditySweep(brk.direction, startIndex, endIndex);
     return {
       id: `ote-${scope}-${kind.toLowerCase()}-${brk.id}-${startIndex}-${endIndex}`,
       kind,
@@ -2506,6 +2567,13 @@ export function analyzeMarketStructure(
       fib786,
       comparison,
       flag,
+      ...(originSweep
+        ? {
+            hasOriginLiquiditySweep: true,
+            originSweepPrice: originSweep.originSweepPrice,
+            originSweepTime: originSweep.originSweepTime,
+          }
+        : {}),
     };
   };
 

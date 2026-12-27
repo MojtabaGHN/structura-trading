@@ -576,9 +576,13 @@ export function renderOteChartSnapshot(opts: ChartSnapshotOptions): ChartSnapsho
   if (zone.startIndex >= startIdx && zone.startIndex <= latestIdx) {
     const originIsLow = isBull;
     const originBadgeText = `ORIGIN ${formatPrice(zone.startPrice, symDef.id)}`;
+    const hasLiq = zone.hasOriginLiquiditySweep === true;
     const obw = Math.max(76, originBadgeText.length * 6.8 + 14);
+    const liqW = hasLiq ? 28 : 0;
+    const liqGap = hasLiq ? 4 : 0;
+    const totalW = obw + liqGap + liqW;
     const obh = 19;
-    const obx = Math.max(plotX + 4, Math.min(plotX + plotW - obw - 4, startX - obw / 2));
+    const obx = Math.max(plotX + 4, Math.min(plotX + plotW - totalW - 4, startX - totalW / 2));
     const oby = originIsLow
       ? Math.min(plotY + plotH - obh - 4, startY + 12)
       : Math.max(plotY + 4, startY - obh - 12);
@@ -589,6 +593,14 @@ export function renderOteChartSnapshot(opts: ChartSnapshotOptions): ChartSnapsho
       `<rect x="${obx.toFixed(1)}" y="${oby.toFixed(1)}" width="${obw.toFixed(1)}" height="${obh}" rx="4" fill="${pal.line}" stroke="#FFFFFF" stroke-width="1.1"/>`,
       `<text x="${(obx + obw / 2).toFixed(1)}" y="${(oby + 13.2).toFixed(1)}" text-anchor="middle" font-family="${MONO_FONT}" font-size="10.2" font-weight="700" fill="#FFFFFF">${esc(originBadgeText)}</text>`
     );
+
+    if (hasLiq) {
+      const liqX = obx + obw + liqGap;
+      svg.push(
+        `<rect x="${liqX.toFixed(1)}" y="${oby.toFixed(1)}" width="${liqW}" height="${obh}" rx="4" fill="#FEF3C7" stroke="#D97706" stroke-width="1.1"/>`,
+        `<text x="${(liqX + liqW / 2).toFixed(1)}" y="${(oby + 13.2).toFixed(1)}" text-anchor="middle" font-family="${MONO_FONT}" font-size="9.8" font-weight="700" fill="#92400E">Liq</text>`
+      );
+    }
   }
 
   if (zone.endIndex >= startIdx && zone.endIndex <= latestIdx) {

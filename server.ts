@@ -79,7 +79,7 @@ const __dirname = path.dirname(__filename);
 
 const app = express();
 app.use(compression());
-const PORT = Number(process.env.PORT) || 3000;
+const PORT = process.env.NODE_ENV === 'production' ? Number(process.env.PORT) || 3000 : 3000;
 
 app.use(express.json({ limit: '15mb' }));
 
@@ -3527,6 +3527,15 @@ async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
                 ...(zone.kind === 'BOS' && typeof zone.bosNumber === 'number' && zone.bosNumber >= 1
                   ? { bosNumber: zone.bosNumber }
                   : {}),
+                ...(zone.hasOriginLiquiditySweep === true
+                  ? {
+                      hasOriginLiquiditySweep: true,
+                      ...(typeof zone.originSweepPrice === 'number' &&
+                      Number.isFinite(zone.originSweepPrice)
+                        ? { originSweepPrice: zone.originSweepPrice }
+                        : {}),
+                    }
+                  : {}),
                 direction: zone.direction,
                 price: latest.close,
                 fib618: zone.fib618,
@@ -3780,6 +3789,20 @@ async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
         ) {
           hit.bosNumber = resolvedBosNumber;
         }
+        const hasOriginLiq =
+          hit.hasOriginLiquiditySweep === true || ctx.zone.hasOriginLiquiditySweep === true;
+        const resolvedOriginSweepPrice =
+          hasOriginLiq &&
+          typeof (hit.originSweepPrice ?? ctx.zone.originSweepPrice) === 'number' &&
+          Number.isFinite(hit.originSweepPrice ?? ctx.zone.originSweepPrice)
+            ? (hit.originSweepPrice ?? ctx.zone.originSweepPrice)
+            : undefined;
+        if (hasOriginLiq) {
+          hit.hasOriginLiquiditySweep = true;
+          if (resolvedOriginSweepPrice !== undefined) {
+            hit.originSweepPrice = resolvedOriginSweepPrice;
+          }
+        }
         hit.strategy = buildSignalStrategyInfo(hit.kind, hit.scope);
         hit.signalReason = buildSignalReasonInfo({
           kind: hit.kind,
@@ -3792,6 +3815,8 @@ async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
           retracementPct: hit.retracementPct,
           comparison: hit.comparison ?? null,
           confluence: hit.confluence ?? null,
+          hasOriginLiquiditySweep: hasOriginLiq,
+          originSweepPrice: resolvedOriginSweepPrice ?? null,
         });
       }
 
@@ -4063,19 +4088,43 @@ app.get('/api/confluence', async (req, res) => {
           const aligned = strongOte;
           const price = candles[candles.length - 1]?.close ?? 0;
 
-          const targetFib = chosenOte?.fib618 ?? matchingPending?.fib618 ?? null;
-          const targetDir = chosenOte?.direction ?? matchingPending?.direction ?? expectedDir;
           const geometryZone =
-            (targetFib !== null
-              ? witnessZones.find(
+            (chosenOte
+              ? (witnessZones.find(
                   (z) =>
-                    z.direction === targetDir &&
-                    Math.abs(z.fib618 - targetFib) <= Math.max(1e-10, Math.abs(targetFib) * 1e-4)
-                )
-              : null) ??
-            witnessZones.find((z) => z.direction === targetDir) ??
+                    z.direction === chosenOte.direction &&
+                    z.startIndex === chosenOte.startIndex &&
+                    z.endIndex === chosenOte.endIndex &&
+                    z.kind === chosenOte.kind &&
+                    z.scope === chosenOte.scope
+                ) ??
+                witnessZones.find(
+                  (z) =>
+                    z.direction === chosenOte.direction &&
+                    z.startIndex === chosenOte.startIndex &&
+                    z.endIndex === chosenOte.endIndex
+                ))
+              : undefined) ??
+            (matchingPending
+              ? (witnessZones.find(
+                  (z) =>
+                    z.direction === matchingPending.direction &&
+                    z.kind === matchingPending.kind &&
+                    z.label === matchingPending.label &&
+                    Math.abs(z.fib618 - matchingPending.fib618) <=
+                      Math.max(1e-9, Math.abs(matchingPending.fib618) * 1e-6) &&
+                    Math.abs(z.fib786 - matchingPending.fib786) <=
+                      Math.max(1e-9, Math.abs(matchingPending.fib786) * 1e-6)
+                ) ??
+                witnessZones.find(
+                  (z) =>
+                    z.direction === matchingPending.direction &&
+                    z.kind === matchingPending.kind
+                ))
+              : undefined) ??
             witnessZones[0] ??
             null;
+
           const witnessGeometry = geometryZone
             ? buildChartAnalysisGeometry({
                 candles,
@@ -4845,6 +4894,17 @@ async function buildLiveSignalAnalysis(
     rawAnalysisBosNum >= 1
       ? rawAnalysisBosNum
       : undefined;
+  const resolvedHasOriginLiq =
+    primaryRes.primaryGeometry?.oteZone.hasOriginLiquiditySweep === true ||
+    hit.hasOriginLiquiditySweep === true;
+  const rawOriginSweepPrice =
+    primaryRes.primaryGeometry?.oteZone.originSweepPrice ?? hit.originSweepPrice;
+  const resolvedOriginSweepPrice =
+    resolvedHasOriginLiq &&
+    typeof rawOriginSweepPrice === 'number' &&
+    Number.isFinite(rawOriginSweepPrice)
+      ? rawOriginSweepPrice
+      : undefined;
   const signalStrategy = buildSignalStrategyInfo(hit.kind, hit.scope);
   const signalReason = buildSignalReasonInfo({
     kind: hit.kind,
@@ -4858,6 +4918,8 @@ async function buildLiveSignalAnalysis(
       primaryRes.primaryGeometry?.liveCandle.retracementPct ?? hit.retracementPct ?? null,
     comparison: primaryRes.primaryGeometry?.powerComparison ?? hit.comparison ?? null,
     confluence: hit.confluence ?? null,
+    hasOriginLiquiditySweep: resolvedHasOriginLiq,
+    originSweepPrice: resolvedOriginSweepPrice ?? null,
   });
 
   return {
@@ -4887,6 +4949,10 @@ async function buildLiveSignalAnalysis(
       structureScope: hit.scope,
       label: hit.label,
       ...(resolvedBosNumber !== undefined ? { bosNumber: resolvedBosNumber } : {}),
+      ...(resolvedHasOriginLiq ? { hasOriginLiquiditySweep: true } : {}),
+      ...(resolvedOriginSweepPrice !== undefined
+        ? { originSweepPrice: resolvedOriginSweepPrice }
+        : {}),
       strategy: signalStrategy,
       signalReason,
       sensitivity: telegramState.sensitivity,
@@ -4939,6 +5005,12 @@ function serializeFeedItemAsMobileSignal(item: FeedSignalItem) {
     label: item.label,
     ...(typeof item.bosNumber === 'number' && item.bosNumber >= 1
       ? { bosNumber: item.bosNumber }
+      : {}),
+    ...(item.hasOriginLiquiditySweep === true ? { hasOriginLiquiditySweep: true } : {}),
+    ...(item.hasOriginLiquiditySweep === true &&
+    typeof item.originSweepPrice === 'number' &&
+    Number.isFinite(item.originSweepPrice)
+      ? { originSweepPrice: item.originSweepPrice }
       : {}),
     strategy: item.strategy,
     signalReason: item.signalReason,
@@ -5190,6 +5262,17 @@ app.get(
           rawFrozenBosNum >= 1
             ? rawFrozenBosNum
             : undefined;
+        const frozenHasOriginLiq =
+          snap.signal.hasOriginLiquiditySweep === true ||
+          snap.signal.geometry?.oteZone.hasOriginLiquiditySweep === true;
+        const rawFrozenOriginSweepPrice =
+          snap.signal.originSweepPrice ?? snap.signal.geometry?.oteZone.originSweepPrice;
+        const frozenOriginSweepPrice =
+          frozenHasOriginLiq &&
+          typeof rawFrozenOriginSweepPrice === 'number' &&
+          Number.isFinite(rawFrozenOriginSweepPrice)
+            ? rawFrozenOriginSweepPrice
+            : undefined;
         const strategy =
           snap.signal.strategy ??
           buildSignalStrategyInfo(snap.signal.structureKind, snap.signal.structureScope);
@@ -5206,6 +5289,8 @@ app.get(
             retracementPct: snap.signal.geometry?.liveCandle.retracementPct ?? null,
             comparison: snap.signal.geometry?.powerComparison ?? null,
             confluence: snap.signal.confluenceSummary ?? null,
+            hasOriginLiquiditySweep: frozenHasOriginLiq,
+            originSweepPrice: frozenOriginSweepPrice ?? null,
           });
         res.setHeader('X-Analysis-Cache', 'confirmed-snapshot');
         res.setHeader('X-Analysis-Computed-At', String(snap.analyzedAtMs));
@@ -5215,6 +5300,10 @@ app.get(
           signal: {
             ...snap.signal,
             ...(frozenBosNumber !== undefined ? { bosNumber: frozenBosNumber } : {}),
+            ...(frozenHasOriginLiq ? { hasOriginLiquiditySweep: true } : {}),
+            ...(frozenOriginSweepPrice !== undefined
+              ? { originSweepPrice: frozenOriginSweepPrice }
+              : {}),
             strategy,
             signalReason,
           },
