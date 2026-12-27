@@ -1181,7 +1181,9 @@ export class SignalFeedStore {
       ...(params.queryFilters ?? {}),
     };
 
-    const filtered = snap.items
+    const unfiltered = (Object.keys(DEFAULT_FEED_QUERY_FILTERS) as (keyof FeedQueryFilters)[])
+      .every((key) => query[key] === DEFAULT_FEED_QUERY_FILTERS[key]);
+    const filtered = unfiltered ? snap.items : snap.items
       .filter((item) => {
         if (query.decision !== 'all' && item.decision !== query.decision) return false;
         if (query.timeframe !== 'all' && item.timeframe !== query.timeframe) return false;
@@ -1234,7 +1236,7 @@ export class SignalFeedStore {
     };
 
     if (!notModified) {
-      base.items = filtered;
+      base.items = unfiltered ? [...filtered] : filtered as FeedSignalItem[];
     }
 
     return base;

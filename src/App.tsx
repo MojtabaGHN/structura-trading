@@ -523,8 +523,15 @@ export default function App() {
 
   useEffect(() => {
     void fetchScannerState(true);
-    const timer = setInterval(() => void fetchScannerState(false), 5_000);
-    return () => clearInterval(timer);
+    const refreshVisible = () => {
+      if (!document.hidden) void fetchScannerState(false);
+    };
+    const timer = setInterval(refreshVisible, 5_000);
+    document.addEventListener('visibilitychange', refreshVisible);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', refreshVisible);
+    };
   }, [fetchScannerState]);
 
   // Close top control bar dropdowns on outside click or Escape
