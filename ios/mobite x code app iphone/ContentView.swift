@@ -2225,43 +2225,43 @@ nonisolated enum SignalPalette {
 nonisolated struct SignalEvidenceSummary {
     enum State {
         case aligned
-        case conflict
         case waiting
-        case unavailable
+        case conflict
+        case neutral
 
         var symbol: String {
             switch self {
             case .aligned: return "✓"
-            case .conflict: return "×"
             case .waiting: return "…"
-            case .unavailable: return "—"
+            case .conflict: return "✕"
+            case .neutral: return "—"
             }
         }
 
         var color: Color {
             switch self {
             case .aligned: return SignalPalette.green
-            case .conflict: return SignalPalette.orange
             case .waiting: return SignalPalette.blue
-            case .unavailable: return SignalPalette.neutral
+            case .conflict: return SignalPalette.orange
+            case .neutral: return SignalPalette.neutral
             }
         }
 
         var background: Color {
             switch self {
             case .aligned: return SignalPalette.greenBg
-            case .conflict: return SignalPalette.orangeBg
             case .waiting: return SignalPalette.blueBg
-            case .unavailable: return SignalPalette.neutralBg
+            case .conflict: return SignalPalette.orangeBg
+            case .neutral: return SignalPalette.neutralBg
             }
         }
 
         var border: Color {
             switch self {
             case .aligned: return SignalPalette.greenBorder
-            case .conflict: return SignalPalette.orangeBorder
             case .waiting: return SignalPalette.blueBorder
-            case .unavailable: return SignalPalette.neutralBorder
+            case .conflict: return SignalPalette.orangeBorder
+            case .neutral: return SignalPalette.neutralBorder
             }
         }
     }
@@ -2270,6 +2270,10 @@ nonisolated struct SignalEvidenceSummary {
         let id: String
         let label: String
         let state: State
+        let symbolOverride: String?
+        let subBadge: String?
+
+        var displaySymbol: String { symbolOverride ?? state.symbol }
     }
 
     let items: [Item]
@@ -2280,69 +2284,103 @@ nonisolated struct SignalEvidenceSummary {
 
     var scoreText: String { "\(alignedCount)/\(totalCount)" }
 
+    private static func shortPairLabel(pairSymbol: String?, pairTicker: String?) -> String {
+        let sym = (pairSymbol ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if sym == "USDT.D" { return "USDT.D" }
+        if sym == "BTCUSDT" || sym == "BTCUSDC" || sym == "BTCUSD" { return "جفت BTC" }
+        if sym.hasSuffix("BTC"), sym.count > 3 { return "جفت BTC" }
+        if (sym.hasSuffix("USDT") && sym.count > 4)
+            || (sym.hasSuffix("USDC") && sym.count > 4)
+            || (sym.hasSuffix("USD") && sym.count > 3) {
+            return "جفت USD"
+        }
+        let ticker = (pairTicker ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return ticker.isEmpty ? (sym.isEmpty ? "جفت" : sym) : ticker
+    }
+
     static func build(for signal: OteSignal, pairedLiveSignal: OteSignal?) -> SignalEvidenceSummary {
         var items: [Item] = []
-        let group = signal.marketGroup
 
-        let huntState: State = switch (signal.returnHunt == true ? true : signal.hasOriginLiquiditySweep) {
-        case true: .aligned
-        case false: .conflict
-        case nil: .unavailable
-        }
-        items.append(Item(id: "hunt", label: "هانت", state: huntState))
+        // 1. Own origin liquidity sweep / return after hunt (missing hunt is neutral, not an error).
+        let isReturnHunt = signal.returnHunt == true
+        let hasOwnHunt = isReturnHunt || signal.hasOriginLiquiditySweep == true
+        items.append(
+            Item(
+                id: "hunt",
+                label: "هانت",
+                state: hasOwnHunt ? .aligned : .neutral,
+                symbolOverride: isReturnHunt ? "↺✓" : nil,
+                subBadge: nil
+            )
+        )
 
-        // Crypto-specific witnesses (BTC direction, COIN/BTC pair, COIN/USDT pair).
-        if group == .bitcoin || group == .altBitcoin || group == .altDollar {
-            let btcState: State = {
-                if group == .bitcoin { return .aligned }
-                guard let witness = signal.confluence?.marketWitnesses?.first(where: { $0.symbol.uppercased() == "BTCUSDT" }) else {
-                    return .unavailable
+        // 2. Opposite pair witness (e.g. ETH/BTC for ETH/USDT, or ETH/USDT for ETH/BTC).
+        let pairSymRaw = signal.confluence?.pairSymbol ?? signal.pairedMarketSymbol
+        let pairTickerRaw = signal.confluence?.pairTicker ?? signal.pairedMarketTicker
+        let pairSymUpper = (pairSymRaw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if !pairSymUpper.isEmpty || !(pairTickerRaw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let pairLabel = shortPairLabel(pairSymbol: pairSymRaw, pairTicker: pairTickerRaw)
+            let pairState: State = {
+                if let paired = pairedLiveSignal {
+                    return paired.direction == signal.direction ? .aligned : .conflict
                 }
-                if (witness.status == "aligned_ote" || witness.status == "strong_ote") && witness.direction == signal.direction {
+                guard let conf = signal.confluence else { return .neutral }
+                if (conf.status == "strong_ote" || conf.status == "aligned_ote")
+                    && (conf.relation == "inverse" || conf.pairDirection == nil || conf.pairDirection == signal.direction) {
+                    return .aligned
+                }
+                if conf.status == "conflict" { return .conflict }
+                if conf.status == "waiting_ote" { return .waiting }
+                return .neutral
+            }()
+            let pairHuntBadge: String? = (signal.confluence?.pairHunt == true) ? "هانت" : nil
+            items.append(
+                Item(
+                    id: "pair",
+                    label: pairLabel,
+                    state: pairState,
+                    symbolOverride: nil,
+                    subBadge: pairHuntBadge
+                )
+            )
+        }
+
+        // 3. Bitcoin (BTCUSDT) OTE alignment in signal direction for altcoins and crypto indices.
+        let symUpper = signal.symbol.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let isSelfBtc = symUpper == "BTCUSDT" || symUpper == "BTCUSDC" || symUpper == "BTCUSD"
+        let pairIsAlreadyBtc = pairSymUpper == "BTCUSDT" || pairSymUpper == "BTCUSDC"
+        let group = signal.marketGroup
+        let isCryptoOrIndex = group == .altDollar || group == .altBitcoin || group == .indices
+        if !isSelfBtc && !pairIsAlreadyBtc && isCryptoOrIndex {
+            let btcState: State = {
+                guard let witness = signal.confluence?.marketWitnesses?.first(where: {
+                    $0.symbol.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() == "BTCUSDT"
+                }) else {
+                    return .neutral
+                }
+                if (witness.status == "aligned_ote" || witness.status == "strong_ote")
+                    && (witness.direction == nil || witness.direction == signal.direction) {
                     return .aligned
                 }
                 if witness.status == "conflict" { return .conflict }
                 if witness.status == "waiting_ote" { return .waiting }
-                return .unavailable
+                return .neutral
             }()
-            items.append(Item(id: "btc", label: "BTC", state: btcState))
-
-            if group == .altBitcoin || group == .altDollar {
-                let pairedState: State = {
-                    if let paired = pairedLiveSignal {
-                        return paired.direction == signal.direction ? .aligned : .conflict
-                    }
-                    guard let conf = signal.confluence else { return .unavailable }
-                    if (conf.status == "strong_ote" || conf.status == "aligned_ote")
-                        && conf.relation == "same"
-                        && conf.pairDirection == signal.direction {
-                        return .aligned
-                    }
-                    if conf.status == "conflict" { return .conflict }
-                    if conf.status == "waiting_ote" { return .waiting }
-                    return .unavailable
-                }()
-                items.append(Item(id: "pair_btc", label: "جفت/BTC", state: group == .altBitcoin ? .aligned : pairedState))
-                items.append(Item(id: "pair_usd", label: "جفت/USD", state: group == .altDollar ? .aligned : pairedState))
-            }
+            items.append(
+                Item(
+                    id: "btc",
+                    label: "BTC",
+                    state: btcState,
+                    symbolOverride: nil,
+                    subBadge: nil
+                )
+            )
         }
-
-        // Pullback vs impulse power witness (available on signals with power metrics or reason codes).
-        let powerState: State = {
-            if let imp = signal.impulsePower, let pb = signal.pullbackPower {
-                return imp > pb ? .aligned : .conflict
-            }
-            if signal.signalReason?.codes?.contains("impulse_gt_pullback") == true {
-                return .aligned
-            }
-            return .unavailable
-        }()
-        items.append(Item(id: "power", label: "قدرت", state: powerState))
 
         let alignedCount = items.reduce(0) { $0 + ($1.state == .aligned ? 1 : 0) }
         let totalLeaders = signal.confluence?.totalLeaders ?? 0
         let alignedLeaders = signal.confluence?.alignedLeaders ?? 0
-        let leadersText = totalLeaders > 0 ? "شاخص \(alignedLeaders)/\(totalLeaders)" : nil
+        let leadersText = (totalLeaders > 0 && alignedLeaders > 0) ? "بازار \(alignedLeaders)/\(totalLeaders)" : nil
 
         return SignalEvidenceSummary(
             items: items,
@@ -2381,56 +2419,14 @@ private struct OriginHuntLabel: View {
         .overlay(Capsule().stroke(border, lineWidth: 0.6))
     }
 
-    @ViewBuilder
-    private func huntStatus(_ value: Bool?, kind: String? = nil) -> some View {
-        switch value {
-        case true:
-            let label = (kind.map { !$0.isEmpty } == true) ? "هانت \(kind!)" : "هانت دارد"
-            huntPill(label, icon: "checkmark.circle.fill", color: SignalPalette.green, bg: SignalPalette.greenBg, border: SignalPalette.greenBorder)
-        case false:
-            huntPill("بدون هانت", icon: "xmark.circle.fill", color: SignalPalette.red, bg: SignalPalette.redBg, border: SignalPalette.redBorder)
-        case nil:
-            huntPill("هانت نامشخص", icon: "minus.circle", color: SignalPalette.neutral, bg: SignalPalette.neutralBg, border: SignalPalette.neutralBorder)
-        }
-    }
-
-    @ViewBuilder
-    private var pairStatus: some View {
-        if let pair = signal.confluence, let ticker = pair.pairTicker {
-            let quote = pair.relation == "same" ? ticker.split(separator: "/").last.map(String.init) ?? ticker : ticker
-            let (icon, color, bg, border): (String, Color, Color, Color) = {
-                if signal.isStrongWitness {
-                    return ("checkmark.circle.fill", SignalPalette.green, SignalPalette.greenBg, SignalPalette.greenBorder)
-                } else if pair.pairHunt != nil {
-                    return ("xmark.circle.fill", SignalPalette.red, SignalPalette.redBg, SignalPalette.redBorder)
-                } else {
-                    return ("minus.circle", SignalPalette.neutral, SignalPalette.neutralBg, SignalPalette.neutralBorder)
-                }
-            }()
-            HStack(spacing: 4) {
-                huntPill("جفت \(quote)", icon: icon, color: color, bg: bg, border: border)
-                if pair.pairHunt != nil {
-                    huntStatus(pair.pairHunt)
-                }
-            }
-        }
-    }
+    var pairedLiveSignal: OteSignal? = nil
 
     var body: some View {
-        let ownHunt = signal.returnHunt == true ? true : signal.hasOriginLiquiditySweep
-        let huntKind = signal.originHunt?.kind
         VStack(alignment: .leading, spacing: 4) {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 6) {
-                    huntStatus(ownHunt, kind: huntKind)
-                    pairStatus
-                }
-                VStack(alignment: .leading, spacing: 4) {
-                    huntStatus(ownHunt, kind: huntKind)
-                    pairStatus
-                }
-            }
-            if signal.returnHunt == true {
+            SignalEvidenceStrip(
+                summary: SignalEvidenceSummary.build(for: signal, pairedLiveSignal: pairedLiveSignal)
+            )
+            if detailed, signal.returnHunt == true {
                 huntPill(
                     "بازگشت به OTE پس از هانت",
                     icon: "arrow.uturn.down.circle.fill",
@@ -2472,29 +2468,58 @@ private struct OriginHuntLabel: View {
 private struct SignalEvidenceStrip: View {
     let summary: SignalEvidenceSummary
 
+    private var scoreColor: Color {
+        if summary.alignedCount >= 2 || (summary.totalCount > 0 && summary.alignedCount == summary.totalCount) {
+            return SignalPalette.green
+        }
+        return summary.alignedCount > 0 ? SignalPalette.teal : SignalPalette.neutral
+    }
+
+    private var scoreBg: Color {
+        if summary.alignedCount >= 2 || (summary.totalCount > 0 && summary.alignedCount == summary.totalCount) {
+            return SignalPalette.greenBg
+        }
+        return summary.alignedCount > 0 ? SignalPalette.tealBg : SignalPalette.neutralBg
+    }
+
+    private var scoreBorder: Color {
+        if summary.alignedCount >= 2 || (summary.totalCount > 0 && summary.alignedCount == summary.totalCount) {
+            return SignalPalette.greenBorder
+        }
+        return summary.alignedCount > 0 ? SignalPalette.tealBorder : SignalPalette.neutralBorder
+    }
+
     var body: some View {
         HStack(spacing: 4) {
-            Text(summary.scoreText)
-                .font(.system(size: 10, weight: .bold, design: .monospaced))
-                .foregroundStyle(summary.alignedCount > 0 ? SignalPalette.green : SignalPalette.neutral)
-                .padding(.horizontal, 5)
-                .padding(.vertical, 2)
-                .background(summary.alignedCount > 0 ? SignalPalette.greenBg : SignalPalette.neutralBg, in: Capsule())
-                .overlay(Capsule().stroke(summary.alignedCount > 0 ? SignalPalette.greenBorder : SignalPalette.neutralBorder, lineWidth: 0.7))
-                .environment(\.layoutDirection, .leftToRight)
+            if summary.totalCount >= 2 {
+                Text(summary.scoreText)
+                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(scoreColor)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(scoreBg, in: Capsule())
+                    .overlay(Capsule().stroke(scoreBorder, lineWidth: 0.6))
+                    .environment(\.layoutDirection, .leftToRight)
+            }
 
-            HStack(spacing: 3) {
+            HStack(spacing: 4) {
                 ForEach(summary.items) { item in
-                    HStack(spacing: 2) {
+                    HStack(spacing: 2.5) {
                         Text(item.label)
                             .font(.system(size: 9.5, weight: .semibold))
                             .lineLimit(1)
-                            .minimumScaleFactor(0.75)
-                        Text(item.state.symbol)
-                            .font(.system(size: 9.5, weight: .bold))
+                            .minimumScaleFactor(0.8)
+                        Text(item.displaySymbol)
+                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                        if let subBadge = item.subBadge {
+                            Text("· \(subBadge)")
+                                .font(.system(size: 8.5, weight: .bold))
+                                .foregroundStyle(SignalPalette.green)
+                                .lineLimit(1)
+                        }
                     }
                     .foregroundStyle(item.state.color)
-                    .padding(.horizontal, 4.5)
+                    .padding(.horizontal, 5.5)
                     .padding(.vertical, 2)
                     .background(item.state.background, in: Capsule())
                     .overlay(Capsule().stroke(item.state.border, lineWidth: 0.6))
@@ -2504,12 +2529,12 @@ private struct SignalEvidenceStrip: View {
                     Text(leadersText)
                         .font(.system(size: 9.5, weight: .semibold))
                         .lineLimit(1)
-                        .minimumScaleFactor(0.75)
-                        .foregroundStyle(summary.leadersAligned ? SignalPalette.teal : SignalPalette.neutral)
-                        .padding(.horizontal, 4.5)
+                        .minimumScaleFactor(0.8)
+                        .foregroundStyle(SignalPalette.teal)
+                        .padding(.horizontal, 5.5)
                         .padding(.vertical, 2)
-                        .background(summary.leadersAligned ? SignalPalette.tealBg : SignalPalette.neutralBg, in: Capsule())
-                        .overlay(Capsule().stroke(summary.leadersAligned ? SignalPalette.tealBorder : SignalPalette.neutralBorder, lineWidth: 0.6))
+                        .background(SignalPalette.tealBg, in: Capsule())
+                        .overlay(Capsule().stroke(SignalPalette.tealBorder, lineWidth: 0.6))
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -2634,7 +2659,9 @@ struct SignalCardRow: View {
                     }
                 }
 
-                OriginHuntLabel(signal: signal)
+                SignalEvidenceStrip(
+                    summary: SignalEvidenceSummary.build(for: signal, pairedLiveSignal: pairedLiveSignal)
+                )
 
                 // Only show a compact shortcut when the paired card actually exists in another tab.
                 if isDualPair, let pairedStatusTag, let onOpenPairedSignal {
@@ -2818,17 +2845,6 @@ struct TelegramAlertCardRow: View {
                         .clipShape(RoundedRectangle(cornerRadius: 5))
                 }
 
-                if let pairTicker = signal.confluence?.pairTicker ?? signal.confluence?.pairSymbol {
-                    Text("🔥 گواه \(pairTicker)")
-                        .font(.caption2.bold())
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(SignalPalette.greenBg)
-                        .overlay(RoundedRectangle(cornerRadius: 5).stroke(SignalPalette.greenBorder, lineWidth: 0.7))
-                        .foregroundStyle(SignalPalette.green)
-                        .clipShape(RoundedRectangle(cornerRadius: 5))
-                }
-
                 Spacer()
 
                 if let pct = signal.retracementPct {
@@ -2837,6 +2853,10 @@ struct TelegramAlertCardRow: View {
                         .foregroundStyle(.secondary)
                 }
             }
+
+            SignalEvidenceStrip(
+                summary: SignalEvidenceSummary.build(for: signal, pairedLiveSignal: pairedLiveSignal)
+            )
 
             if alert.isMultiWitness {
                 Label(
@@ -3517,6 +3537,10 @@ struct SignalDetailSheet: View {
 
                     signalSpecsCard(levels: levels, isLocked: registeredTrade != nil)
 
+                    if let confluence = signal.confluence {
+                        WitnessCompactBar(confluence: confluence)
+                    }
+
                     if let levels {
                         LBankTradeCard(
                             signal: signal,
@@ -3660,7 +3684,7 @@ struct SignalDetailSheet: View {
                 DecisionBadge(decision: vm.effectiveDecision(for: signal))
             }
 
-            OriginHuntLabel(signal: signal, detailed: true)
+            OriginHuntLabel(signal: signal, detailed: true, pairedLiveSignal: vm.pairedLiveSignal(for: signal))
 
             HStack(spacing: 6) {
                 Text(strategyName)

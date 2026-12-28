@@ -6339,19 +6339,31 @@ app.get(
 );
 
 async function startServer() {
-  if (process.env.NODE_ENV !== 'production') {
+  const distDir = path.join(__dirname, 'dist');
+  const distIndexPath = path.join(distDir, 'index.html');
+  const shouldServeDist =
+    process.env.NODE_ENV === 'production' ||
+    (fs.existsSync(distIndexPath) && process.env.ENABLE_HMR !== 'true');
+
+  if (shouldServeDist && fs.existsSync(distIndexPath)) {
+    app.use(express.static(distDir));
+    app.get('*', (req, res) => {
+      if (req.path.startsWith('/api/') || req.path.startsWith('/assets/')) {
+        res.status(404).end();
+        return;
+      }
+      res.sendFile(distIndexPath);
+    });
+  } else {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: process.env.ENABLE_HMR === 'true' ? {} : false,
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
-  } else {
-    const distDir = path.join(__dirname, 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
-    });
   }
 
   app.listen(PORT, '0.0.0.0', () => {

@@ -644,27 +644,6 @@ export const LiveSignalsSideRail: React.FC<LiveSignalsSideRailProps> = ({
                   </div>
 
                   <OriginHuntBadge hit={sig} />
-                  {sig.confluence && (sig.confluence.status === 'strong_ote' || (sig.confluence.alignedLeaders ?? 0) > 0) && (
-                    <div className="mt-0.5 flex items-center justify-between gap-1 text-[8.5px]">
-                      {sig.confluence.status === 'strong_ote' && sig.confluence.shortTag ? (
-                        <span className="px-1 py-0.5 rounded leading-none font-semibold truncate bg-emerald-100 dark:bg-emerald-900/60 text-emerald-800 dark:text-emerald-200">
-                          {sig.confluence.shortTag}
-                        </span>
-                      ) : (
-                        <span className="text-[8.5px] text-slate-400 dark:text-slate-500 truncate">
-                          گواه بازار در OTE
-                        </span>
-                      )}
-                      {sig.confluence.totalLeaders && (sig.confluence.alignedLeaders ?? 0) > 0 ? (
-                        <span
-                          dir="ltr"
-                          className="font-mono text-[8.5px] font-semibold text-emerald-700 dark:text-emerald-400 shrink-0"
-                        >
-                          {sig.confluence.alignedLeaders}/{sig.confluence.totalLeaders} OTE
-                        </span>
-                      ) : null}
-                    </div>
-                  )}
                 </button>
               );
             })

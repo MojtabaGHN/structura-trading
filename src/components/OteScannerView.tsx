@@ -974,61 +974,25 @@ export const OteScannerView: React.FC<OteScannerViewProps> = ({
                             ) : null}
                           </div>
 
-                          {hit.confluence && (() => {
-                            const c = hit.confluence;
-                            const tone =
-                              c.status === 'strong_ote'
-                                ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-800 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
-                                : c.status === 'waiting_ote'
-                                  ? 'bg-amber-50/60 dark:bg-amber-950/25 text-amber-800 dark:text-amber-300 border-amber-200/80 dark:border-amber-800/70'
-                                  : c.status === 'conflict'
-                                    ? 'bg-rose-50/80 dark:bg-rose-950/35 text-rose-800 dark:text-rose-300 border-rose-200/80 dark:border-rose-800/70'
-                                    : 'bg-slate-50 dark:bg-slate-900/70 text-slate-500 dark:text-slate-400 border-slate-200/80 dark:border-slate-800';
-                            const shortLabel =
-                              c.status === 'strong_ote'
-                                ? c.relation === 'inverse'
-                                  ? `🔥 گواه معکوس در OTE: ${c.pairTicker} (${c.pairOteLabel ?? 'OTE'} ${c.pairDirection === 'bullish' ? 'خرید' : 'فروش'}${c.pairRetracementPct ? ` ${c.pairRetracementPct}%` : ''})`
-                                  : `🔥 گواه قوی در OTE: ${c.pairTicker} (${c.pairOteLabel ?? 'OTE'} ${c.pairDirection === 'bullish' ? 'خرید' : 'فروش'}${c.pairRetracementPct ? ` ${c.pairRetracementPct}%` : ''})`
-                                : c.status === 'waiting_ote'
-                                  ? `⏳ ${c.pairTicker} هنوز به ${c.pairOteLabel ?? 'OTE'} نرسیده (گواه نیست)`
-                                  : c.status === 'conflict'
-                                    ? `⚠️ ${c.pairTicker} در OTE مخالف`
-                                    : `${c.pairTicker} خارج از OTE (گواه نیست)`;
-
-                            return (
-                              <div className="space-y-0.5">
-                                <div className="flex items-center gap-1.5 flex-wrap">
-                                  <span
-                                    title={c.noteFa}
-                                    className={`inline-flex items-center gap-1 text-[10px] font-medium px-1.5 py-0.5 rounded border leading-tight ${tone}`}
-                                  >
-                                    <span>{shortLabel}</span>
-                                  </span>
-                                  {onJumpToPair && (
-                                    <button
-                                      type="button"
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        onJumpToPair(c.pairSymbol, hit.timeframe);
-                                      }}
-                                      title={`باز کردن چارت ${c.pairTicker} در تایم‌فریم ${hit.tfLabel}`}
-                                      className="inline-flex items-center gap-0.5 text-[10px] font-medium px-1.5 py-0.5 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:border-slate-400 hover:text-slate-950 dark:hover:text-white transition-colors cursor-pointer"
-                                    >
-                                      <ArrowLeftRight className="w-2.5 h-2.5 shrink-0" />
-                                      <span dir="ltr" className="font-mono">
-                                        {c.pairTicker}
-                                      </span>
-                                    </button>
-                                  )}
-                                </div>
-                                {c.marketSummaryFa && (
-                                  <div className="text-[10px] text-slate-500 dark:text-slate-400">
-                                    بازار: {c.marketSummaryFa}
-                                  </div>
-                                )}
-                              </div>
-                            );
-                          })()}
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <OriginHuntBadge hit={hit} />
+                            {hit.confluence && onJumpToPair && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onJumpToPair(hit.confluence!.pairSymbol, hit.timeframe);
+                                }}
+                                title={`باز کردن چارت ${hit.confluence.pairTicker} در تایم‌فریم ${hit.tfLabel}\n${hit.confluence.noteFa}`}
+                                className="mt-1 inline-flex items-center gap-0.5 text-[9.5px] font-medium px-1.5 py-0.5 rounded-full border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:border-slate-400 hover:text-slate-950 dark:hover:text-white transition-colors cursor-pointer"
+                              >
+                                <ArrowLeftRight className="w-2.5 h-2.5 shrink-0" />
+                                <span dir="ltr" className="font-mono">
+                                  {hit.confluence.pairTicker}
+                                </span>
+                              </button>
+                            )}
+                          </div>
                         </div>
                       </td>
 
@@ -1042,7 +1006,6 @@ export const OteScannerView: React.FC<OteScannerViewProps> = ({
                       </td>
 
                       <td className="py-3 px-3 whitespace-nowrap">
-                        <OriginHuntBadge hit={hit} />
                         <span className={`inline-flex items-center gap-1 font-semibold ${zoneTone}`}>
                           {isBuy ? (
                             <ArrowUpRight className="w-4 h-4 shrink-0" />

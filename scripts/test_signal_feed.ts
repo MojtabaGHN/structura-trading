@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { detectOriginHunt, findOteReturn } from '../src/engine/marketStructure.ts';
+import { buildSignalWitnessSummary } from '../src/engine/signalWitness.ts';
 import type { SwingPivot, StructureBreak } from '../src/types/market.ts';
 import type { OteScanHit, TimeframeId } from '../src/types/market.ts';
 import {
@@ -591,6 +592,96 @@ function runTests() {
     for (const forbidden of ['botToken', 'chatId', 'maskedToken', 'apiKey', 'GEMINI_API_KEY']) {
       assert.equal(serialized.includes(forbidden), false, `Feed payload must not expose ${forbidden}`);
     }
+  });
+
+  test('witness summary tracks hunt, opposite pair, pair hunt, and BTC OTE cleanly', () => {
+    const ethUsdt = buildSignalWitnessSummary({
+      symbol: 'ETHUSDT',
+      category: 'crypto',
+      direction: 'bullish',
+      hasOriginLiquiditySweep: false,
+      returnHunt: false,
+      confluence: {
+        pairSymbol: 'ETHBTC',
+        pairTicker: 'ETH/BTC',
+        relation: 'same',
+        status: 'strong_ote',
+        pairDirection: 'bullish',
+        pairHunt: true,
+        alignedLeaders: 2,
+        totalLeaders: 4,
+        marketWitnesses: [{ symbol: 'BTCUSDT', status: 'aligned_ote', direction: 'bullish' }],
+        noteFa: '',
+      },
+    });
+    assert.equal(ethUsdt.totalCount, 3);
+    assert.equal(ethUsdt.alignedCount, 2);
+    assert.deepEqual(
+      ethUsdt.items.map((i) => [i.id, i.label, i.state, i.subBadge ?? null]),
+      [
+        ['hunt', 'هانت', 'neutral', null],
+        ['pair', 'جفت BTC', 'aligned', 'هانت'],
+        ['btc', 'BTC', 'aligned', null],
+      ]
+    );
+    assert.equal(ethUsdt.leadersAligned, 2);
+
+    const ethBtc = buildSignalWitnessSummary({
+      symbol: 'ETHBTC',
+      category: 'crypto_btc',
+      direction: 'bullish',
+      returnHunt: true,
+      confluence: {
+        pairSymbol: 'ETHUSDT',
+        pairTicker: 'ETH/USDT',
+        relation: 'same',
+        status: 'conflict',
+        pairDirection: 'bearish',
+        marketWitnesses: [{ symbol: 'BTCUSDT', status: 'waiting_ote' }],
+        noteFa: '',
+      },
+    });
+    assert.equal(ethBtc.alignedCount, 1);
+    assert.equal(ethBtc.items[0].symbol, '↺✓');
+    assert.equal(ethBtc.items[1].label, 'جفت USD');
+    assert.equal(ethBtc.items[1].state, 'conflict');
+    assert.equal(ethBtc.items[2].label, 'BTC');
+    assert.equal(ethBtc.items[2].state, 'waiting');
+
+    const btcUsdt = buildSignalWitnessSummary({
+      symbol: 'BTCUSDT',
+      category: 'crypto',
+      direction: 'bearish',
+      hasOriginLiquiditySweep: true,
+      confluence: {
+        pairSymbol: 'USDT.D',
+        pairTicker: 'USDT.D',
+        relation: 'inverse',
+        status: 'strong_ote',
+        pairDirection: 'bullish',
+        marketWitnesses: [],
+        noteFa: '',
+      },
+    });
+    assert.equal(btcUsdt.totalCount, 2);
+    assert.equal(btcUsdt.alignedCount, 2);
+    assert.deepEqual(
+      btcUsdt.items.map((i) => [i.label, i.state]),
+      [
+        ['هانت', 'aligned'],
+        ['USDT.D', 'aligned'],
+      ]
+    );
+
+    const forex = buildSignalWitnessSummary({
+      symbol: 'EURUSD',
+      category: 'forex',
+      direction: 'bullish',
+      hasOriginLiquiditySweep: false,
+    });
+    assert.equal(forex.totalCount, 1);
+    assert.equal(forex.alignedCount, 0);
+    assert.equal(forex.items[0].state, 'neutral');
   });
 
   console.log(`\nAll ${passed} signal feed tests passed!`);
