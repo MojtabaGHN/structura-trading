@@ -1,0 +1,28 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<Workspace version="1.0">
+  <FileRef location="group:ios/mobite x code app iphone.xcodeproj" />
+  <Group location="group:ios" name="iOS Services &amp; Docs">
+    <FileRef location="group:CHANGELOG.md" />
+    <FileRef location="group:CHAT_SUMMARY.md" />
+    <FileRef location="group:ForwardServer" />
+    <FileRef location="group:HANDOFF.md" />
+    <FileRef location="group:relay-server" />
+    <FileRef location="group:skills" />
+    <FileRef location="group:supabase" />
+  </Group>
+  <FileRef location="group:.env.example" />
+  <FileRef location="group:.gitignore" />
+  <FileRef location="group:HANDOFF.md" />
+  <FileRef location="group:bun.lock" />
+  <FileRef location="group:forward-server" />
+  <FileRef location="group:index.html" />
+  <FileRef location="group:metadata.json" />
+  <FileRef location="group:package-lock.json" />
+  <FileRef location="group:package.json" />
+  <FileRef location="group:public" />
+  <FileRef location="group:scripts" />
+  <FileRef location="group:server.ts" />
+  <FileRef location="group:src" />
+  <FileRef location="group:tsconfig.json" />
+  <FileRef location="group:vite.config.ts" />
+</Workspace>
