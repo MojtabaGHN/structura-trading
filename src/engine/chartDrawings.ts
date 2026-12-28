@@ -513,7 +513,7 @@ export function renderStructureOverlay(
       resolvedOtes.push({
         kind: oteZone.kind,
         direction: oteZone.direction,
-        label: oteDisplayLabel,
+        label: oteZone.returnHunt ? `${oteDisplayLabel} ↺` : oteDisplayLabel,
         segX1,
         segX2,
         yTop,
@@ -686,7 +686,8 @@ export function renderStructureOverlay(
               ctx.stroke();
             }
             ctx.restore();
-            const label = oh.count > 1 ? `Liq · ${oh.kind} ×${oh.count}` : `Liq · ${oh.kind}`;
+            const baseLiq = !oh.kind || oh.kind.toLowerCase() === 'liq' ? 'LIQ' : `LIQ · ${oh.kind}`;
+            const label = oh.count > 1 ? `${baseLiq} ×${oh.count}` : baseLiq;
             drawHuntPill(label, (x1 + x2) / 2, oteZone.direction === 'bullish' ? ly + 13 : ly - 13);
           }
         }
@@ -733,7 +734,7 @@ export function renderStructureOverlay(
             }
             ctx.restore();
             drawHuntPill(
-              'Liq · Return',
+              'LIQ',
               (x1 + x2) / 2,
               oteZone.direction === 'bullish' ? Math.max(oy, ty) + 12 : Math.min(oy, ty) - 12
             );
@@ -1163,7 +1164,7 @@ export function renderStructureOverlay(
   // 3b. Clean OTE Labels with large, bold vector Buy (↗) / Sell (↘) directional arrows
   if (resolvedOtes.length > 0) {
     const oteFont = '700 9.5px "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif';
-    for (const ro of resolvedOtes) {
+    for (const ro of [...resolvedOtes].reverse()) {
       const { kind, direction, label, segX1, segX2, yTop, yBot } = ro;
       const pal = getOtePalette(kind, direction);
       const isBull = direction === 'bullish';
@@ -1188,6 +1189,10 @@ export function renderStructureOverlay(
         { x: Math.max(segX1 + 4, baseX - oteBoxW - 6), y: zoneH >= 16 ? midY : yTop - oteBoxH - 2 },
         { x: baseX, y: yTop - oteBoxH - 2 },
         { x: baseX, y: yBot + 2 },
+        ...[1, 2, 3].flatMap(step => [
+          { x: baseX, y: yTop - oteBoxH - 2 - 21 * step },
+          { x: baseX, y: yBot + 2 + 21 * step },
+        ]),
       ].map((s) => {
         const bx = Math.max(4, Math.min(width - oteBoxW - 4, s.x));
         const by = Math.max(4, Math.min(height - oteBoxH - 4, s.y));

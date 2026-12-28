@@ -353,16 +353,7 @@ export function renderOteChartSnapshot(opts: ChartSnapshotOptions): ChartSnapsho
     svg.push(
       `<line x1="${oteX1.toFixed(1)}" y1="${ll.y.toFixed(1)}" x2="${oteX2.toFixed(1)}" y2="${ll.y.toFixed(1)}" stroke="${pal.line}" stroke-width="${strokeW}"${dashAttr} stroke-opacity="${isHitLevel ? '1' : '0.85'}"/>`
     );
-    const lblText = ll.tag;
-    const lblW = isTightOte ? 38 : 42;
-    const lblH = isTightOte ? 13 : 15;
-    const xShift = isTightOte && ll.lvl === 2 ? lblW + 4 : 0;
-    const lblX = oteX2 - lblW - 2 - xShift;
-    const lblY = ll.y - lblH / 2;
-    svg.push(
-      `<rect x="${lblX.toFixed(1)}" y="${lblY.toFixed(1)}" width="${lblW}" height="${lblH}" rx="3" fill="${isHitLevel ? pal.line : '#FFFFFF'}" fill-opacity="${isHitLevel ? '0.96' : '0.94'}" stroke="${pal.line}" stroke-width="0.9"/>`,
-      `<text x="${(lblX + lblW / 2).toFixed(1)}" y="${(ll.y + (isTightOte ? 3.2 : 3.6)).toFixed(1)}" text-anchor="middle" font-family="${MONO_FONT}" font-size="${isTightOte ? '9.2' : '10'}" font-weight="700" fill="${isHitLevel ? '#FFFFFF' : pal.text}">${lblText}</text>`
-    );
+    // Keep OTE level lines only (no 0.618 / 0.705 / 0.786 text pills).
   }
 
   // 2. Impulse Wave Guide Line from Origin Pivot -> Wave Extreme (visualizing the OTE leg clearly)
@@ -407,7 +398,7 @@ export function renderOteChartSnapshot(opts: ChartSnapshotOptions): ChartSnapsho
         `<circle cx="${bx2.toFixed(1)}" cy="${by.toFixed(1)}" r="4.8" fill="${color}" stroke="#FFFFFF" stroke-width="1.6"/>`
       );
 
-      const badgeText = `${text} BREAK`;
+      const badgeText = text;
       const bw = Math.max(66, badgeText.length * 7.1 + 14);
       const bh = 20;
       const badgeY =
@@ -572,36 +563,12 @@ export function renderOteChartSnapshot(opts: ChartSnapshotOptions): ChartSnapsho
     );
   }
 
-  // 6. Highlighted Signal Origin Pivot (startIndex/startPrice) & Wave Extreme (endIndex/endPrice)
+  // 6. Highlighted Signal Origin Pivot ring anchor (no ORIGIN text clutter) & Wave Extreme
   if (zone.startIndex >= startIdx && zone.startIndex <= latestIdx) {
-    const originIsLow = isBull;
-    const originBadgeText = `ORIGIN ${formatPrice(zone.startPrice, symDef.id)}`;
-    const hasLiq = zone.hasOriginLiquiditySweep === true;
-    const liqText = zone.originHunt?.kind ?? 'Liq';
-    const obw = Math.max(76, originBadgeText.length * 6.8 + 14);
-    const liqW = hasLiq ? Math.max(28, liqText.length * 6.5 + 12) : 0;
-    const liqGap = hasLiq ? 4 : 0;
-    const totalW = obw + liqGap + liqW;
-    const obh = 19;
-    const obx = Math.max(plotX + 4, Math.min(plotX + plotW - totalW - 4, startX - totalW / 2));
-    const oby = originIsLow
-      ? Math.min(plotY + plotH - obh - 4, startY + 12)
-      : Math.max(plotY + 4, startY - obh - 12);
-
     svg.push(
       `<circle cx="${startX.toFixed(1)}" cy="${startY.toFixed(1)}" r="9" fill="${pal.line}" fill-opacity="0.18"/>`,
-      `<circle cx="${startX.toFixed(1)}" cy="${startY.toFixed(1)}" r="5" fill="#FFFFFF" stroke="${pal.line}" stroke-width="2.4"/>`,
-      `<rect x="${obx.toFixed(1)}" y="${oby.toFixed(1)}" width="${obw.toFixed(1)}" height="${obh}" rx="4" fill="${pal.line}" stroke="#FFFFFF" stroke-width="1.1"/>`,
-      `<text x="${(obx + obw / 2).toFixed(1)}" y="${(oby + 13.2).toFixed(1)}" text-anchor="middle" font-family="${MONO_FONT}" font-size="10.2" font-weight="700" fill="#FFFFFF">${esc(originBadgeText)}</text>`
+      `<circle cx="${startX.toFixed(1)}" cy="${startY.toFixed(1)}" r="5" fill="#FFFFFF" stroke="${pal.line}" stroke-width="2.4"/>`
     );
-
-    if (hasLiq) {
-      const liqX = obx + obw + liqGap;
-      svg.push(
-        `<rect x="${liqX.toFixed(1)}" y="${oby.toFixed(1)}" width="${liqW.toFixed(1)}" height="${obh}" rx="4" fill="#FEF3C7" stroke="#D97706" stroke-width="1.1"/>`,
-        `<text x="${(liqX + liqW / 2).toFixed(1)}" y="${(oby + 13.2).toFixed(1)}" text-anchor="middle" font-family="${MONO_FONT}" font-size="9.8" font-weight="700" fill="#92400E">${esc(liqText)}</text>`
-      );
-    }
   }
 
   // 6b. Explicit Amber Hunt Overlays (Origin Hunt + Return Hunt) on Server PNG/SVG
@@ -619,7 +586,8 @@ export function renderOteChartSnapshot(opts: ChartSnapshotOptions): ChartSnapsho
     const x1 = Math.max(plotX, Math.min(px, sx));
     const x2 = Math.min(plotX + plotW, Math.max(px, sx));
     if (x2 > x1 && ly >= plotY && ly <= plotY + plotH) {
-      const hLbl = oh.count > 1 ? `Liq · ${oh.kind} ×${oh.count}` : `Liq · ${oh.kind}`;
+      const baseLiq = !oh.kind || oh.kind.toLowerCase() === 'liq' ? 'LIQ' : `LIQ · ${oh.kind}`;
+      const hLbl = oh.count > 1 ? `${baseLiq} ×${oh.count}` : baseLiq;
       const bw = Math.max(54, hLbl.length * 6.4 + 12);
       const bx = Math.max(plotX + 4, Math.min(plotX + plotW - bw - 4, (x1 + x2) / 2 - bw / 2));
       const by = isBull ? Math.min(plotY + plotH - 20, ly + 6) : Math.max(plotY + 4, ly - 22);
@@ -640,8 +608,8 @@ export function renderOteChartSnapshot(opts: ChartSnapshotOptions): ChartSnapsho
     const x1 = Math.max(plotX, Math.min(ox, tx));
     const x2 = Math.min(plotX + plotW, Math.max(ox, tx));
     if (x2 >= x1 && tx >= plotX && tx <= plotX + plotW) {
-      const rLbl = 'Liq · Return';
-      const bw = 82;
+      const rLbl = 'LIQ';
+      const bw = Math.max(38, rLbl.length * 6.4 + 12);
       const bx = Math.max(plotX + 4, Math.min(plotX + plotW - bw - 4, (x1 + x2) / 2 - bw / 2));
       const by = isBull ? Math.min(plotY + plotH - 20, Math.max(oy, ty) + 6) : Math.max(plotY + 4, Math.min(oy, ty) - 22);
       svg.push(
@@ -688,6 +656,9 @@ export function renderOteChartSnapshot(opts: ChartSnapshotOptions): ChartSnapsho
     calloutSpots.push({ x: impMidX, y: impMidY });
 
     if (Math.hypot(liveX - endX, liveY - endY) > 28) {
+      svg.push(
+        `<line x1="${endX.toFixed(1)}" y1="${endY.toFixed(1)}" x2="${liveX.toFixed(1)}" y2="${liveY.toFixed(1)}" stroke="#EA580C" stroke-width="1.8" stroke-dasharray="6 4" stroke-opacity="0.72"/>`
+      );
       const pbMidX = Math.max(plotX + 42, Math.min(plotX + plotW - 64, (endX + liveX) / 2));
       const pbMidY = Math.max(
         plotY + 20,
@@ -698,44 +669,6 @@ export function renderOteChartSnapshot(opts: ChartSnapshotOptions): ChartSnapsho
       pbCallout = { x: pbMidX, y: pbMidY, text: pbText, w: pbW };
       calloutSpots.push({ x: pbMidX, y: pbMidY });
     }
-  }
-
-  // 7. Wave Power Numbers beside visible waves (skip legs already represented by IMP / PB callouts)
-  for (const leg of analysis.waveLegs) {
-    if (leg.endIndex < startIdx || leg.startIndex > latestIdx) continue;
-    if (
-      zone.comparison &&
-      ((leg.startIndex === zone.startIndex && leg.endIndex === zone.endIndex) ||
-        (leg.startIndex === zone.endIndex && leg.endIndex >= latestIdx - 3))
-    ) {
-      continue;
-    }
-    const x1 = idxToX(leg.startIndex);
-    const y1 = priceToY(leg.startPrice);
-    const x2 = idxToX(leg.endIndex);
-    const y2 = priceToY(leg.endPrice);
-    const dx = x2 - x1;
-    const dy = y2 - y1;
-    const len = Math.hypot(dx, dy);
-    if (len < (isDense ? 36 : 22)) continue;
-
-    const midX = (x1 + x2) / 2;
-    const midY = (y1 + y2) / 2;
-    const nx = -dy / len;
-    const ny = dx / len;
-    const sign = ny < 0 ? 1 : -1;
-    const lx = Math.max(plotX + 24, Math.min(plotX + plotW - 24, midX + nx * 16 * sign));
-    const ly = Math.max(plotY + 14, Math.min(plotY + plotH - 14, midY + ny * 16 * sign));
-    if (calloutSpots.some((c) => Math.abs(c.x - lx) < 42 && Math.abs(c.y - ly) < 24)) {
-      continue;
-    }
-    const fg = leg.direction === 'bullish' ? '#047857' : '#DC2626';
-    const valStr = leg.power.toFixed(1);
-    const bw = Math.max(28, valStr.length * 7.2 + 10);
-    svg.push(
-      `<rect x="${(lx - bw / 2).toFixed(1)}" y="${(ly - 9).toFixed(1)}" width="${bw.toFixed(1)}" height="18" rx="3.5" fill="#FFFFFF" fill-opacity="0.94" stroke="#CBD5E1" stroke-width="0.9"/>`,
-      `<text x="${lx.toFixed(1)}" y="${(ly + 3.8).toFixed(1)}" text-anchor="middle" font-family="${MONO_FONT}" font-size="10.5" font-weight="700" fill="${fg}">${valStr}</text>`
-    );
   }
 
   // Draw active IMP & PB wave power callouts cleanly on top

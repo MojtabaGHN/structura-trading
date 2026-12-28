@@ -609,6 +609,7 @@ struct TradePositionLevelsView: View {
     let levels: TradePositionLevels
     let reference: String?
     var compact: Bool = false
+    var onReset: (() -> Void)? = nil
 
     var body: some View {
         Group {
@@ -619,6 +620,14 @@ struct TradePositionLevelsView: View {
                             .font(.system(size: 11, weight: .bold))
                             .foregroundStyle(levels.isLong ? ChartPalette.up : ChartPalette.down)
                         Spacer()
+                        if let onReset {
+                            Button("بازنشانی") {
+                                onReset()
+                            }
+                            .font(.caption2.bold())
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
                         Text("R:R 1 : \(levels.ratio, format: .number.precision(.fractionLength(0...2)))")
                             .font(.system(size: 11.5, weight: .bold, design: .monospaced))
                             .environment(\.layoutDirection, .leftToRight)

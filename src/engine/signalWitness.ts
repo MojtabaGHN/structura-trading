@@ -79,7 +79,7 @@ export function buildSignalWitnessSummary(hit: WitnessInput): SignalWitnessSumma
 
   items.push({
     id: 'hunt',
-    label: 'هانت',
+    label: isReturnHunt ? (hit.hasOriginLiquiditySweep ? 'هانت مبدأ و برگشت' : 'هانت برگشت') : hasOwnHunt ? 'هانت مبدأ' : hit.hasOriginLiquiditySweep === false ? 'بدون هانت' : 'هانت نامشخص',
     state: huntState,
     symbol: isReturnHunt ? '↺✓' : hasOwnHunt ? '✓' : '—',
     tooltip: huntTooltip,

@@ -3152,6 +3152,7 @@ function formatSingleHitTelegramHtml(hit: OteScanHit): string {
     `<b>نوع ناحیه:</b> <b>${escapeHtml(hit.label)}${escapeHtml(scopeTag)}</b>`,
     `<b>جهت:</b> ${dirIcon}`,
     `<b>${hit.returnTime ? (hit.returnHunt ? 'بازگشت پس از هانت' : 'بازگشت به OTE') : 'برخورد اول'}:</b> <b>${escapeHtml(lvlText)}</b>`,
+    ...(hit.hasOriginLiquiditySweep ? ['<b>هانت مبدأ</b> ✓'] : []),
     ...(hit.confluence?.pairHunt != null
       ? [`<b>جفت ${escapeHtml(hit.confluence.pairTicker)}</b> · ${hit.confluence.pairHunt ? 'هانت' : 'بدون هانت'}`] : []),
     ...(compLine ? [compLine] : []),

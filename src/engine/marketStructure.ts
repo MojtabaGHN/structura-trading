@@ -52,6 +52,22 @@ export function findOteReturn(bars: readonly Candle[], end: number, origin: numb
   return { turn, price, entry, hunt: long ? price < origin : price > origin };
 }
 
+// A normal visit is spent once a subsequent completed candle closes back
+// through the wave midpoint. Only a new sweep of the origin can reset it.
+export function hasOteReacted(bars: readonly Candle[], end: number, origin: number, extreme: number) {
+  const midpoint = (origin + extreme) / 2;
+  const near = extreme + (origin - extreme) * 0.618;
+  const far = extreme + (origin - extreme) * 0.786;
+  let touched = false;
+  // The last candle is live. Do not infer an ordered reaction from a single OHLC bar.
+  for (let i = end + 1; i < bars.length - 1; i++) {
+    const bar = bars[i];
+    if (touched && (origin < extreme ? bar.close > midpoint : bar.close < midpoint)) return true;
+    if (bar.low <= Math.max(near, far) && bar.high >= Math.min(near, far)) touched = true;
+  }
+  return false;
+}
+
 // The fib origin must reclaim a pre-existing level itself. Later pullback bars
 // cannot turn a missed origin into a hunt. Candle times are Unix seconds.
 export function detectOriginHunt(
@@ -2527,6 +2543,7 @@ export function analyzeMarketStructure(
     const fib618 = endPrice + (startPrice - endPrice) * 0.618;
     const fib786 = endPrice + (startPrice - endPrice) * 0.786;
     const revisit = findOteReturn(candles, endIndex, startPrice, endPrice);
+    if (!revisit?.hunt && hasOteReacted(candles, endIndex, startPrice, endPrice)) return null;
     if (!revisit && hasOteBeenMitigated(endIndex, startPrice, endPrice, fib618, brk.direction)) return null;
     const { comparison, flag } = computeOteAnalysis(
       brk.direction,
@@ -2766,6 +2783,9 @@ export function analyzeMarketStructure(
       }
     }
   }
+
+  // Draw an active post-sweep re-entry last so an overlapping older fib cannot obscure it.
+  oteZones.sort((a, b) => Number(!!a.returnHunt) - Number(!!b.returnHunt));
 
   // A fib origin can be swept even if it was never the protected major pivot.
   // Keep its actual structural tier and retain the line after the OTE has expired.
@@ -3053,7 +3073,7 @@ function buildMultiTimeframeOverlay(
 
       // On the lowest timeframe (5m, no lower TF below it), skip sub-timeframe micro CHoCH m blips
       // or a CHoCH m immediately swallowed by a same-direction Major CHoCH M on the same impulse.
-      if (lowerTfs.length === 0) {
+      if (activeTf === '5m') {
         if (spanBars < 8 || swingAtr < (b.isInternal ? 2.0 : 1.8)) continue;
         const swallowedByMajorChoch = activeAnalysis.breaks.some(
           (mb) =>
@@ -4041,7 +4061,8 @@ export function buildMultiTimeframeContext(
     }
   }
 
-  const lowerTimeframes = getLowerTimeframes(activeTf);
+  // Keep the complete MTF matrix, but only draw structure from the selected interval.
+  const lowerTimeframes: TimeframeId[] = [];
   const lowerTimeframe = lowerTimeframes[0] ?? null;
   const { overlayBreaks, overlayPendingTargets, overlayPivots } = buildMultiTimeframeOverlay(
     activeTf,
@@ -4264,7 +4285,7 @@ export function evaluateWitnessOte(
         }
       }
     }
-    if (invalidated) continue;
+    if (invalidated || hasOteReacted(candles, endExt.idx, startExt.price, endExt.price)) continue;
 
     const key = `${brk.direction}:${startExt.idx}:${endExt.idx}`;
     if (seenKey.has(key)) continue;

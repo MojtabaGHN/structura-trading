@@ -1170,6 +1170,7 @@ nonisolated struct ChartLayout {
     var overlay: ChartOverlay?
     var position: ForwardChartPosition? = nil
     var analysis: AnalysisGeometry? = nil
+    var approachPower: Double? = nil
     var originHunt: OriginHunt? = nil
     var returnHunt: Bool = false
     var intervalSeconds: Double = 300
@@ -1401,7 +1402,7 @@ private nonisolated func drawCandleChart(_ ctx: inout GraphicsContext, frame: Ca
             return nil
         }()
         let fibs: [(Double?, String, Bool)] = [(o.fib618, "0.618", false), (mid, "0.705", true), (o.fib786, "0.786", false)]
-        for (value, name, isMid) in fibs {
+        for (value, _, isMid) in fibs {
             guard let v = value, v >= layout.lo, v <= layout.hi else { continue }
             let y = yPos(v)
             var line = Path()
@@ -1412,13 +1413,6 @@ private nonisolated func drawCandleChart(_ ctx: inout GraphicsContext, frame: Ca
                 with: .color(purple.opacity(isMid ? 0.65 : 0.9)),
                 style: StrokeStyle(lineWidth: isMid ? 0.8 : 1.0, dash: isMid ? [4, 3] : [])
             )
-            if !isMid {
-                ctx.draw(
-                    Text(name).font(overlayFont).foregroundColor(purpleText),
-                    at: CGPoint(x: endX - 4, y: y - (name == "0.618" ? 6 : -6)),
-                    anchor: .trailing
-                )
-            }
         }
     }
 
@@ -1553,9 +1547,9 @@ private nonisolated func forwardPositionHandleRect(
     plot: CGRect,
     serverStyle: Bool
 ) -> CGRect {
-    let handleW: CGFloat = serverStyle ? 46 : 42
-    let handleH: CGFloat = serverStyle ? 20 : 18
-    let handleX = max(plot.minX, min(right - handleW, plot.maxX - handleW - 2))
+    let handleW: CGFloat = serverStyle ? 156 : 58
+    let handleH: CGFloat = serverStyle ? 64 : 26
+    let handleX = max(plot.minX, min(right - handleW, plot.maxX - handleW - (serverStyle ? 6 : 2)))
     let handleY = min(max(y - handleH / 2, plot.minY), plot.maxY - handleH)
     return CGRect(x: handleX, y: handleY, width: handleW, height: handleH)
 }
@@ -1643,46 +1637,45 @@ private nonisolated func drawForwardPosition(
 
     // Labels on the lines plus price tags on the axis, so entry, stop and target are identifiable.
     let isLong = position.target > position.entry
-    let font = layout.serverStyle ? ServerChartFonts.mono(11, bold: true) : Font.system(size: 6.5, weight: .bold, design: .monospaced)
-    let entryName = layout.serverStyle
-        ? (isLong ? "LONG ▲ ENTRY" : "SHORT ▼ ENTRY")
-        : (isLong ? "LONG ▲" : "SHORT ▼")
+    let font = layout.serverStyle ? ServerChartFonts.mono(22, bold: true) : Font.system(size: 8.5, weight: .bold, design: .monospaced)
     let labels: [(price: Double, color: Color, name: String, above: Bool)] = [
         (position.target, ChartPalette.up, "TP", isLong),
         (position.stop, ChartPalette.down, "SL", !isLong),
-        (position.entry, .blue, entryName, true)
+        (position.entry, .blue, "", true)
     ]
     for item in labels {
         let y = priceY(item.price)
         guard y >= 0, y <= plot.height else { continue }
         if right > left {
-            let wasHit = !position.keepsEntryFrame && position.reportedExitPrice == item.price
+            let wasHit = !position.keepsEntryFrame && position.reportedExitPrice == item.price && !item.name.isEmpty
             if wasHit {
                 let badgeText = plotContext.resolve(Text(verbatim: item.name + " HIT")
-                    .font(layout.serverStyle ? ServerChartFonts.mono(14, bold: true) : font)
+                    .font(layout.serverStyle ? ServerChartFonts.mono(28, bold: true) : font)
                     .foregroundColor(.white))
-                let badgeSize = badgeText.measure(in: CGSize(width: 140, height: 25))
-                let width = badgeSize.width + (layout.serverStyle ? 12 : 6)
-                let height = badgeSize.height + (layout.serverStyle ? 6 : 3)
+                let badgeSize = badgeText.measure(in: CGSize(width: 260, height: 60))
+                let width = badgeSize.width + (layout.serverStyle ? 24 : 8)
+                let height = badgeSize.height + (layout.serverStyle ? 12 : 4)
                 let badgeX = max(plot.minX, min(right - width, plot.maxX - width))
                 let badgeY = min(max(y - height / 2, plot.minY), plot.maxY - height)
                 let badge = CGRect(x: badgeX, y: badgeY, width: width, height: height)
-                plotContext.fill(Path(roundedRect: badge, cornerRadius: layout.serverStyle ? 4 : 2.5), with: .color(item.color))
+                plotContext.fill(Path(roundedRect: badge, cornerRadius: layout.serverStyle ? 8 : 3), with: .color(item.color))
                 plotContext.draw(badgeText, at: CGPoint(x: badge.midX, y: badge.midY))
             } else {
-                let x = min(max(left, plot.minX) + (layout.serverStyle ? 6 : 4), plot.maxX - (layout.serverStyle ? 115 : 52))
-                plotContext.draw(Text(item.name).font(font).foregroundColor(item.color),
-                                 at: CGPoint(x: max(plot.minX, x), y: y + (item.above ? (layout.serverStyle ? -7 : -5) : (layout.serverStyle ? 7 : 5))), anchor: .leading)
                 let isTPHandle = item.price == position.target && position.isTargetDraggable
                 let isSLHandle = item.price == position.stop && position.isStopDraggable
+                if !item.name.isEmpty && !(isTPHandle || isSLHandle) {
+                    let x = min(max(left, plot.minX) + (layout.serverStyle ? 8 : 4), plot.maxX - (layout.serverStyle ? 210 : 62))
+                    plotContext.draw(Text(item.name).font(font).foregroundColor(item.color),
+                                     at: CGPoint(x: max(plot.minX, x), y: y + (item.above ? (layout.serverStyle ? -14 : -6) : (layout.serverStyle ? 14 : 6))), anchor: .leading)
+                }
                 if isTPHandle || isSLHandle {
                     let handleRect = forwardPositionHandleRect(right: right, y: y, plot: plot, serverStyle: layout.serverStyle)
                     let handlePath = Path(roundedRect: handleRect, cornerRadius: handleRect.height / 2)
                     plotContext.fill(handlePath, with: .color(isTPHandle ? ChartPalette.up : ChartPalette.down))
-                    plotContext.stroke(handlePath, with: .color(Color.white.opacity(0.92)), lineWidth: layout.serverStyle ? 1.2 : 1.0)
+                    plotContext.stroke(handlePath, with: .color(Color.white.opacity(0.95)), lineWidth: layout.serverStyle ? 3.2 : 1.3)
                     plotContext.draw(
                         Text(verbatim: isTPHandle ? "⇅ TP" : "⇅ SL")
-                            .font(layout.serverStyle ? ServerChartFonts.mono(10.5, bold: true) : Font.system(size: 8.5, weight: .bold, design: .monospaced))
+                            .font(layout.serverStyle ? ServerChartFonts.mono(30, bold: true) : Font.system(size: 11, weight: .bold, design: .monospaced))
                             .foregroundColor(.white),
                         at: CGPoint(x: handleRect.midX, y: handleRect.midY),
                         anchor: .center
@@ -1921,6 +1914,7 @@ struct CandleChartCanvas: View {
     var position: ForwardChartPosition? = nil
     var focusTime: TimeInterval? = nil
     var analysis: AnalysisGeometry? = nil
+    var approachPower: Double? = nil
     var originHunt: OriginHunt? = nil
     var returnHunt: Bool = false
     /// The signals screen frames the server viewport; the forward chart frames the trade time instead.
@@ -2029,10 +2023,11 @@ struct CandleChartCanvas: View {
                let rightEdge = forwardPositionRightEdge(position: pos, layout: layout, plot: plotRect, step: step) {
                 let targetY = frame.plotSize.height * CGFloat(layout.yFraction(for: pos.target))
                 let stopY = frame.plotSize.height * CGFloat(layout.yFraction(for: pos.stop))
+                let hitPad: CGFloat = layout.serverStyle ? 48 : 20
                 let tpRect = forwardPositionHandleRect(right: rightEdge, y: targetY, plot: plotRect, serverStyle: layout.serverStyle)
-                    .insetBy(dx: -16, dy: -16)
+                    .insetBy(dx: -hitPad, dy: -hitPad)
                 let slRect = forwardPositionHandleRect(right: rightEdge, y: stopY, plot: plotRect, serverStyle: layout.serverStyle)
-                    .insetBy(dx: -16, dy: -16)
+                    .insetBy(dx: -hitPad, dy: -hitPad)
                 let hitTP = pos.isTargetDraggable && onTargetPriceDrag != nil && tpRect.contains(location)
                 let hitSL = pos.isStopDraggable && onStopPriceDrag != nil && slRect.contains(location)
                 if hitTP && hitSL {
@@ -2053,10 +2048,11 @@ struct CandleChartCanvas: View {
                     )
                     let tpY = frame.plotSize.height * CGFloat(layout.yFraction(for: levels.target))
                     let slY = frame.plotSize.height * CGFloat(layout.yFraction(for: levels.stop))
+                    let hitPad: CGFloat = layout.serverStyle ? 48 : 20
                     let tpRect = forwardPositionHandleRect(right: xRange.right, y: tpY, plot: plotRect, serverStyle: layout.serverStyle)
-                        .insetBy(dx: -16, dy: -16)
+                        .insetBy(dx: -hitPad, dy: -hitPad)
                     let slRect = forwardPositionHandleRect(right: xRange.right, y: slY, plot: plotRect, serverStyle: layout.serverStyle)
-                        .insetBy(dx: -16, dy: -16)
+                        .insetBy(dx: -hitPad, dy: -hitPad)
                     let hitTP = tpRect.contains(location)
                     let hitSL = slRect.contains(location)
                     if hitTP && hitSL {
@@ -3723,10 +3719,10 @@ struct CandleChartCanvas: View {
                     let handleRect = forwardPositionHandleRect(right: right, y: tpY, plot: plotRect, serverStyle: layout.serverStyle)
                     let handlePath = Path(roundedRect: handleRect, cornerRadius: handleRect.height / 2)
                     clipped.fill(handlePath, with: .color(ChartPalette.up))
-                    clipped.stroke(handlePath, with: .color(Color.white.opacity(0.92)), lineWidth: 1.0)
+                    clipped.stroke(handlePath, with: .color(Color.white.opacity(0.95)), lineWidth: layout.serverStyle ? 3.2 : 1.3)
                     clipped.draw(
                         Text(verbatim: "⇅ TP")
-                            .font(.system(size: layout.serverStyle ? 10 : 8.5, weight: .bold, design: .monospaced))
+                            .font(layout.serverStyle ? ServerChartFonts.mono(30, bold: true) : Font.system(size: 11, weight: .bold, design: .monospaced))
                             .foregroundColor(.white),
                         at: CGPoint(x: handleRect.midX, y: handleRect.midY),
                         anchor: .center
@@ -3742,10 +3738,10 @@ struct CandleChartCanvas: View {
                     let handleRect = forwardPositionHandleRect(right: right, y: slY, plot: plotRect, serverStyle: layout.serverStyle)
                     let handlePath = Path(roundedRect: handleRect, cornerRadius: handleRect.height / 2)
                     clipped.fill(handlePath, with: .color(ChartPalette.down))
-                    clipped.stroke(handlePath, with: .color(Color.white.opacity(0.92)), lineWidth: 1.0)
+                    clipped.stroke(handlePath, with: .color(Color.white.opacity(0.95)), lineWidth: layout.serverStyle ? 3.2 : 1.3)
                     clipped.draw(
                         Text(verbatim: "⇅ SL")
-                            .font(.system(size: layout.serverStyle ? 10 : 8.5, weight: .bold, design: .monospaced))
+                            .font(layout.serverStyle ? ServerChartFonts.mono(30, bold: true) : Font.system(size: 11, weight: .bold, design: .monospaced))
                             .foregroundColor(.white),
                         at: CGPoint(x: handleRect.midX, y: handleRect.midY),
                         anchor: .center
@@ -4018,6 +4014,7 @@ struct CandleChartCanvas: View {
             overlay: overlay,
             position: visiblePosition,
             analysis: analysis,
+            approachPower: approachPower,
             originHunt: originHunt,
             returnHunt: returnHunt,
             intervalSeconds: intervalDuration,
@@ -4153,15 +4150,41 @@ struct LiveChartPanel: View {
         )
     }
 
+    @ViewBuilder
+    private func waveValues(_ calls: AnalysisCallouts, approach: Double?) -> some View {
+        if let value = calls.impulse?.value {
+            Text("موج اصلی \(value, specifier: "%.1f")")
+        }
+        if let approach {
+            Text("تا هانت \(approach, specifier: "%.1f")").foregroundStyle(.indigo)
+        }
+        if let value = calls.pullback?.value {
+            if analysis?.oteZone?.returnHunt == true {
+                Text("پس از هانت \(value, specifier: "%.1f")")
+            } else {
+                Text("اصلاح \(value, specifier: "%.1f")")
+            }
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
+            let approach = analysis?.approachPower(in: feed.candles)
+            if signal != nil, let calls = analysis?.powerCallouts {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 12) { waveValues(calls, approach: approach) }
+                    VStack(alignment: .leading) { waveValues(calls, approach: approach) }
+                }
+                .font(.subheadline.bold().monospacedDigit())
+                .environment(\.layoutDirection, .rightToLeft)
+            }
             if (signal == nil || !usesServerStyle) && customServerHeader == nil { header }
             ZStack {
                 ChartPalette.background
                 if feed.candles.count >= 2 {
                     CandleChartCanvas(
                         candles: feed.candles, interval: interval, symbol: symbol, overlay: overlay,
-                        position: position, analysis: analysis,
+                        position: position, analysis: analysis, approachPower: approach,
                         originHunt: originHunt ?? signal?.originHunt,
                         returnHunt: returnHunt || (signal?.returnHunt == true),
                         serverHeader: customServerHeader ?? (usesServerStyle ? signal : nil).map {

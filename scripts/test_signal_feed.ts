@@ -619,7 +619,7 @@ function runTests() {
     assert.deepEqual(
       ethUsdt.items.map((i) => [i.id, i.label, i.state, i.subBadge ?? null]),
       [
-        ['hunt', 'هانت', 'neutral', null],
+        ['hunt', 'بدون هانت', 'neutral', null],
         ['pair', 'جفت BTC', 'aligned', 'هانت'],
         ['btc', 'BTC', 'aligned', null],
       ]
@@ -643,6 +643,10 @@ function runTests() {
     });
     assert.equal(ethBtc.alignedCount, 1);
     assert.equal(ethBtc.items[0].symbol, '↺✓');
+    assert.equal(ethBtc.items[0].label, 'هانت برگشت');
+    const both = buildSignalWitnessSummary({ returnHunt: true, hasOriginLiquiditySweep: true });
+    assert.equal(both.items[0].label, 'هانت مبدأ و برگشت');
+    assert.equal(both.alignedCount, 1);
     assert.equal(ethBtc.items[1].label, 'جفت USD');
     assert.equal(ethBtc.items[1].state, 'conflict');
     assert.equal(ethBtc.items[2].label, 'BTC');
@@ -668,7 +672,7 @@ function runTests() {
     assert.deepEqual(
       btcUsdt.items.map((i) => [i.label, i.state]),
       [
-        ['هانت', 'aligned'],
+        ['هانت مبدأ', 'aligned'],
         ['USDT.D', 'aligned'],
       ]
     );

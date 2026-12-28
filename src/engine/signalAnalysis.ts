@@ -838,7 +838,7 @@ function toBreakLine(
     id: brk.id,
     type: brk.type,
     shortLabel,
-    badgeText: brk.sweptLevel ? `Liq · ${brk.sweptLevel}` : isTrigger ? `${displayShort} BREAK` : displayShort,
+    badgeText: brk.sweptLevel ? `Liq · ${brk.sweptLevel}` : displayShort,
     ...(validBosNumber !== undefined ? { bosNumber: validBosNumber } : {}),
     direction: brk.direction,
     level: brk.level,
@@ -1144,7 +1144,7 @@ export function buildChartAnalysisGeometry(params: {
         price: zone.startPrice,
         priceFormatted: formatPrice(zone.startPrice, symDef.id),
         kind: isBull ? 'low' : 'high',
-        badgeText: `ORIGIN ${formatPrice(zone.startPrice, symDef.id)}`,
+        badgeText: null,
         ...(zone.hasOriginLiquiditySweep === true
           ? {
               hasLiquiditySweep: true,

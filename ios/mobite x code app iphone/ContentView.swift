@@ -1787,6 +1787,7 @@ struct SignalsListView: View {
     @ObservedObject var tradeStore: TradeStore
     var isActive: Bool = true
     @State private var selectedSignal: OteSignal?
+    @State private var showSignalGuide = false
     @State private var showSettings = false
 
     var body: some View {
@@ -2003,11 +2004,8 @@ struct SignalsListView: View {
                                 .contentShape(Rectangle())
                                 .onTapGesture { selectedSignal = sig }
                                 .listRowSeparator(.hidden)
-                                .overlay(alignment: .bottom) {
-                                    Rectangle()
-                                        .fill(Color(.separator).opacity(0.45))
-                                        .frame(height: 0.5)
-                                }
+                                .listRowInsets(EdgeInsets(top: 5, leading: 12, bottom: 5, trailing: 12))
+                                .listRowBackground(Color.clear)
                                 .swipeActions(edge: .leading, allowsFullSwipe: true) {
                                     if canSwipePending {
                                         Button {
@@ -2043,7 +2041,16 @@ struct SignalsListView: View {
             .searchable(text: $vm.searchText, prompt: "جست‌وجوی نماد (مثلاً DOGE)")
             .navigationTitle("سیگنال‌های OTE")
             .navigationBarTitleDisplayMode(.inline)
+            .sheet(isPresented: $showSignalGuide) {
+                SignalListGuide()
+            }
             .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("راهنمای سیگنال‌ها", systemImage: "questionmark.circle") {
+                        showSignalGuide = true
+                    }
+                    .labelStyle(.iconOnly)
+                }
                 ToolbarItem(placement: .topBarLeading) {
                     Button {
                         showSettings = true
@@ -2304,10 +2311,17 @@ nonisolated struct SignalEvidenceSummary {
         // 1. Own origin liquidity sweep / return after hunt (missing hunt is neutral, not an error).
         let isReturnHunt = signal.returnHunt == true
         let hasOwnHunt = isReturnHunt || signal.hasOriginLiquiditySweep == true
+        let huntLabel: String = switch (signal.hasOriginLiquiditySweep, isReturnHunt) {
+        case (true, true): String(localized: "هانت مبدأ و برگشت")
+        case (_, true): String(localized: "هانت برگشت")
+        case (true, false): String(localized: "هانت مبدأ")
+        case (false, false): String(localized: "بدون هانت")
+        case (nil, false): String(localized: "هانت نامشخص")
+        }
         items.append(
             Item(
                 id: "hunt",
-                label: "هانت",
+                label: huntLabel,
                 state: hasOwnHunt ? .aligned : .neutral,
                 symbolOverride: isReturnHunt ? "↺✓" : nil,
                 subBadge: nil
@@ -2562,59 +2576,75 @@ struct SignalCardRow: View {
     var body: some View {
         let dirColor: Color = signal.isBuy ? SignalPalette.green : SignalPalette.red
         let dirBg: Color = signal.isBuy ? SignalPalette.greenBg : SignalPalette.redBg
-        let accentColor: Color? = isGoldenStar ? SignalPalette.amber : (signal.hasStrongAlignedPair ? SignalPalette.teal : (signal.returnHunt == true ? SignalPalette.green : nil))
+        let accentColor: Color? = isGoldenStar
+            ? SignalPalette.amber
+            : (signal.hasStrongAlignedPair ? SignalPalette.teal : (signal.returnHunt == true ? SignalPalette.green : nil))
+        let cardFill: Color = isGoldenStar
+            ? SignalPalette.amberBg.opacity(0.42)
+            : (signal.hasStrongAlignedPair
+                ? SignalPalette.tealBg.opacity(0.26)
+                : (signal.returnHunt == true ? SignalPalette.greenBg.opacity(0.24) : Color(.secondarySystemGroupedBackground)))
+        let cardBorder: Color = isGoldenStar
+            ? SignalPalette.amberBorder
+            : (signal.hasStrongAlignedPair
+                ? SignalPalette.tealBorder
+                : (signal.returnHunt == true ? SignalPalette.greenBorder : Color(.separator).opacity(0.28)))
 
         HStack(spacing: 10) {
             RoundedRectangle(cornerRadius: 2)
-                .fill(accentColor ?? Color.clear)
+                .fill(accentColor ?? dirColor.opacity(0.45))
                 .frame(width: 3.5)
                 .padding(.vertical, 2)
 
-            VStack(alignment: .leading, spacing: 6) {
-                // Row 1: Identity — Ticker, Timeframe, Direction, Decision / Age
-                HStack(spacing: 7) {
+            VStack(alignment: .leading, spacing: 7) {
+                // Row 1: Primary scan line — Ticker, TF, Direction on leading; Price prominently on trailing
+                HStack(alignment: .center, spacing: 6) {
                     if isGoldenStar {
-                        GoldenStarIcon(size: 16)
+                        GoldenStarIcon(size: 15)
                     }
 
                     Text(signal.ticker)
-                        .font(signal.isIranStock ? .headline.bold() : .system(size: 17, weight: .bold, design: .monospaced))
+                        .font(signal.isIranStock ? .headline.bold() : .system(size: 16.5, weight: .bold, design: .monospaced))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                         .environment(\.layoutDirection, signal.isIranStock ? .rightToLeft : .leftToRight)
 
                     Text(signal.tfLabel)
-                        .font(.system(size: 11, weight: .bold, design: .monospaced))
-                        .padding(.horizontal, 6.5)
+                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                        .padding(.horizontal, 6)
                         .padding(.vertical, 2)
-                        .background(SignalPalette.blueBg, in: RoundedRectangle(cornerRadius: 6))
+                        .background(SignalPalette.blueBg, in: RoundedRectangle(cornerRadius: 5.5))
                         .foregroundStyle(SignalPalette.blue)
                         .environment(\.layoutDirection, .leftToRight)
 
-                    Label(
-                        signal.isBuy ? "لانگ" : "شورت",
-                        systemImage: signal.isBuy ? "arrow.up.right" : "arrow.down.right"
-                    )
-                    .font(.caption2.bold())
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
+                    HStack(spacing: 2.5) {
+                        Image(systemName: signal.isBuy ? "arrow.up.right" : "arrow.down.right")
+                            .font(.system(size: 9, weight: .bold))
+                        Text(signal.isBuy ? "لانگ" : "شورت")
+                            .font(.system(size: 10.5, weight: .bold))
+                    }
+                    .padding(.horizontal, 6.5)
+                    .padding(.vertical, 2.5)
                     .background(dirBg, in: Capsule())
                     .foregroundStyle(dirColor)
 
                     Spacer(minLength: 4)
 
-                    if decision != "pending" {
-                        DecisionBadge(decision: decision)
-                    } else if let ago = signal.relativeArrivalText {
-                        Text(ago)
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(.secondary)
+                    if let priceStr = signal.displayPriceText {
+                        Text(priceStr)
+                            .font(.system(size: 16, weight: .bold, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.82)
+                            .environment(\.layoutDirection, signal.isIranStock ? .rightToLeft : .leftToRight)
                     }
                 }
 
-                // Row 2: Minimal specs + unmistakable dual-pair badge (only for BTC+USD) + Price
-                HStack(alignment: .center, spacing: 8) {
-                    HStack(spacing: 6) {
+                // Row 2: Strategy, retracement %, dual-pair tag on leading; Decision or arrival age on trailing
+                HStack(alignment: .center, spacing: 6) {
+                    HStack(spacing: 5) {
                         if isDualPair {
                             let badgeColor: Color = isGoldenStar ? SignalPalette.amber : SignalPalette.teal
                             let badgeBg: Color = isGoldenStar ? SignalPalette.amberBg : SignalPalette.tealBg
@@ -2623,7 +2653,7 @@ struct SignalCardRow: View {
                                 Image(systemName: isGoldenStar ? "star.fill" : "checkmark.circle.fill")
                                     .font(.system(size: 8.5, weight: .bold))
                                 Text(isGoldenStar ? "BTC + USD" : (signal.pairedMarketTicker ?? "BTC + USD"))
-                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                                     .lineLimit(1)
                             }
                             .foregroundStyle(badgeColor)
@@ -2641,7 +2671,7 @@ struct SignalCardRow: View {
 
                         if let pct = signal.retracementPct {
                             Text("· \(Int(pct.rounded()))%")
-                                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
                                 .foregroundStyle(.secondary)
                                 .environment(\.layoutDirection, .leftToRight)
                         }
@@ -2649,67 +2679,60 @@ struct SignalCardRow: View {
 
                     Spacer(minLength: 6)
 
-                    if let priceStr = signal.displayPriceText {
-                        Text(priceStr)
-                            .font(.system(size: 15, weight: .bold, design: .monospaced))
-                            .monospacedDigit()
-                            .foregroundStyle(.primary)
+                    if decision != "pending" {
+                        DecisionBadge(decision: decision)
+                    } else if let ago = signal.relativeArrivalText {
+                        Text(ago)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
                             .lineLimit(1)
-                            .environment(\.layoutDirection, signal.isIranStock ? .rightToLeft : .leftToRight)
                     }
                 }
 
-                SignalEvidenceStrip(
-                    summary: SignalEvidenceSummary.build(for: signal, pairedLiveSignal: pairedLiveSignal)
-                )
+                Rectangle()
+                    .fill(Color(.separator).opacity(0.16))
+                    .frame(height: 0.6)
 
-                // Only show a compact shortcut when the paired card actually exists in another tab.
-                if isDualPair, let pairedStatusTag, let onOpenPairedSignal {
-                    let pairTicker = signal.pairedMarketTicker ?? "جفت"
-                    let noteColor: Color = {
-                        switch pairedStatusTag {
-                        case "تأیید شده": return SignalPalette.green
-                        case "رد شده": return SignalPalette.red
-                        case "پولبک تند": return SignalPalette.orange
-                        default: return SignalPalette.teal
+                // Row 3: Evidence strip + optional paired shortcut on same compact footer
+                HStack(alignment: .center, spacing: 6) {
+                    SignalEvidenceStrip(
+                        summary: SignalEvidenceSummary.build(for: signal, pairedLiveSignal: pairedLiveSignal)
+                    )
+
+                    if isDualPair, let pairedStatusTag, let onOpenPairedSignal {
+                        let pairTicker = signal.pairedMarketTicker ?? "جفت"
+                        let noteColor: Color = {
+                            switch pairedStatusTag {
+                            case "تأیید شده": return SignalPalette.green
+                            case "رد شده": return SignalPalette.red
+                            case "پولبک تند": return SignalPalette.orange
+                            default: return SignalPalette.teal
+                            }
+                        }()
+                        Button(action: onOpenPairedSignal) {
+                            HStack(spacing: 3) {
+                                Image(systemName: "arrow.up.left.circle.fill")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                Text(verbatim: pairTicker)
+                                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                    .environment(\.layoutDirection, .leftToRight)
+                            }
+                            .foregroundStyle(noteColor)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(noteColor.opacity(0.10), in: Capsule())
                         }
-                    }()
-                    Button(action: onOpenPairedSignal) {
-                        HStack(spacing: 4) {
-                            Image(systemName: "arrow.up.left.circle.fill")
-                                .font(.system(size: 10, weight: .semibold))
-                            Text(verbatim: pairTicker)
-                                .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                .environment(\.layoutDirection, .leftToRight)
-                            Text("· \(pairedStatusTag)")
-                                .font(.system(size: 10, weight: .semibold))
-                        }
-                        .foregroundStyle(noteColor)
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                 }
             }
         }
-        .padding(.vertical, 8)
-        .padding(.horizontal, 8)
-        .background(
-            isGoldenStar
-                ? SignalPalette.amberBg.opacity(0.42)
-                : (signal.hasStrongAlignedPair
-                    ? SignalPalette.tealBg.opacity(0.28)
-                    : (signal.returnHunt == true ? SignalPalette.greenBg.opacity(0.26) : Color.secondary.opacity(0.03))),
-            in: RoundedRectangle(cornerRadius: 10)
-        )
+        .padding(.vertical, 10)
+        .padding(.horizontal, 11)
+        .background(cardFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .stroke(
-                    isGoldenStar
-                        ? SignalPalette.amberBorder
-                        : (signal.hasStrongAlignedPair
-                            ? SignalPalette.tealBorder
-                            : (signal.returnHunt == true ? SignalPalette.greenBorder : Color(.separator).opacity(0.22))),
-                    lineWidth: 0.7
-                )
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(cardBorder, lineWidth: 0.75)
         )
     }
 }
@@ -3445,6 +3468,7 @@ struct SignalDetailSheet: View {
     @State private var isAnalysisFailed = false
     @State private var isPreparingTrade = false
     @State private var customRRRatio: Double? = nil
+    @State private var customStopPrice: Double? = nil
     @AppStorage("trade_rr_ratio") private var rrRatio = 1.0
     @AppStorage("trade_wave_buffer_pct") private var waveBuffer = 2.0
     @AppStorage("trade_price_buffer_pct") private var priceBuffer = 0.05
@@ -3495,6 +3519,28 @@ struct SignalDetailSheet: View {
                             if customRRRatio != newRatio {
                                 customRRRatio = newRatio
                             }
+                        } : nil,
+                        onStopPriceDrag: registeredTrade == nil ? { newStop in
+                            guard let refLevels = levels else { return }
+                            let minSpan = max(abs(refLevels.entry) * 0.0005, 1e-8)
+                            let validStop = signal.isBuy
+                                ? min(newStop, refLevels.entry - minSpan)
+                                : max(newStop, refLevels.entry + minSpan)
+                            guard validStop.isFinite, validStop > 0 else { return }
+                            let newRisk = abs(refLevels.entry - validStop)
+                            guard newRisk > 0 else { return }
+                            let pinnedReward = abs(refLevels.target - refLevels.entry)
+                            let updatedRatio = max(0.25, min(25.0, pinnedReward / newRisk))
+                            if customStopPrice != validStop {
+                                customStopPrice = validStop
+                            }
+                            if customRRRatio != updatedRatio {
+                                customRRRatio = updatedRatio
+                            }
+                        } : nil,
+                        onResetLevels: (registeredTrade == nil && (customRRRatio != nil || customStopPrice != nil)) ? {
+                            customRRRatio = nil
+                            customStopPrice = nil
                         } : nil,
                         onAnalysisState: { ready, failed in
                             isAnalysisLoaded = ready
@@ -3568,6 +3614,7 @@ struct SignalDetailSheet: View {
             }
             .task(id: signal.id) {
                 customRRRatio = nil
+                customStopPrice = nil
                 let baseURL = vm.cleanedBaseURL
                 let pairToPrefetch = pairedSymbol
                 let tf = signal.timeframe
@@ -3753,51 +3800,27 @@ struct SignalDetailSheet: View {
 
     @ViewBuilder
     private func signalSpecsCard(levels: TradePositionLevels?, isLocked: Bool) -> some View {
-        let hasTradeLevels = levels != nil || signal.displayPriceText != nil
-        if hasTradeLevels {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .center, spacing: 6) {
-                    Label("سطوح کلیدی معامله", systemImage: "slider.horizontal.3")
-                        .font(.subheadline.weight(.bold))
-                        .foregroundStyle(.primary)
-                    Spacer()
-                    if !isLocked, customRRRatio != nil {
-                        Button("بازنشانی TP") {
+        if levels != nil {
+            if !isLocked {
+                HStack(spacing: 6) {
+                    Text("خطوط ⇅ TP و ⇅ SL روی چارت با کشیدن بالا/پایین قابل تنظیم‌اند.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 4)
+                    if showChartComparison, customRRRatio != nil || customStopPrice != nil {
+                        Button("بازنشانی") {
                             customRRRatio = nil
+                            customStopPrice = nil
                         }
                         .font(.caption2.bold())
                         .buttonStyle(.bordered)
                         .controlSize(.mini)
                     }
-                    if let levels {
-                        Text("R:R 1 : \(levels.ratio.formatted(.number.precision(.fractionLength(0...2))))")
-                            .font(.system(size: 12, weight: .bold, design: .monospaced))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4)
-                            .background(Color.accentColor.opacity(0.14), in: Capsule())
-                            .foregroundStyle(Color.accentColor)
-                            .environment(\.layoutDirection, .leftToRight)
-                    }
                 }
-
-                if let levels {
-                    HStack(spacing: 8) {
-                        priceLevelTile("نقطه ورود", PriceFormatterHelper.format(levels.entry, reference: signal.priceFormatted), tint: SignalPalette.blue)
-                        priceLevelTile("حد ضرر SL", PriceFormatterHelper.format(levels.stop, reference: signal.priceFormatted), tint: SignalPalette.red)
-                        priceLevelTile("تارگت TP", PriceFormatterHelper.format(levels.target, reference: signal.priceFormatted), tint: SignalPalette.green)
-                    }
-                    if !isLocked {
-                        Text("خط ⇅ TP روی چارت با کشیدن بالا/پایین قابل تنظیم است.")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                } else if let priceStr = signal.displayPriceText {
-                    metricTile("قیمت لحظهٔ سیگنال", priceStr, monospaced: true)
-                }
+                .padding(.horizontal, 2)
             }
-            .padding(12)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+        } else if let priceStr = signal.displayPriceText {
+            metricTile("قیمت لحظهٔ سیگنال", priceStr, monospaced: true)
         }
     }
 
@@ -4062,7 +4085,8 @@ struct SignalDetailSheet: View {
     private func plan(for entry: Double) -> Result<TradePlan, Error> {
         Result {
             try TradePlan.make(signal: signal, entry: entry, ratio: effectiveRRRatio,
-                               waveBuffer: waveBuffer, priceBuffer: priceBuffer)
+                               waveBuffer: waveBuffer, priceBuffer: priceBuffer,
+                               manualStop: customStopPrice)
         }
     }
 
@@ -4271,6 +4295,8 @@ private struct SignalPositionChart: View {
     var synchronizedVisibleBars: Binding<Double>? = nil
     var onChartInteractionChange: ((Bool) -> Void)? = nil
     var onTargetPriceDrag: ((Double) -> Void)? = nil
+    var onStopPriceDrag: ((Double) -> Void)? = nil
+    var onResetLevels: (() -> Void)? = nil
     var onAnalysisState: ((_ ready: Bool, _ failed: Bool) -> Void)? = nil
     var onAnalysisLoaded: ((AnalysisGeometry?) -> Void)? = nil
     var onWitnessLoaded: ((AnalysisWitness?) -> Void)? = nil
@@ -4290,7 +4316,7 @@ private struct SignalPositionChart: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             if let levels, !isComparing {
-                TradePositionLevelsView(levels: levels, reference: signal.priceFormatted, compact: true)
+                TradePositionLevelsView(levels: levels, reference: signal.priceFormatted, compact: true, onReset: onResetLevels)
             }
             LiveChartPanel(
                 baseURL: baseURL, symbol: signal.symbol, interval: signal.timeframe,
@@ -4299,7 +4325,8 @@ private struct SignalPositionChart: View {
                 comparisonVisibleBars: isComparing ? 180 : nil,
                 synchronizedVisibleBars: synchronizedVisibleBars,
                 onChartInteractionChange: onChartInteractionChange,
-                onTargetPriceDrag: onTargetPriceDrag
+                onTargetPriceDrag: onTargetPriceDrag,
+                onStopPriceDrag: onStopPriceDrag
             )
             if let analysisError {
                 Text(isExpiredOnServer ? analysisError : "\(analysisError) محدودهٔ OTE ثبت‌شده به‌صورت زنده روی چارت نمایش داده می‌شود.")
@@ -5459,4 +5486,396 @@ struct SafariWebView: UIViewControllerRepresentable {
 
 #Preview {
     ContentView()
+}
+
+private struct SignalListGuide: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var selectedPin: Int = 1
+
+    private struct PinNote: Identifiable {
+        let id: Int
+        let numeral: String
+        let title: String
+        let summary: String
+        let color: Color
+    }
+
+    private let pinNotes: [PinNote] = [
+        PinNote(id: 1, numeral: "۱", title: "نوار رنگی و ستاره", summary: "اولویت و نوع تأیید ردیف را در یک نگاه نشان می‌دهد", color: SignalPalette.amber),
+        PinNote(id: 2, numeral: "۲", title: "تایم‌فریم و جهت", summary: "تایم‌فریم چارت و جهت معامله (لانگ / شورت)", color: SignalPalette.blue),
+        PinNote(id: 3, numeral: "۳", title: "قیمت و درصد OTE", summary: "قیمت لحظه‌ای و عمق اصلاح داخل محدوده OTE", color: .primary),
+        PinNote(id: 4, numeral: "۴", title: "امتیاز شواهد (۱/۳)", summary: "تعداد تأییدهای فعال از کل شواهد بررسی‌شده", color: SignalPalette.teal),
+        PinNote(id: 5, numeral: "۵", title: "هانت، جفت و BTC", summary: "✓ تأیید  ·  ↺✓ هانت برگشت  ·  × خلاف  ·  … انتظار", color: SignalPalette.green)
+    ]
+
+    private func pinBadge(_ number: Int, color: Color) -> some View {
+        let isSelected = selectedPin == number
+        let numeral = pinNotes.first(where: { $0.id == number })?.numeral ?? "\(number)"
+        return Button {
+            withAnimation(.easeInOut(duration: 0.18)) { selectedPin = number }
+        } label: {
+            Text(numeral)
+                .font(.system(size: 10.5, weight: .heavy))
+                .foregroundStyle(.white)
+                .frame(width: 19, height: 19)
+                .background(color, in: Circle())
+                .overlay(Circle().stroke(.white, lineWidth: isSelected ? 2 : 1))
+                .shadow(color: color.opacity(isSelected ? 0.55 : 0.25), radius: isSelected ? 4 : 1.5, y: 1)
+                .scaleEffect(isSelected ? 1.15 : 1.0)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func highlightStroke(_ pin: Int, color: Color) -> some View {
+        RoundedRectangle(cornerRadius: 8, style: .continuous)
+            .stroke(selectedPin == pin ? color : .clear, lineWidth: 1.6)
+            .padding(-3)
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    // 1. Visual Annotated Sample Card
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Label("کالبدشکافی کارت سیگنال", systemImage: "viewfinder")
+                                .font(.subheadline.bold())
+                            Spacer()
+                            Text("روی شماره‌ها بزنید")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+
+                        // Miniature real-looking signal card with numbered pins
+                        HStack(spacing: 10) {
+                            RoundedRectangle(cornerRadius: 2)
+                                .fill(SignalPalette.amber)
+                                .frame(width: 4)
+                                .padding(.vertical, 2)
+                                .overlay(alignment: .top) {
+                                    pinBadge(1, color: SignalPalette.amber)
+                                        .offset(x: 4, y: -10)
+                                }
+
+                            VStack(alignment: .leading, spacing: 8) {
+                                // Row 1
+                                HStack(spacing: 6) {
+                                    GoldenStarIcon(size: 15)
+                                    Text(verbatim: "XLM/USDT")
+                                        .font(.system(size: 15.5, weight: .bold, design: .monospaced))
+                                        .environment(\.layoutDirection, .leftToRight)
+
+                                    HStack(spacing: 4) {
+                                        Text(verbatim: "5m")
+                                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                            .padding(.horizontal, 5.5)
+                                            .padding(.vertical, 2)
+                                            .background(SignalPalette.blueBg, in: RoundedRectangle(cornerRadius: 5))
+                                            .foregroundStyle(SignalPalette.blue)
+                                        Text("شورت")
+                                            .font(.system(size: 10, weight: .bold))
+                                            .padding(.horizontal, 6.5)
+                                            .padding(.vertical, 2)
+                                            .background(SignalPalette.redBg, in: Capsule())
+                                            .foregroundStyle(SignalPalette.red)
+                                    }
+                                    .overlay(highlightStroke(2, color: SignalPalette.blue))
+                                    .overlay(alignment: .top) {
+                                        pinBadge(2, color: SignalPalette.blue)
+                                            .offset(y: -14)
+                                    }
+
+                                    Spacer(minLength: 4)
+
+                                    Text(verbatim: "0.1558")
+                                        .font(.system(size: 15, weight: .bold, design: .monospaced))
+                                        .environment(\.layoutDirection, .leftToRight)
+                                        .overlay(highlightStroke(3, color: .primary))
+                                        .overlay(alignment: .top) {
+                                            pinBadge(3, color: Color(.label))
+                                                .offset(y: -14)
+                                        }
+                                }
+
+                                // Row 2
+                                HStack(spacing: 6) {
+                                    HStack(spacing: 3) {
+                                        Image(systemName: "star.fill")
+                                            .font(.system(size: 8))
+                                        Text(verbatim: "BTC + USD")
+                                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                    }
+                                    .foregroundStyle(SignalPalette.amber)
+                                    .padding(.horizontal, 5.5)
+                                    .padding(.vertical, 2)
+                                    .background(SignalPalette.amberBg, in: Capsule())
+                                    .overlay(Capsule().stroke(SignalPalette.amberBorder, lineWidth: 0.7))
+                                    .environment(\.layoutDirection, .leftToRight)
+
+                                    Text(verbatim: "OTE BOS 5 · 75%")
+                                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                        .environment(\.layoutDirection, .leftToRight)
+
+                                    Spacer()
+
+                                    Text("۲د پیش")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+
+                                Rectangle()
+                                    .fill(Color(.separator).opacity(0.18))
+                                    .frame(height: 0.6)
+
+                                // Row 3: Evidence strip
+                                HStack(spacing: 5) {
+                                    Text(verbatim: "2/3")
+                                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                        .foregroundStyle(SignalPalette.green)
+                                        .padding(.horizontal, 5.5)
+                                        .padding(.vertical, 2)
+                                        .background(SignalPalette.greenBg, in: Capsule())
+                                        .overlay(Capsule().stroke(SignalPalette.greenBorder, lineWidth: 0.6))
+                                        .overlay(highlightStroke(4, color: SignalPalette.teal))
+                                        .overlay(alignment: .bottom) {
+                                            pinBadge(4, color: SignalPalette.teal)
+                                                .offset(y: 14)
+                                        }
+
+                                    HStack(spacing: 4) {
+                                        guideChip("هانت ↺✓", fg: SignalPalette.green, bg: SignalPalette.greenBg, border: SignalPalette.greenBorder)
+                                        guideChip("جفت BTC ✓", fg: SignalPalette.green, bg: SignalPalette.greenBg, border: SignalPalette.greenBorder)
+                                        guideChip("BTC —", fg: SignalPalette.neutral, bg: SignalPalette.neutralBg, border: SignalPalette.neutralBorder)
+                                    }
+                                    .overlay(highlightStroke(5, color: SignalPalette.green))
+                                    .overlay(alignment: .bottom) {
+                                        pinBadge(5, color: SignalPalette.green)
+                                            .offset(y: 14)
+                                    }
+                                    Spacer(minLength: 0)
+                                }
+                            }
+                        }
+                        .padding(.vertical, 16)
+                        .padding(.horizontal, 12)
+                        .background(SignalPalette.amberBg.opacity(0.35), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(SignalPalette.amberBorder, lineWidth: 0.9)
+                        )
+                        .padding(.vertical, 4)
+
+                        // Numbered 1-line explanations (tappable)
+                        VStack(spacing: 5) {
+                            ForEach(pinNotes) { note in
+                                let active = selectedPin == note.id
+                                Button {
+                                    withAnimation(.easeInOut(duration: 0.18)) { selectedPin = note.id }
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        Text(note.numeral)
+                                            .font(.system(size: 11, weight: .heavy))
+                                            .foregroundStyle(.white)
+                                            .frame(width: 20, height: 20)
+                                            .background(note.color, in: Circle())
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text(note.title)
+                                                .font(.caption.bold())
+                                                .foregroundStyle(.primary)
+                                            Text(note.summary)
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Spacer()
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 7)
+                                    .background(
+                                        active ? note.color.opacity(0.11) : Color(.secondarySystemGroupedBackground),
+                                        in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                            .stroke(active ? note.color.opacity(0.55) : Color(.separator).opacity(0.2), lineWidth: active ? 1 : 0.6)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+
+                    // 2. Visual Row Colors Legend
+                    VStack(alignment: .leading, spacing: 8) {
+                        Label("رنگ ردیف‌ها", systemImage: "paintpalette")
+                            .font(.subheadline.bold())
+
+                        VStack(spacing: 7) {
+                            colorSwatchRow(
+                                accent: SignalPalette.amber,
+                                bg: SignalPalette.amberBg.opacity(0.42),
+                                border: SignalPalette.amberBorder,
+                                icon: "star.fill",
+                                title: "طلایی ★",
+                                subtitle: "جفت هم‌جهت + قدرت موج اصلی بیشتر در هر دو چارت"
+                            )
+                            colorSwatchRow(
+                                accent: SignalPalette.teal,
+                                bg: SignalPalette.tealBg.opacity(0.30),
+                                border: SignalPalette.tealBorder,
+                                icon: "checkmark.circle.fill",
+                                title: "سبزآبی",
+                                subtitle: "جفت هم‌جهت فعال (بدون همهٔ شرط‌های طلایی)"
+                            )
+                            colorSwatchRow(
+                                accent: SignalPalette.green,
+                                bg: SignalPalette.greenBg.opacity(0.28),
+                                border: SignalPalette.greenBorder,
+                                icon: "arrow.uturn.down.circle.fill",
+                                title: "سبز · ↺✓",
+                                subtitle: "هانت برگشت (شدو از مبدأ رد شده و به OTE برگشته)"
+                            )
+                        }
+                    }
+
+                    // 3. Visual Priority Flow
+                    VStack(alignment: .leading, spacing: 8) {
+                        Label("ترتیب چینش از بالا به پایین", systemImage: "arrow.up.arrow.down")
+                            .font(.subheadline.bold())
+
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                priorityStep("۱", "هانت ↺✓", SignalPalette.green)
+                                Image(systemName: "chevron.left")
+                                    .font(.caption2.bold())
+                                    .foregroundStyle(.tertiary)
+                                priorityStep("۲", "طلایی ★", SignalPalette.amber)
+                                Image(systemName: "chevron.left")
+                                    .font(.caption2.bold())
+                                    .foregroundStyle(.tertiary)
+                                priorityStep("۳", "جفت قوی", SignalPalette.teal)
+                                Image(systemName: "chevron.left")
+                                    .font(.caption2.bold())
+                                    .foregroundStyle(.tertiary)
+                                priorityStep("۴", "جدیدترین", SignalPalette.blue)
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+
+                    // 4. Visual Wave Power Comparison
+                    VStack(alignment: .leading, spacing: 8) {
+                        Label("قدرت موج روی چارت", systemImage: "waveform.path.ecg")
+                            .font(.subheadline.bold())
+
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 10) {
+                                Text("موج اصلی")
+                                    .font(.caption2.bold())
+                                    .foregroundStyle(SignalPalette.green)
+                                    .frame(width: 58, alignment: .leading)
+                                GeometryReader { geo in
+                                    Capsule()
+                                        .fill(SignalPalette.green.opacity(0.85))
+                                        .frame(width: geo.size.width * 0.82, height: 8)
+                                        .frame(maxHeight: .infinity, alignment: .center)
+                                }
+                                .frame(height: 14)
+                                Text(verbatim: "1.4")
+                                    .font(.system(size: 12, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(SignalPalette.green)
+                            }
+
+                            HStack(spacing: 10) {
+                                Text("اصلاح")
+                                    .font(.caption2.bold())
+                                    .foregroundStyle(SignalPalette.orange)
+                                    .frame(width: 58, alignment: .leading)
+                                GeometryReader { geo in
+                                    Capsule()
+                                        .fill(SignalPalette.orange.opacity(0.85))
+                                        .frame(width: geo.size.width * 0.24, height: 8)
+                                        .frame(maxHeight: .infinity, alignment: .center)
+                                }
+                                .frame(height: 14)
+                                Text(verbatim: "0.2")
+                                    .font(.system(size: 12, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(SignalPalette.orange)
+                            }
+
+                            Text("عدد بزرگ‌تر = حرکت قوی‌تر و روان‌تر نسبت به نوسان عادی (درصد نیست)")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(12)
+                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color(.separator).opacity(0.22), lineWidth: 0.7))
+                    }
+                }
+                .padding(16)
+            }
+            .background(Color(.systemGroupedBackground))
+            .navigationTitle("راهنمای سیگنال‌ها")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("بستن") { dismiss() }
+                }
+            }
+        }
+        .environment(\.layoutDirection, .rightToLeft)
+    }
+
+    private func guideChip(_ text: String, fg: Color, bg: Color, border: Color) -> some View {
+        Text(text)
+            .font(.system(size: 9.5, weight: .semibold))
+            .foregroundStyle(fg)
+            .padding(.horizontal, 5.5)
+            .padding(.vertical, 2)
+            .background(bg, in: Capsule())
+            .overlay(Capsule().stroke(border, lineWidth: 0.6))
+    }
+
+    private func colorSwatchRow(accent: Color, bg: Color, border: Color, icon: String, title: String, subtitle: String) -> some View {
+        HStack(spacing: 10) {
+            RoundedRectangle(cornerRadius: 2)
+                .fill(accent)
+                .frame(width: 4, height: 32)
+            Image(systemName: icon)
+                .font(.system(size: 14, weight: .bold))
+                .foregroundStyle(accent)
+                .frame(width: 22)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.caption.bold())
+                    .foregroundStyle(.primary)
+                Text(subtitle)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(bg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(border, lineWidth: 0.75))
+    }
+
+    private func priorityStep(_ num: String, _ title: String, _ color: Color) -> some View {
+        HStack(spacing: 4) {
+            Text(num)
+                .font(.system(size: 10, weight: .heavy))
+                .foregroundStyle(.white)
+                .frame(width: 17, height: 17)
+                .background(color, in: Circle())
+            Text(title)
+                .font(.caption2.bold())
+                .foregroundStyle(color)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(color.opacity(0.12), in: Capsule())
+        .overlay(Capsule().stroke(color.opacity(0.35), lineWidth: 0.7))
+    }
 }
