@@ -135,6 +135,7 @@ nonisolated struct SignalMarketWitness: Codable, Hashable {
 
 nonisolated struct SignalConfluence: Codable, Hashable {
     let pairSymbol: String?
+    var pairHunt: Bool? = nil
     let pairTicker: String?
     let relation: String?
     let status: String?
@@ -177,6 +178,10 @@ nonisolated struct OriginHunt: Codable, Hashable {
 }
 
 nonisolated struct OteSignal: Codable, Identifiable, Hashable {
+    var returnHunt: Bool? = nil
+    var returnTime: Double? = nil
+    var returnTurnTime: Double? = nil
+    var returnPrice: Double? = nil
     var originHunt: OriginHunt? = nil
     var hasOriginLiquiditySweep: Bool? = nil
     var originSweepPrice: Double? = nil
@@ -619,7 +624,7 @@ final class SignalsViewModel: ObservableObject {
             if tickerKey != symKey {
                 allBySymbol[tickerKey, default: []].append(sig)
             }
-            if effectiveDecision(for: sig) != "reject" && sig.hasSlowPullbackPower {
+            if effectiveDecision(for: sig) != "reject" && (sig.returnHunt == true || sig.hasSlowPullbackPower) {
                 bySymbol[symKey, default: []].append(sig)
                 if tickerKey != symKey {
                     bySymbol[tickerKey, default: []].append(sig)
@@ -964,7 +969,7 @@ final class SignalsViewModel: ObservableObject {
         for sig in searchMatchedSignals {
             let decision = effectiveDecision(for: sig)
             // Keep historical confirmed/rejected items, but enforce impulse > pullback on active/pending signals.
-            guard decision != "pending" || sig.hasSlowPullbackPower else { continue }
+            guard decision != "pending" || sig.returnHunt == true || sig.hasSlowPullbackPower else { continue }
             let inGroup = selectedMarketGroup?.includes(sig.marketGroup) ?? true
             if inGroup {
                 allCount += 1
@@ -1007,8 +1012,11 @@ final class SignalsViewModel: ObservableObject {
                 dedupeKey: sig.dedupeKey ?? sig.id
             )
         }
-        // Dual-pair (BTC + USDT) golden/aligned signals always float to top; canonical order breaks ties.
+        // Prioritize a confirmed return after a sweep, then retain the existing pair ranking.
         let sortedSignals = keyedSignals.sorted { left, right in
+            if (left.signal.returnHunt == true) != (right.signal.returnHunt == true) {
+                return left.signal.returnHunt == true
+            }
             if left.isGolden != right.isGolden { return left.isGolden }
             if left.isStrongPair != right.isStrongPair { return left.isStrongPair }
             if left.time != right.time { return left.time > right.time }
@@ -2276,7 +2284,7 @@ nonisolated struct SignalEvidenceSummary {
         var items: [Item] = []
         let group = signal.marketGroup
 
-        let huntState: State = switch signal.hasOriginLiquiditySweep {
+        let huntState: State = switch (signal.returnHunt == true ? true : signal.hasOriginLiquiditySweep) {
         case true: .aligned
         case false: .conflict
         case nil: .unavailable
@@ -2350,31 +2358,114 @@ private struct OriginHuntLabel: View {
     let signal: OteSignal
     var detailed = false
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            if signal.hasOriginLiquiditySweep == true {
-                let kind = signal.originHunt?.kind ?? "Liq"
-                Label("هانت \(kind)", systemImage: "checkmark.circle.fill")
-                    .foregroundStyle(SignalPalette.green)
-                if detailed, let level = signal.originHunt?.level ?? signal.originSweepPrice {
-                    let price = PriceFormatterHelper.format(level, reference: signal.priceFormatted)
-                    if signal.isBuy {
-                        Text("کف قبلی \(price)")
-                    } else {
-                        Text("سقف قبلی \(price)")
-                    }
-                    if let hunt = signal.originHunt {
-                        let date = Date(timeIntervalSince1970: hunt.time)
-                        Text("تعداد هانت \(hunt.count) · کندل مبدأ \(date, format: .dateTime.month().day().hour().minute())")
-                    }
+    private static let huntDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "MMM dd · HH:mm 'UTC'"
+        return formatter
+    }()
+
+    private func huntPill(_ text: String, icon: String, color: Color, bg: Color, border: Color) -> some View {
+        HStack(spacing: 3) {
+            Image(systemName: icon)
+                .font(.system(size: 9.5, weight: .bold))
+            Text(text)
+                .font(.system(size: 10, weight: .semibold))
+                .lineLimit(1)
+        }
+        .foregroundStyle(color)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2.5)
+        .background(bg, in: Capsule())
+        .overlay(Capsule().stroke(border, lineWidth: 0.6))
+    }
+
+    @ViewBuilder
+    private func huntStatus(_ value: Bool?, kind: String? = nil) -> some View {
+        switch value {
+        case true:
+            let label = (kind.map { !$0.isEmpty } == true) ? "هانت \(kind!)" : "هانت دارد"
+            huntPill(label, icon: "checkmark.circle.fill", color: SignalPalette.green, bg: SignalPalette.greenBg, border: SignalPalette.greenBorder)
+        case false:
+            huntPill("بدون هانت", icon: "xmark.circle.fill", color: SignalPalette.red, bg: SignalPalette.redBg, border: SignalPalette.redBorder)
+        case nil:
+            huntPill("هانت نامشخص", icon: "minus.circle", color: SignalPalette.neutral, bg: SignalPalette.neutralBg, border: SignalPalette.neutralBorder)
+        }
+    }
+
+    @ViewBuilder
+    private var pairStatus: some View {
+        if let pair = signal.confluence, let ticker = pair.pairTicker {
+            let quote = pair.relation == "same" ? ticker.split(separator: "/").last.map(String.init) ?? ticker : ticker
+            let (icon, color, bg, border): (String, Color, Color, Color) = {
+                if signal.isStrongWitness {
+                    return ("checkmark.circle.fill", SignalPalette.green, SignalPalette.greenBg, SignalPalette.greenBorder)
+                } else if pair.pairHunt != nil {
+                    return ("xmark.circle.fill", SignalPalette.red, SignalPalette.redBg, SignalPalette.redBorder)
+                } else {
+                    return ("minus.circle", SignalPalette.neutral, SignalPalette.neutralBg, SignalPalette.neutralBorder)
                 }
-            } else if signal.hasOriginLiquiditySweep == false {
-                Text("بدون هانت").foregroundStyle(.secondary)
-            } else {
-                Text("هانت نامشخص").foregroundStyle(.secondary)
+            }()
+            HStack(spacing: 4) {
+                huntPill("جفت \(quote)", icon: icon, color: color, bg: bg, border: border)
+                if pair.pairHunt != nil {
+                    huntStatus(pair.pairHunt)
+                }
             }
         }
-        .font(.caption)
+    }
+
+    var body: some View {
+        let ownHunt = signal.returnHunt == true ? true : signal.hasOriginLiquiditySweep
+        let huntKind = signal.originHunt?.kind
+        VStack(alignment: .leading, spacing: 4) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 6) {
+                    huntStatus(ownHunt, kind: huntKind)
+                    pairStatus
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    huntStatus(ownHunt, kind: huntKind)
+                    pairStatus
+                }
+            }
+            if signal.returnHunt == true {
+                huntPill(
+                    "بازگشت به OTE پس از هانت",
+                    icon: "arrow.uturn.down.circle.fill",
+                    color: SignalPalette.green,
+                    bg: SignalPalette.greenBg,
+                    border: SignalPalette.greenBorder
+                )
+            }
+            if detailed, signal.returnHunt == true, signal.originHunt == nil {
+                Text(signal.isBuy
+                     ? "هانت کف مبدأ در بازگشت به OTE (شدو عبور کرده، بدنه داخل مانده)"
+                     : "هانت سقف مبدأ در بازگشت به OTE (شدو عبور کرده، بدنه داخل مانده)")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            if detailed, let level = signal.originHunt?.level ?? signal.originSweepPrice {
+                let price = PriceFormatterHelper.format(level, reference: signal.priceFormatted)
+                VStack(alignment: .leading, spacing: 2) {
+                    if signal.isBuy {
+                        Text("کف هانت‌شده: \(price)")
+                    } else {
+                        Text("سقف هانت‌شده: \(price)")
+                    }
+                    if let hunt = signal.originHunt {
+                        let sweepStamp = Self.huntDateFormatter.string(from: Date(timeIntervalSince1970: hunt.time))
+                        let pivotStamp = Self.huntDateFormatter.string(from: Date(timeIntervalSince1970: hunt.pivotTime))
+                        Text("هانت \(hunt.kind) · تعداد \(hunt.count) · کندل هانت \(sweepStamp)")
+                        Text("پیوت مبدا: \(pivotStamp)")
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            }
+        }
     }
 }
 
@@ -2446,15 +2537,13 @@ struct SignalCardRow: View {
     var body: some View {
         let dirColor: Color = signal.isBuy ? SignalPalette.green : SignalPalette.red
         let dirBg: Color = signal.isBuy ? SignalPalette.greenBg : SignalPalette.redBg
-        let accentColor: Color? = isGoldenStar ? SignalPalette.amber : (signal.hasStrongAlignedPair ? SignalPalette.teal : nil)
+        let accentColor: Color? = isGoldenStar ? SignalPalette.amber : (signal.hasStrongAlignedPair ? SignalPalette.teal : (signal.returnHunt == true ? SignalPalette.green : nil))
 
         HStack(spacing: 10) {
-            if let accentColor {
-                RoundedRectangle(cornerRadius: 2)
-                    .fill(accentColor)
-                    .frame(width: 3.5)
-                    .padding(.vertical, 2)
-            }
+            RoundedRectangle(cornerRadius: 2)
+                .fill(accentColor ?? Color.clear)
+                .frame(width: 3.5)
+                .padding(.vertical, 2)
 
             VStack(alignment: .leading, spacing: 6) {
                 // Row 1: Identity — Ticker, Timeframe, Direction, Decision / Age
@@ -2575,12 +2664,25 @@ struct SignalCardRow: View {
             }
         }
         .padding(.vertical, 8)
-        .padding(.horizontal, isDualPair ? 6 : 0)
+        .padding(.horizontal, 8)
         .background(
             isGoldenStar
-                ? SignalPalette.amberBg.opacity(0.45)
-                : (signal.hasStrongAlignedPair ? SignalPalette.tealBg.opacity(0.28) : Color.clear),
-            in: RoundedRectangle(cornerRadius: isDualPair ? 10 : 0)
+                ? SignalPalette.amberBg.opacity(0.42)
+                : (signal.hasStrongAlignedPair
+                    ? SignalPalette.tealBg.opacity(0.28)
+                    : (signal.returnHunt == true ? SignalPalette.greenBg.opacity(0.26) : Color.secondary.opacity(0.03))),
+            in: RoundedRectangle(cornerRadius: 10)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(
+                    isGoldenStar
+                        ? SignalPalette.amberBorder
+                        : (signal.hasStrongAlignedPair
+                            ? SignalPalette.tealBorder
+                            : (signal.returnHunt == true ? SignalPalette.greenBorder : Color(.separator).opacity(0.22))),
+                    lineWidth: 0.7
+                )
         )
     }
 }
@@ -3404,6 +3506,7 @@ struct SignalDetailSheet: View {
                             mainDirection: signal.direction,
                             mainSymbol: signal.symbol,
                             witness: pairedAnalysis,
+                            parentPairHunt: signal.confluence?.pairHunt,
                             signals: vm.signals,
                             decisionForSignal: { vm.effectiveDecision(for: $0) },
                             compact: true,
@@ -3441,8 +3544,35 @@ struct SignalDetailSheet: View {
             }
             .task(id: signal.id) {
                 customRRRatio = nil
-                if let pngURL = chartImageURL {
-                    await SignalChartCache.shared.prefetch(url: pngURL)
+                let baseURL = vm.cleanedBaseURL
+                let pairToPrefetch = pairedSymbol
+                let tf = signal.timeframe
+                let mainSym = signal.symbol
+                let isCrypto = signal.category == "crypto" || signal.category == "crypto_btc"
+                    || (signal.category == nil && (mainSym.uppercased().hasSuffix("USDT") || mainSym.uppercased().hasSuffix("BTC")))
+                await withTaskGroup(of: Void.self) { group in
+                    if let pngURL = chartImageURL {
+                        group.addTask {
+                            await SignalChartCache.shared.prefetch(url: pngURL)
+                        }
+                    }
+                    if let pairToPrefetch, !baseURL.isEmpty {
+                        group.addTask(priority: .utility) {
+                            await CandleFeed.prefetch(
+                                baseURL: baseURL,
+                                symbol: pairToPrefetch,
+                                interval: tf,
+                                requiresFreshCrypto: isCrypto
+                            )
+                        }
+                        group.addTask(priority: .utility) {
+                            _ = await PairConfluenceService.fetch(
+                                baseURL: baseURL,
+                                symbol: mainSym,
+                                timeframe: tf
+                            )
+                        }
+                    }
                 }
             }
             .fullScreenCover(isPresented: $showFullscreenChart) {
@@ -4223,6 +4353,7 @@ private struct PairedSignalChartSheet: View {
     /// analysis (OTE zone / trend) even when no active pair signal exists.
     let mainSymbol: String?
     let witness: AnalysisWitness?
+    var parentPairHunt: Bool? = nil
     var signals: [OteSignal] = []
     var decisionForSignal: (OteSignal) -> String = { $0.decision }
     var compact = false
@@ -4251,6 +4382,7 @@ private struct PairedSignalChartSheet: View {
         mainDirection: String,
         mainSymbol: String? = nil,
         witness: AnalysisWitness?,
+        parentPairHunt: Bool? = nil,
         signals: [OteSignal] = [],
         decisionForSignal: @escaping (OteSignal) -> String = { $0.decision },
         compact: Bool = false,
@@ -4264,6 +4396,7 @@ private struct PairedSignalChartSheet: View {
         self.mainDirection = mainDirection
         self.mainSymbol = mainSymbol
         self.witness = witness
+        self.parentPairHunt = parentPairHunt
         self.signals = signals
         self.decisionForSignal = decisionForSignal
         self.compact = compact
@@ -4502,6 +4635,7 @@ private struct PairedSignalChartSheet: View {
             LiveChartPanel(
                 baseURL: baseURL, symbol: pair, interval: activeInterval,
                 overlay: activeOverlay, fixedHeight: compact ? 240 : 350, analysis: geometry,
+                originHunt: matchedSignal?.originHunt,
                 signal: matchedSignal,
                 customServerHeader: ServerTradeChartHeader(
                     ticker: headerTicker, timeframe: chartIntervalLabel(activeInterval),
@@ -4514,6 +4648,24 @@ private struct PairedSignalChartSheet: View {
                 synchronizedVisibleBars: synchronizedVisibleBars
             )
             .id("\(pair)|\(activeInterval)")
+
+            if isBaseTf, let parentPairHunt {
+                let (text, icon, color, bg, border): (String, String, Color, Color, Color) = parentPairHunt
+                    ? ("هانت جفت در ساختار \(chartIntervalLabel(activeInterval)) تأیید شده", "checkmark.circle.fill", SignalPalette.green, SignalPalette.greenBg, SignalPalette.greenBorder)
+                    : ("بدون هانت در جفت \(chartIntervalLabel(activeInterval))", "xmark.circle.fill", SignalPalette.red, SignalPalette.redBg, SignalPalette.redBorder)
+                HStack(spacing: 5) {
+                    Image(systemName: icon)
+                        .font(.caption2.bold())
+                    Text(text)
+                        .font(.caption2.weight(.semibold))
+                    Spacer(minLength: 0)
+                }
+                .foregroundStyle(color)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(bg, in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(border, lineWidth: 0.6))
+            }
 
             if let cw = confluence {
                 HStack(spacing: 6) {
@@ -4643,25 +4795,35 @@ private struct PairedSignalChartSheet: View {
                 selectedTimeframe = fallbackTf
             }
         }
-        .task(id: "\(scenePhase == .active)|\(baseURL)|\(mainSymbol ?? "")|\(pair)|\(timeframe)") {
+        .task(id: "\(scenePhase == .active)|\(baseURL)|\(mainSymbol ?? "")|\(pair)|\(activeInterval)") {
             guard scenePhase == .active, let mainSymbol, !mainSymbol.isEmpty else { return }
-            let tfs = timeframes.map(\.id)
-            for tf in tfs { loadingConfluenceTfs.insert(tf) }
-            await withTaskGroup(of: (String, PairConfluenceSnapshot?).self) { group in
-                for tf in tfs {
-                    group.addTask {
-                        (tf, await PairConfluenceService.fetch(baseURL: baseURL, symbol: mainSymbol, timeframe: tf))
-                    }
-                }
-                for await (tf, snapshot) in group {
-                    if Task.isCancelled { return }
-                    loadingConfluenceTfs.remove(tf)
-                    guard let snapshot else { continue }
-                    confluenceSnapshotsByTf[tf] = snapshot
+            let targetTf = activeInterval
+            if confluenceSnapshotsByTf[targetTf] == nil {
+                loadingConfluenceTfs.insert(targetTf)
+                let snapshot = await PairConfluenceService.fetch(baseURL: baseURL, symbol: mainSymbol, timeframe: targetTf)
+                if Task.isCancelled { return }
+                loadingConfluenceTfs.remove(targetTf)
+                if let snapshot {
+                    confluenceSnapshotsByTf[targetTf] = snapshot
                     let matched = snapshot.witnesses.first { $0.symbol.uppercased() == pair.uppercased() }
                         ?? snapshot.witnesses.first { $0.role == "pair" }
-                    confluenceWitnessesByTf[tf] = matched
+                    confluenceWitnessesByTf[targetTf] = matched
                 }
+            }
+            // Fetch remaining timeframe dots gently after active timeframe resolves so initial candle load stays fast.
+            let remaining = timeframes.map(\.id).filter { $0 != targetTf && confluenceSnapshotsByTf[$0] == nil }
+            for tf in remaining {
+                try? await Task.sleep(for: .milliseconds(250))
+                if Task.isCancelled { return }
+                loadingConfluenceTfs.insert(tf)
+                let snapshot = await PairConfluenceService.fetch(baseURL: baseURL, symbol: mainSymbol, timeframe: tf)
+                if Task.isCancelled { return }
+                loadingConfluenceTfs.remove(tf)
+                guard let snapshot else { continue }
+                confluenceSnapshotsByTf[tf] = snapshot
+                let matched = snapshot.witnesses.first { $0.symbol.uppercased() == pair.uppercased() }
+                    ?? snapshot.witnesses.first { $0.role == "pair" }
+                confluenceWitnessesByTf[tf] = matched
             }
         }
         .task(id: "\(scenePhase == .active)|\(baseURL)|\(pair)|\(activeInterval)|\(matchedSignal?.id ?? "")") {

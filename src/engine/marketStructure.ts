@@ -23,6 +23,35 @@ import type {
 } from '../types/market.ts';
 import { getSymbolInfo } from './symbolCatalog.ts';
 
+// A second approach must come from beyond 78.6%, after a separate first visit.
+// Only a wick may cross the origin. Never revive a completed or body-broken wave.
+export function findOteReturn(bars: readonly Candle[], end: number, origin: number, extreme: number) {
+  const long = origin < extreme;
+  const near = extreme + (origin - extreme) * 0.618;
+  const far = extreme + (origin - extreme) * 0.786;
+  const touches = (bar: Candle) => bar.low <= Math.max(near, far) && bar.high >= Math.min(near, far);
+  let entry = bars.length - 1;
+  if (entry <= end || !touches(bars[entry])) return;
+  while (entry > end + 1 && touches(bars[entry - 1])) entry--;
+  if (entry <= end + 1 || !(long ? bars[entry - 1].high < far : bars[entry - 1].low > far)) return;
+  let visited = false;
+  let turn = -1;
+  for (let i = end + 1; i < bars.length; i++) {
+    const b = bars[i];
+    if (long ? b.close < origin : b.close > origin) return;
+    if (visited && (long ? b.high > extreme : b.low < extreme)) return;
+    if (i >= entry) continue;
+    if (touches(b)) {
+      visited = true;
+      turn = -1;
+    }
+    if (visited && (turn < 0 || (long ? b.low < bars[turn].low : b.high > bars[turn].high))) turn = i;
+  }
+  if (turn < 0) return;
+  const price = long ? bars[turn].low : bars[turn].high;
+  return { turn, price, entry, hunt: long ? price < origin : price > origin };
+}
+
 // The fib origin must reclaim a pre-existing level itself. Later pullback bars
 // cannot turn a missed origin into a hunt. Candle times are Unix seconds.
 export function detectOriginHunt(
@@ -631,15 +660,11 @@ export function analyzeMarketStructure(
         }
         const keepSustainedPullback = sustainedCounterBosCount >= 2;
 
-        // Erase failed counter-trend blips & unconfirmed liquidity sweeps;
+        // Keep historical wick sweeps even when a later BOS removes minor breaks;
         // if a sustained multi-wave pullback trend existed, preserve its bullish pullback breaks & pivots.
         for (let j = breaks.length - 1; j >= 0; j--) {
           const prevBrk = breaks[j];
           if (prevBrk.breakIndex < state.legStartIdx) break;
-          if (prevBrk.type === 'CHoCH / Liq' && prevBrk.direction === 'bullish') {
-            breaks.splice(j, 1);
-            continue;
-          }
           if (keepSustainedPullback) {
             // Preserve both the sustained counter-trend pullback wave AND its internal bearish
             // reversal/continuation breaks descending from the pullback peak to the Major BOS.
@@ -777,6 +802,7 @@ export function analyzeMarketStructure(
         breaks.push({
           id: `liq-dn-${i}`,
           type: 'CHoCH / Liq',
+          sweptLevel: 'BOS',
           direction: 'bearish',
           pivotId: targetLow.id,
           pivotIndex: targetLow.index,
@@ -800,6 +826,7 @@ export function analyzeMarketStructure(
         breaks.push({
           id: `liq-up-${i}`,
           type: 'CHoCH / Liq',
+          sweptLevel: 'CHoCH M',
           direction: 'bullish',
           pivotId: protectedHigh.id,
           pivotIndex: protectedHigh.index,
@@ -1082,10 +1109,6 @@ export function analyzeMarketStructure(
         for (let j = breaks.length - 1; j >= 0; j--) {
           const prevBrk = breaks[j];
           if (prevBrk.breakIndex < state.legStartIdx) break;
-          if (prevBrk.type === 'CHoCH / Liq' && prevBrk.direction === 'bearish') {
-            breaks.splice(j, 1);
-            continue;
-          }
           if (keepSustainedPullback) {
             // Preserve both the sustained counter-trend pullback wave AND its internal bullish
             // reversal/continuation breaks rising from the pullback trough to the Major BOS.
@@ -1223,6 +1246,7 @@ export function analyzeMarketStructure(
         breaks.push({
           id: `liq-up-${i}`,
           type: 'CHoCH / Liq',
+          sweptLevel: 'BOS',
           direction: 'bullish',
           pivotId: targetHigh.id,
           pivotIndex: targetHigh.index,
@@ -1246,6 +1270,7 @@ export function analyzeMarketStructure(
         breaks.push({
           id: `liq-dn-${i}`,
           type: 'CHoCH / Liq',
+          sweptLevel: 'CHoCH M',
           direction: 'bearish',
           pivotId: protectedLow.id,
           pivotIndex: protectedLow.index,
@@ -2297,7 +2322,8 @@ export function analyzeMarketStructure(
     endIndex: number,
     endPrice: number,
     fib618: number,
-    fib786: number
+    fib786: number,
+    revisit?: ReturnType<typeof findOteReturn>
   ): { comparison?: OtePowerComparison; flag?: OteFlagPattern } => {
     const latestIdx = candles.length - 1;
     if (latestIdx <= endIndex) return {};
@@ -2333,21 +2359,28 @@ export function analyzeMarketStructure(
           : Math.max(zoneLow, Math.min(zoneHigh, latestBar.high));
     }
 
-    const pullbackBars = peakIdx - endIndex;
+    const fromIndex = revisit?.turn ?? endIndex;
+    const fromPrice = revisit?.price ?? endPrice;
+    const approach = !revisit ? direction : direction === 'bullish' ? 'bearish' : 'bullish';
+    if (revisit) {
+      peakIdx = latestIdx;
+      peakPrice = isLatestInsideClose ? latestBar.close : direction === 'bullish' ? zoneLow : zoneHigh;
+    }
+    const pullbackBars = peakIdx - fromIndex;
     const pullbackDelta =
-      direction === 'bullish' ? Math.max(0, endPrice - peakPrice) : Math.max(0, peakPrice - endPrice);
+      approach === 'bullish' ? Math.max(0, fromPrice - peakPrice) : Math.max(0, peakPrice - fromPrice);
 
     // Measure ANY pullback that has reached >= 35% retracement (even 1-2 violent bars!)
     // so fast 1-2 bar crashes into OTE are properly measured and blocked instead of skipping comparison.
-    if (pullbackBars < 1 || pullbackDelta < impulseDelta * 0.35) return {};
+    if (pullbackBars < 1 || pullbackDelta <= 0 || (!revisit && pullbackDelta < impulseDelta * 0.35)) return {};
 
     const safeC = Math.max(Math.abs(peakPrice), 1e-12);
-    const pullbackLog = Math.abs(Math.log(safeC / safeB));
+    const pullbackLog = Math.abs(Math.log(safeC / Math.max(Math.abs(fromPrice), 1e-12)));
     if (pullbackLog <= 1e-12) return {};
 
     // 1. Unified Sharp-vs-Grinding Wave Power (exact same measurement for both chart badge & OTE comparison)
     const rawImpulsePower = computeWavePowerRaw(startIndex, endIndex, startPrice, endPrice);
-    const rawPullbackPower = computeWavePowerRaw(endIndex, peakIdx, endPrice, peakPrice);
+    const rawPullbackPower = computeWavePowerRaw(fromIndex, peakIdx, fromPrice, peakPrice);
     const impulsePower = Math.max(0.1, Number(rawImpulsePower.toFixed(1)));
     const pullbackPower = Math.max(0.1, Number(rawPullbackPower.toFixed(1)));
 
@@ -2358,16 +2391,16 @@ export function analyzeMarketStructure(
 
     // 3. Kaufman Efficiency Ratio Dominance (E1 / E2) — sharp straight impulse vs choppy grinding pullback
     const eff1 = computePathEfficiency(startIndex, endIndex, impulseDelta);
-    const eff2 = computePathEfficiency(endIndex, peakIdx, pullbackDelta);
+    const eff2 = computePathEfficiency(fromIndex, peakIdx, pullbackDelta);
     const efficiencyRatio = clampVal(eff1 / Math.max(0.08, eff2), 0.2, 10);
 
     // 4. Arrival Braking Check: speed of the last k=5 bars leading INTO C_peak vs impulse speed
     const kArrival = Math.min(5, pullbackBars);
-    const refIdx = Math.max(endIndex, peakIdx - kArrival);
+    const refIdx = Math.max(fromIndex, peakIdx - kArrival);
     const refBar = candles[refIdx];
-    const refPrice = refIdx === endIndex ? endPrice : (refBar?.close ?? endPrice);
+    const refPrice = refIdx === fromIndex ? fromPrice : (refBar?.close ?? fromPrice);
     const arrivalMove =
-      direction === 'bullish'
+      approach === 'bullish'
         ? Math.max(0, refPrice - peakPrice)
         : Math.max(0, peakPrice - refPrice);
     const arrivalRefPrice = Math.max(Math.abs(refPrice), 1e-12);
@@ -2493,7 +2526,8 @@ export function analyzeMarketStructure(
     if (hasOriginBeenBroken(brk.breakIndex, startPrice, brk.direction)) return null;
     const fib618 = endPrice + (startPrice - endPrice) * 0.618;
     const fib786 = endPrice + (startPrice - endPrice) * 0.786;
-    if (hasOteBeenMitigated(endIndex, startPrice, endPrice, fib618, brk.direction)) return null;
+    const revisit = findOteReturn(candles, endIndex, startPrice, endPrice);
+    if (!revisit && hasOteBeenMitigated(endIndex, startPrice, endPrice, fib618, brk.direction)) return null;
     const { comparison, flag } = computeOteAnalysis(
       brk.direction,
       startIndex,
@@ -2501,7 +2535,8 @@ export function analyzeMarketStructure(
       endIndex,
       endPrice,
       fib618,
-      fib786
+      fib786,
+      revisit
     );
     const originSweep = detectOriginHunt(candles, pivots, breaks, brk.direction, startIndex);
     return {
@@ -2524,6 +2559,10 @@ export function analyzeMarketStructure(
       fib786,
       comparison,
       flag,
+      ...(revisit ? {
+        returnTime: candles[revisit.entry].time, returnHunt: revisit.hunt,
+        returnIndex: revisit.turn, returnPrice: revisit.price,
+      } : {}),
       hasOriginLiquiditySweep: !!originSweep,
       ...(originSweep ? {
         originHunt: originSweep,
@@ -2620,6 +2659,29 @@ export function analyzeMarketStructure(
     }
   }
 
+  // On higher timeframes a newer break can coexist with an older major leg.
+  // Keep the most recent still-valid overlapping leg per direction.
+  if (_timeframe === '4h' || _timeframe === '1d') {
+    const latest = candles[candles.length - 1];
+    const covered = new Set<string>();
+    for (let i = majorStructuralEvents.length - 2; i >= 0 && covered.size < 2; i--) {
+      const event = majorStructuralEvents[i];
+      if (covered.has(event.direction)) continue;
+      const start = scanExtremum(Math.min(event.pivotIndex + 1, event.breakIndex), event.breakIndex,
+        event.direction === 'bullish' ? 'low' : 'high');
+      const end = findImpulseWaveEnd(event.breakIndex, start.price, event.direction,
+        Math.max(atrCurrent * 1.8, Math.abs(start.price) * minPct));
+      const a = end.price + (start.price - end.price) * 0.618;
+      const b = end.price + (start.price - end.price) * 0.786;
+      if (latest.low > Math.max(a, b) || latest.high < Math.min(a, b)) continue;
+      const zone = buildOteZone(event.type === 'BOS' ? 'BOS' : 'CHoCH', 'major', event,
+        start.idx, start.price, end.idx, end.price);
+      if (!zone || oteZones.some(z => z.startTime === zone.startTime && z.endTime === zone.endTime)) continue;
+      oteZones.push(zone);
+      covered.add(event.direction);
+    }
+  }
+
   // Sub-wave scope (OTE CH m / sub OTE BOS):
   // 1) Prefer the latest visible active-TF sub-break strictly AFTER latestMajorEvent.breakIndex.
   // 2) If none occurred after latestMajorEvent.breakIndex, preserve the latest SAME-DIRECTION visible
@@ -2705,6 +2767,43 @@ export function analyzeMarketStructure(
     }
   }
 
+  // A fib origin can be swept even if it was never the protected major pivot.
+  // Keep its actual structural tier and retain the line after the OTE has expired.
+  for (const event of confirmedBreaks) {
+    if (event.type !== 'CHoCH m' || !isVisibleActiveSubBreak(event)) continue;
+    const bullish = event.direction === 'bullish';
+    const origin = scanExtremum(Math.min(event.pivotIndex + 1, event.breakIndex),
+      event.breakIndex, bullish ? 'low' : 'high');
+    for (let k = event.breakIndex + 1; k < candles.length; k++) {
+      const bar = candles[k];
+      if (bullish ? bar.close < origin.price : bar.close > origin.price) break;
+      if (bullish ? bar.low >= origin.price : bar.high <= origin.price) continue;
+      if (!breaks.some(b => !b.bodyConfirmed && b.breakIndex === k && b.level === origin.price)) {
+        breaks.push({
+          id: `liq-origin-${origin.idx}-${k}`, type: 'CHoCH / Liq', sweptLevel: 'CHoCH m',
+          direction: bullish ? 'bearish' : 'bullish', pivotId: `origin-${origin.idx}`,
+          pivotIndex: origin.idx, pivotTime: candles[origin.idx].time, level: origin.price,
+          breakIndex: k, breakTime: bar.time, breakClose: bar.close, bodyConfirmed: false,
+          breakWick: bullish ? bar.low : bar.high, note: 'Minor CHoCH origin swept and reclaimed.',
+        });
+      }
+      break;
+    }
+  }
+  // A later body break supersedes the wick marker on that exact pivot.
+  // Keep the historical sweep for structure calculations, but draw only the break.
+  const brokenAt = new Map<string, number>();
+  for (const b of confirmedBreaks) {
+    if (!b.isLowerTfOverlay) brokenAt.set(`${b.pivotTime}:${b.level}:${b.direction}`, b.breakIndex);
+  }
+  for (let i = breaks.length - 1; i >= 0; i--) {
+    const b = breaks[i];
+    if (!b.sweptLevel || b.bodyConfirmed) continue;
+    const broken = brokenAt.get(`${b.pivotTime}:${b.level}:${b.direction}`);
+    if (broken !== undefined && broken > b.breakIndex) breaks.splice(i, 1);
+  }
+  breaks.sort((a, b) => a.breakIndex - b.breakIndex);
+
   // Ensure EVERY active OTE zone (both major OTE BOS/CH and sub-wave OTE CH/BOS) explicitly displays
   // clean wave-power badges on BOTH its exact Impulse leg (A -> B that triggered the break) AND its
   // exact Pullback leg (B -> C_peak arriving at the OTE zone), with exact matching power numbers.
@@ -2740,21 +2839,21 @@ export function analyzeMarketStructure(
       cmp.peakIndex > zone.endIndex
     ) {
       const pbDir: 'bullish' | 'bearish' =
-        zone.direction === 'bullish' ? 'bearish' : 'bullish';
+        zone.returnTime ? zone.direction : zone.direction === 'bullish' ? 'bearish' : 'bullish';
       const existingPb = waveLegs.find(
         (w) =>
           w.direction === pbDir &&
-          Math.abs(w.startIndex - zone.endIndex) <= 2 &&
+          Math.abs(w.startIndex - (zone.returnIndex ?? zone.endIndex)) <= 2 &&
           Math.abs(w.endIndex - cmp.peakIndex!) <= 2
       );
       if (existingPb) {
         existingPb.power = cmp.pullbackPower;
       } else {
         const pbLeg = buildWaveLeg(
-          `wave-ote-pb-${zone.scope}-${zone.endIndex}-${cmp.peakIndex}`,
-          zone.endIndex,
+          `wave-ote-pb-${zone.scope}-${(zone.returnIndex ?? zone.endIndex)}-${cmp.peakIndex}`,
+          (zone.returnIndex ?? zone.endIndex),
           cmp.peakIndex,
-          zone.endPrice,
+          (zone.returnPrice ?? zone.endPrice),
           cmp.peakPrice,
           true
         );

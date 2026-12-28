@@ -78,3 +78,21 @@ test('promotion message includes BTC and explicit total statuses', async () => {
 test('requires configuration before network calls', async () => {
   await assert.rejects(() => collectSignalNotifications({ ...config, botToken: '', fetcher: () => { throw Error('called'); } }));
 });
+
+test('a qualified BTC hunt can be delivered without a paired witness', async () => {
+  const item = { ...hit, symbol: 'BTCUSDT', ticker: 'BTC/USDT', returnTime: 123,
+    returnHunt: true, impulsePower: 2, pullbackPower: 1, confluence: null };
+  let calls = 0;
+  const result = await collectSignalNotifications({ ...config, fetcher: async (_, options) => {
+    calls++;
+    if (calls === 1) return Response.json({ ok: true, items: [item], totalActiveCount: 1,
+      lastScanAtMs: 2000, scanCoverage: { scanAtMs: 2000, successfulPairs: ['BTCUSDT:1d'] } });
+    if (calls === 2) {
+      assert.equal(JSON.parse(options.body).observations[0].notify_hunt, true);
+      return Response.json([{ type: 'initial', signal: item }]);
+    }
+    assert.match(JSON.parse(options.body).text, /هانت/);
+    return Response.json({ ok: true });
+  } });
+  assert.equal(result.sent, 1);
+});

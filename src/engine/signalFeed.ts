@@ -85,6 +85,8 @@ export interface FeedSignalItem {
   label: OteLabel;
   bosNumber?: number;
   hasOriginLiquiditySweep?: boolean;
+  returnTime?: number;
+  returnHunt?: boolean;
   originHunt?: OteScanHit['originHunt'];
   originSweepPrice?: number;
   strategy: SignalStrategyInfo;
@@ -306,6 +308,7 @@ export function normalizeFeedQueryFilters(raw: Record<string, unknown>): FeedQue
 
 export function sortHitsCanonically(hits: OteScanHit[]): OteScanHit[] {
   return [...hits].sort((a, b) => {
+    if (!!a.returnHunt !== !!b.returnHunt) return a.returnHunt ? -1 : 1;
     if (b.detectedAt !== a.detectedAt) return b.detectedAt - a.detectedAt;
     const confA = a.confluence?.status === 'strong_ote' ? 1 : 0;
     const confB = b.confluence?.status === 'strong_ote' ? 1 : 0;
@@ -381,6 +384,8 @@ function computeSnapshotContentHash(
       orderIndex: i.orderIndex,
       bosNumber: i.bosNumber ?? null,
       hasOriginLiquiditySweep: i.hasOriginLiquiditySweep ?? null,
+      returnTime: i.returnTime,
+      returnHunt: i.returnHunt,
       originHunt: i.originHunt ?? null,
       originSweepPrice: i.originSweepPrice ?? null,
       price: i.price,
@@ -396,6 +401,7 @@ function computeSnapshotContentHash(
       telegramSent: i.telegram.sent,
       telegramError: i.telegram.lastError,
       hasConfirmedSnapshot: i.hasConfirmedSnapshot,
+      pairHunt: i.confluence?.pairHunt,
       confluenceStatus: i.confluence?.status ?? null,
       confluencePairDirection: i.confluence?.pairDirection ?? null,
       confluenceMarketWitnesses: (i.confluence?.marketWitnesses ?? []).map((w) => ({
@@ -643,7 +649,7 @@ export class SignalFeedStore {
 
   private buildFeedItems(hits: OteScanHit[]): FeedSignalItem[] {
     const validHits = sortHitsCanonically(
-      hits.filter((h) => h.comparison && h.comparison.impulsePower > h.comparison.pullbackPower)
+      hits.filter((h) => h.returnHunt || (h.comparison && h.comparison.impulsePower > h.comparison.pullbackPower))
     );
 
     const seenZoneIds = new Set<string>();
@@ -779,6 +785,8 @@ export class SignalFeedStore {
         label: hit.label,
         ...(validBosNumber !== undefined ? { bosNumber: validBosNumber } : {}),
         hasOriginLiquiditySweep: hit.hasOriginLiquiditySweep,
+        returnTime: hit.returnTime,
+        returnHunt: hit.returnHunt,
         originHunt: hit.originHunt,
         ...(validOriginSweepPrice !== undefined ? { originSweepPrice: validOriginSweepPrice } : {}),
         strategy,

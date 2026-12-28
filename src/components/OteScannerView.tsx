@@ -375,6 +375,7 @@ export const OteScannerView: React.FC<OteScannerViewProps> = ({
         return true;
       })
       .sort((a, b) => {
+        if (!!a.returnHunt !== !!b.returnHunt) return a.returnHunt ? -1 : 1;
         if (b.detectedAt !== a.detectedAt) return b.detectedAt - a.detectedAt;
         const confA = a.confluence?.status === 'strong_ote' ? 1 : 0;
         const confB = b.confluence?.status === 'strong_ote' ? 1 : 0;

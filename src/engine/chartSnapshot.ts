@@ -386,9 +386,9 @@ export function renderOteChartSnapshot(opts: ChartSnapshotOptions): ChartSnapsho
     const by = priceToY(brk.level);
     if (by < plotY - 4 || by > plotY + plotH + 4) return;
 
-    const color = brk.direction === 'bullish' ? '#059669' : '#DC2626';
+    const color = brk.sweptLevel ? '#D97706' : brk.direction === 'bullish' ? '#059669' : '#DC2626';
     const isCh = brk.type !== 'BOS';
-    const text =
+    const text = brk.sweptLevel ? `Liq · ${brk.sweptLevel}` :
       brk.type === 'BOS'
         ? typeof brk.bosNumber === 'number' && Number.isInteger(brk.bosNumber) && brk.bosNumber >= 1
           ? `BOS ${brk.bosNumber}`
@@ -439,7 +439,7 @@ export function renderOteChartSnapshot(opts: ChartSnapshotOptions): ChartSnapsho
 
   // Draw non-trigger breaks first so the trigger break sits cleanly on top
   for (const brk of analysis.breaks) {
-    if (!brk.bodyConfirmed || brk.isLowerTfOverlay) continue;
+    if (brk.isLowerTfOverlay || (!brk.bodyConfirmed && !brk.sweptLevel)) continue;
     if (triggerBreak && brk.id === triggerBreak.id) continue;
     if (brk.breakIndex < startIdx || brk.pivotIndex > latestIdx) continue;
     drawBreakLine(brk, false);
@@ -577,8 +577,9 @@ export function renderOteChartSnapshot(opts: ChartSnapshotOptions): ChartSnapsho
     const originIsLow = isBull;
     const originBadgeText = `ORIGIN ${formatPrice(zone.startPrice, symDef.id)}`;
     const hasLiq = zone.hasOriginLiquiditySweep === true;
+    const liqText = zone.originHunt?.kind ?? 'Liq';
     const obw = Math.max(76, originBadgeText.length * 6.8 + 14);
-    const liqW = hasLiq ? 28 : 0;
+    const liqW = hasLiq ? Math.max(28, liqText.length * 6.5 + 12) : 0;
     const liqGap = hasLiq ? 4 : 0;
     const totalW = obw + liqGap + liqW;
     const obh = 19;
@@ -597,8 +598,58 @@ export function renderOteChartSnapshot(opts: ChartSnapshotOptions): ChartSnapsho
     if (hasLiq) {
       const liqX = obx + obw + liqGap;
       svg.push(
-        `<rect x="${liqX.toFixed(1)}" y="${oby.toFixed(1)}" width="${liqW}" height="${obh}" rx="4" fill="#FEF3C7" stroke="#D97706" stroke-width="1.1"/>`,
-        `<text x="${(liqX + liqW / 2).toFixed(1)}" y="${(oby + 13.2).toFixed(1)}" text-anchor="middle" font-family="${MONO_FONT}" font-size="9.8" font-weight="700" fill="#92400E">Liq</text>`
+        `<rect x="${liqX.toFixed(1)}" y="${oby.toFixed(1)}" width="${liqW.toFixed(1)}" height="${obh}" rx="4" fill="#FEF3C7" stroke="#D97706" stroke-width="1.1"/>`,
+        `<text x="${(liqX + liqW / 2).toFixed(1)}" y="${(oby + 13.2).toFixed(1)}" text-anchor="middle" font-family="${MONO_FONT}" font-size="9.8" font-weight="700" fill="#92400E">${esc(liqText)}</text>`
+      );
+    }
+  }
+
+  // 6b. Explicit Amber Hunt Overlays (Origin Hunt + Return Hunt) on Server PNG/SVG
+  if (zone.originHunt && Number.isFinite(zone.originHunt.level)) {
+    const oh = zone.originHunt;
+    let pivIdx = -1;
+    let pivDiff = Infinity;
+    for (let i = 0; i < analysis.candles.length; i++) {
+      const d = Math.abs(analysis.candles[i].time - oh.pivotTime);
+      if (d < pivDiff) { pivDiff = d; pivIdx = i; }
+    }
+    const ly = priceToY(oh.level);
+    const sx = idxToX(zone.startIndex);
+    const px = pivIdx >= startIdx ? idxToX(pivIdx) : plotX;
+    const x1 = Math.max(plotX, Math.min(px, sx));
+    const x2 = Math.min(plotX + plotW, Math.max(px, sx));
+    if (x2 > x1 && ly >= plotY && ly <= plotY + plotH) {
+      const hLbl = oh.count > 1 ? `Liq · ${oh.kind} ×${oh.count}` : `Liq · ${oh.kind}`;
+      const bw = Math.max(54, hLbl.length * 6.4 + 12);
+      const bx = Math.max(plotX + 4, Math.min(plotX + plotW - bw - 4, (x1 + x2) / 2 - bw / 2));
+      const by = isBull ? Math.min(plotY + plotH - 20, ly + 6) : Math.max(plotY + 4, ly - 22);
+      svg.push(
+        `<line x1="${x1.toFixed(1)}" y1="${ly.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${ly.toFixed(1)}" stroke="#D97706" stroke-width="1.8" stroke-dasharray="5 3"/>`,
+        `<circle cx="${sx.toFixed(1)}" cy="${ly.toFixed(1)}" r="4.2" fill="#FEF3C7" stroke="#92400E" stroke-width="1.8"/>`,
+        pivIdx >= startIdx ? `<circle cx="${px.toFixed(1)}" cy="${ly.toFixed(1)}" r="3.6" fill="#FFFFFF" stroke="#D97706" stroke-width="1.8"/>` : '',
+        `<rect x="${bx.toFixed(1)}" y="${by.toFixed(1)}" width="${bw.toFixed(1)}" height="16" rx="4" fill="#FEF3C7" stroke="#D97706" stroke-width="1"/>`,
+        `<text x="${(bx + bw / 2).toFixed(1)}" y="${(by + 11.5).toFixed(1)}" text-anchor="middle" font-family="${MONO_FONT}" font-size="9.2" font-weight="700" fill="#92400E">${esc(hLbl)}</text>`
+      );
+    }
+  }
+  if (zone.returnHunt === true && zone.returnIndex != null && zone.returnPrice != null) {
+    const ox = zone.startIndex >= startIdx ? idxToX(zone.startIndex) : plotX;
+    const tx = idxToX(zone.returnIndex);
+    const oy = priceToY(zone.startPrice);
+    const ty = priceToY(zone.returnPrice);
+    const x1 = Math.max(plotX, Math.min(ox, tx));
+    const x2 = Math.min(plotX + plotW, Math.max(ox, tx));
+    if (x2 >= x1 && tx >= plotX && tx <= plotX + plotW) {
+      const rLbl = 'Liq · Return';
+      const bw = 82;
+      const bx = Math.max(plotX + 4, Math.min(plotX + plotW - bw - 4, (x1 + x2) / 2 - bw / 2));
+      const by = isBull ? Math.min(plotY + plotH - 20, Math.max(oy, ty) + 6) : Math.max(plotY + 4, Math.min(oy, ty) - 22);
+      svg.push(
+        `<line x1="${x1.toFixed(1)}" y1="${oy.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${oy.toFixed(1)}" stroke="#D97706" stroke-width="1.8" stroke-dasharray="5 3"/>`,
+        `<line x1="${tx.toFixed(1)}" y1="${oy.toFixed(1)}" x2="${tx.toFixed(1)}" y2="${ty.toFixed(1)}" stroke="#D97706" stroke-width="1.8"/>`,
+        `<circle cx="${tx.toFixed(1)}" cy="${ty.toFixed(1)}" r="4.5" fill="#FEF3C7" stroke="#92400E" stroke-width="1.8"/>`,
+        `<rect x="${bx.toFixed(1)}" y="${by.toFixed(1)}" width="${bw}" height="16" rx="4" fill="#FEF3C7" stroke="#D97706" stroke-width="1"/>`,
+        `<text x="${(bx + bw / 2).toFixed(1)}" y="${(by + 11.5).toFixed(1)}" text-anchor="middle" font-family="${MONO_FONT}" font-size="9.2" font-weight="700" fill="#92400E">${rLbl}</text>`
       );
     }
   }

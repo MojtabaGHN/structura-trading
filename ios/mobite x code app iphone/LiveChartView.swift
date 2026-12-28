@@ -1,4 +1,5 @@
 import SwiftUI
+import JavaScriptCore
 import CoreText
 import CryptoKit
 import Observation
@@ -1169,6 +1170,8 @@ nonisolated struct ChartLayout {
     var overlay: ChartOverlay?
     var position: ForwardChartPosition? = nil
     var analysis: AnalysisGeometry? = nil
+    var originHunt: OriginHunt? = nil
+    var returnHunt: Bool = false
     var intervalSeconds: Double = 300
     var serverStyle = false
     var isLogScale = false
@@ -1368,39 +1371,54 @@ private nonisolated func drawCandleChart(_ ctx: inout GraphicsContext, frame: Ca
         vGrid.addLine(to: CGPoint(x: gx, y: plot.height))
     }
     ctx.stroke(vGrid, with: .color(grid.opacity(0.6)), lineWidth: serverStyle ? 1 : 0.5)
-    if layout.analysis == nil, let o = layout.overlay {
-        let overlayFont = serverStyle ? mono : Font.system(size: 7, weight: .semibold, design: .monospaced)
+    if (layout.analysis == nil || layout.analysis?.oteZone == nil), let o = layout.overlay {
+        let overlayFont = serverStyle ? ServerChartFonts.mono(9, bold: true) : Font.system(size: 7, weight: .semibold, design: .monospaced)
+        let purple = Color(red: 0.576, green: 0.2, blue: 0.918)
+        let purpleText = Color(red: 0.494, green: 0.133, blue: 0.808)
+        let startX = serverStyle ? plot.width * 0.42 : 0
+        let rightReserve: CGFloat = serverStyle ? 20 : 4
+        let endX = max(startX + 20, plot.width - rightReserve)
         if let zl = o.zoneLow, let zh = o.zoneHigh, zh >= zl {
             let top = min(max(yPos(zh), 0), plot.height)
             let bottom = min(max(yPos(zl), 0), plot.height)
             if bottom - top > 0.5 {
-                let rect = CGRect(x: 0, y: top, width: plot.width, height: bottom - top)
-                let tint = o.isBuy ? ChartPalette.up : ChartPalette.down
-                ctx.fill(Path(rect), with: .color(tint.opacity(0.14)))
-                ctx.draw(
-                    Text("OTE").font(overlayFont).foregroundColor(tint),
-                    at: CGPoint(x: 6, y: top + 7),
-                    anchor: .leading
-                )
+                let rect = CGRect(x: startX, y: top, width: endX - startX, height: bottom - top)
+                ctx.fill(Path(rect), with: .color(purple.opacity(0.11)))
+                ctx.stroke(Path(rect), with: .color(purple), style: StrokeStyle(lineWidth: serverStyle ? 1.4 : 0.9, dash: [4, 3]))
+                let arrow = o.isBuy ? "\u{2197}" : "\u{2198}"
+                let tagText = ctx.resolve(Text(verbatim: "\(arrow) OTE").font(overlayFont).foregroundColor(purpleText))
+                let tagSize = tagText.measure(in: CGSize(width: 120, height: 24))
+                let pillRect = CGRect(x: startX + 6, y: (top + bottom) / 2 - (tagSize.height + 4) / 2, width: tagSize.width + 10, height: tagSize.height + 4)
+                ctx.fill(Path(roundedRect: pillRect, cornerRadius: 4), with: .color(ChartPalette.background.opacity(0.92)))
+                ctx.stroke(Path(roundedRect: pillRect, cornerRadius: 4), with: .color(purple.opacity(0.8)), lineWidth: 0.8)
+                ctx.draw(tagText, at: CGPoint(x: pillRect.midX, y: pillRect.midY), anchor: .center)
             }
         }
-        let fibs: [(Double?, String)] = [(o.fib618, "0.618"), (o.fib786, "0.786")]
-        for (value, name) in fibs {
+        let mid: Double? = {
+            if let f6 = o.fib618, let f7 = o.fib786, f6.isFinite, f7.isFinite {
+                return (f6 + f7) / 2
+            }
+            return nil
+        }()
+        let fibs: [(Double?, String, Bool)] = [(o.fib618, "0.618", false), (mid, "0.705", true), (o.fib786, "0.786", false)]
+        for (value, name, isMid) in fibs {
             guard let v = value, v >= layout.lo, v <= layout.hi else { continue }
             let y = yPos(v)
             var line = Path()
-            line.move(to: CGPoint(x: 0, y: y))
-            line.addLine(to: CGPoint(x: plot.width, y: y))
+            line.move(to: CGPoint(x: startX, y: y))
+            line.addLine(to: CGPoint(x: endX, y: y))
             ctx.stroke(
                 line,
-                with: .color(ChartPalette.fib.opacity(0.85)),
-                style: StrokeStyle(lineWidth: 0.85, dash: [4, 3])
+                with: .color(purple.opacity(isMid ? 0.65 : 0.9)),
+                style: StrokeStyle(lineWidth: isMid ? 0.8 : 1.0, dash: isMid ? [4, 3] : [])
             )
-            ctx.draw(
-                Text(name).font(overlayFont).foregroundColor(ChartPalette.fib),
-                at: CGPoint(x: plot.width - 4, y: y - 5),
-                anchor: .trailing
-            )
+            if !isMid {
+                ctx.draw(
+                    Text(name).font(overlayFont).foregroundColor(purpleText),
+                    at: CGPoint(x: endX - 4, y: y - (name == "0.618" ? 6 : -6)),
+                    anchor: .trailing
+                )
+            }
         }
     }
 
@@ -1445,7 +1463,13 @@ private nonisolated func drawCandleChart(_ ctx: inout GraphicsContext, frame: Ca
 
     if let analysis = layout.analysis {
         drawSignalAnalysis(&ctx, geometry: analysis, layout: layout, plot: plot, step: step,
-                           intervalSeconds: layout.intervalSeconds, priceY: yPos, aboveCandles: true)
+                           intervalSeconds: layout.intervalSeconds, priceY: yPos, aboveCandles: true,
+                           originHunt: layout.originHunt, returnHunt: layout.returnHunt)
+    } else if let hunt = layout.originHunt {
+        var occupied: [CGRect] = []
+        drawOriginHuntOverlay(&ctx, hunt: hunt, geometry: nil, layout: layout, plot: plot, step: step,
+                              intervalSeconds: layout.intervalSeconds, priceY: yPos, occupiedLabels: &occupied,
+                              returnHuntFlag: layout.returnHunt)
     }
     if let position = layout.position {
         drawForwardPosition(&ctx, position: position, layout: layout, plot: plot, step: step, axisWidth: axisW, priceY: yPos)
@@ -1868,6 +1892,27 @@ private struct ChartCrosshairOverlay<ZoomControls: View>: View {
     }
 }
 
+private nonisolated struct ChartHunt: Decodable, Sendable {
+    let start: Double
+    let end: Double
+    let price: Double
+    let kind: String
+
+    // Only evaluate the bundled engine, with market data passed as arguments.
+    static func load(_ bars: [Candle], interval: String) -> [ChartHunt] {
+        guard bars.count >= 15,
+              let url = Bundle.main.url(forResource: "ChartHunts", withExtension: "js"),
+              let source = try? String(contentsOf: url, encoding: .utf8),
+              let context = JSContext(),
+              let data = try? JSONEncoder().encode(bars),
+              let input = try? JSONSerialization.jsonObject(with: data) else { return [] }
+        context.evaluateScript(source)
+        guard let output = context.objectForKeyedSubscript("chartHunts")?
+            .call(withArguments: [input, interval])?.toString() else { return [] }
+        return (try? JSONDecoder().decode([ChartHunt].self, from: Data(output.utf8))) ?? []
+    }
+}
+
 struct CandleChartCanvas: View {
     let candles: [Candle]
     let interval: String
@@ -1876,6 +1921,8 @@ struct CandleChartCanvas: View {
     var position: ForwardChartPosition? = nil
     var focusTime: TimeInterval? = nil
     var analysis: AnalysisGeometry? = nil
+    var originHunt: OriginHunt? = nil
+    var returnHunt: Bool = false
     /// The signals screen frames the server viewport; the forward chart frames the trade time instead.
     var framesAnalysisViewport = true
     var drawingContext: String? = nil
@@ -1894,6 +1941,28 @@ struct CandleChartCanvas: View {
     var onStopPriceDrag: ((Double) -> Void)? = nil
 
     private var serverStyle: Bool { serverHeader != nil }
+
+    @State private var hunts: [ChartHunt] = []
+
+    private func drawHunts(_ context: inout GraphicsContext, layout: ChartLayout, plot: CGSize) {
+        guard let first = layout.slice.first, let last = layout.slice.last else { return }
+        var layer = context
+        layer.clip(to: Path(CGRect(origin: .zero, size: plot)))
+        for hunt in hunts where hunt.end >= first.time && hunt.start <= last.time {
+            let left = max(0, plotX(for: hunt.start, plotWidth: plot.width, layout: layout))
+            let right = min(plot.width, plotX(for: hunt.end, plotWidth: plot.width, layout: layout))
+            let y = plot.height * CGFloat(layout.yFraction(for: hunt.price))
+            guard right > left, y >= 0, y <= plot.height else { continue }
+            var line = Path()
+            line.move(to: CGPoint(x: left, y: y))
+            line.addLine(to: CGPoint(x: right, y: y))
+            layer.stroke(line, with: .color(.orange), style: StrokeStyle(lineWidth: 1.2, dash: [4, 3]))
+            if right - left > 65 {
+                let label = Text(verbatim: "Liq · " + hunt.kind).font(.caption2.bold()).foregroundColor(.orange)
+                layer.draw(label, at: CGPoint(x: (left + right) / 2, y: max(10, y - 10)))
+            }
+        }
+    }
 
     @State private var viewportAdjusted = false
     @State private var isBrowsingTime = false
@@ -2065,7 +2134,18 @@ struct CandleChartCanvas: View {
                 }
                 ctx.translateBy(x: frame.origin.x, y: frame.origin.y)
                 drawCandleChart(&ctx, frame: frame, layout: layout)
+                drawHunts(&ctx, layout: layout, plot: frame.plotSize)
                 drawAnnotations(&ctx, plot: frame.plotSize, layout: layout)
+            }
+            .task(id: "\(symbol)|\(interval)|\(chartCandles.first?.time ?? 0)|\(chartCandles.last?.time ?? 0)|\(chartCandles.count)|\(analysis != nil)|\(originHunt != nil)") {
+                hunts = []
+                guard analysis == nil, originHunt == nil, position == nil else { return }
+                let bars = chartCandles
+                let timeframe = interval
+                let result = await Task.detached(priority: .utility) {
+                    ChartHunt.load(bars, interval: timeframe)
+                }.value
+                if !Task.isCancelled { hunts = result }
             }
             .accessibilityHidden(position != nil)
             .contentShape(Rectangle())
@@ -2681,6 +2761,13 @@ struct CandleChartCanvas: View {
             if let wave = analysis.wave {
                 includeTime(wave.origin.time); includePrice(wave.origin.price)
                 includeTime(wave.extreme.time); includePrice(wave.extreme.price)
+                if wave.origin.hasLiquiditySweep == true {
+                    includePrice(wave.origin.sweepPrice)
+                    if let swt = wave.origin.sweepTime,
+                       abs(wave.origin.time - swt) <= intervalDuration * 260 {
+                        includeTime(swt)
+                    }
+                }
             }
             if let zone = analysis.oteZone {
                 includeTime(zone.boxStartTime)
@@ -2688,6 +2775,13 @@ struct CandleChartCanvas: View {
                 includePrice(zone.fib618)
                 includePrice(zone.fib705)
                 includePrice(zone.fib786)
+                if zone.hasOriginLiquiditySweep == true {
+                    includePrice(zone.originSweepPrice)
+                }
+                if zone.returnHunt == true {
+                    includeTime(zone.returnTurnTime)
+                    includePrice(zone.returnPrice)
+                }
                 if let levels = zone.levels {
                     for level in levels { includePrice(level.price) }
                 }
@@ -2724,6 +2818,16 @@ struct CandleChartCanvas: View {
                 includeTime(vp.fromTime)
                 includeTime(vp.toTime)
             }
+        }
+        if let hunt = originHunt {
+            if hunt.time.isFinite, hunt.time > 0 {
+                includeTime(hunt.time)
+            }
+            if hunt.pivotTime.isFinite, hunt.pivotTime > 0, hunt.time.isFinite,
+               abs(hunt.time - hunt.pivotTime) <= intervalDuration * 260 {
+                includeTime(hunt.pivotTime)
+            }
+            includePrice(hunt.level)
         }
         if let position {
             includeTime(position.entryTime)
@@ -3785,13 +3889,26 @@ struct CandleChartCanvas: View {
 
         if let o = overlay {
             let values = [o.zoneLow, o.zoneHigh, o.fib618, o.fib786].compactMap { $0 }
-            let minAllowed = lo - range * 0.6
-            let maxAllowed = hi + range * 0.6
+            let allowance = (analysis == nil || analysis?.oteZone == nil) ? 1.5 : 0.6
+            let minAllowed = lo - range * allowance
+            let maxAllowed = hi + range * allowance
             for v in values where v >= minAllowed && v <= maxAllowed {
                 lo = min(lo, v)
                 hi = max(hi, v)
             }
             range = max(hi - lo, 1e-12)
+        }
+        if let hunt = originHunt, hunt.level.isFinite, hunt.level > 0 {
+            let firstTime = slice[hiddenLeft].time
+            let lastTime = slice[slice.count - 1].time
+            let isHuntInRange = hunt.time >= firstTime - intervalDuration && hunt.pivotTime <= lastTime + intervalDuration
+            let minAllowed = lo - range * 1.2
+            let maxAllowed = hi + range * 1.2
+            if isHuntInRange && hunt.level >= minAllowed && hunt.level <= maxAllowed {
+                lo = min(lo, hunt.level)
+                hi = max(hi, hunt.level)
+                range = max(hi - lo, 1e-12)
+            }
         }
         if let analysis {
             let firstTime = slice[hiddenLeft].time
@@ -3812,6 +3929,13 @@ struct CandleChartCanvas: View {
                 extendPrice(zone.fib786)
                 if let levels = zone.levels {
                     for level in levels { extendPrice(level.price) }
+                }
+                if zone.returnHunt == true {
+                    extendPrice(zone.returnPrice)
+                }
+                if let oh = zone.originHunt, oh.level.isFinite, oh.level > 0,
+                   !serverStyle || (oh.time >= firstTime - intervalDuration && oh.pivotTime <= lastTime + intervalDuration) {
+                    extendPrice(oh.level)
                 }
             }
             if let trig = analysis.triggerBreak, !serverStyle || (trig.startTime <= lastTime && trig.endTime >= firstTime) {
@@ -3894,6 +4018,8 @@ struct CandleChartCanvas: View {
             overlay: overlay,
             position: visiblePosition,
             analysis: analysis,
+            originHunt: originHunt,
+            returnHunt: returnHunt,
             intervalSeconds: intervalDuration,
             serverStyle: serverStyle,
             isLogScale: applyLogScale && lo > 0 && hi > 0,
@@ -3985,6 +4111,8 @@ struct LiveChartPanel: View {
     var fixedHeight: CGFloat? = 320
     var isActive = true
     var analysis: AnalysisGeometry? = nil
+    var originHunt: OriginHunt? = nil
+    var returnHunt: Bool = false
     var signal: OteSignal? = nil
     var tradeLevels: TradePositionLevels? = nil
     var registeredTrade: ConfirmedTrade? = nil
@@ -4034,6 +4162,8 @@ struct LiveChartPanel: View {
                     CandleChartCanvas(
                         candles: feed.candles, interval: interval, symbol: symbol, overlay: overlay,
                         position: position, analysis: analysis,
+                        originHunt: originHunt ?? signal?.originHunt,
+                        returnHunt: returnHunt || (signal?.returnHunt == true),
                         serverHeader: customServerHeader ?? (usesServerStyle ? signal : nil).map {
                             ServerTradeChartHeader(ticker: $0.ticker, timeframe: $0.tfLabel, priceReference: $0.priceFormatted,
                                                    label: $0.strategyDisplayTitle, direction: $0.direction, analysis: analysis)
@@ -4075,9 +4205,15 @@ struct LiveChartPanel: View {
                     .foregroundStyle(.secondary)
                     .environment(\.layoutDirection, .rightToLeft)
             }
-            if let analysis, let first = feed.candles.first {
-                let times = [analysis.wave?.origin.time, analysis.wave?.extreme.time,
-                             analysis.triggerBreak?.startTime].compactMap { $0 }
+            if let first = feed.candles.first {
+                let effectiveHunt = originHunt ?? signal?.originHunt
+                let times = [
+                    analysis?.wave?.origin.time,
+                    analysis?.wave?.extreme.time,
+                    analysis?.triggerBreak?.startTime,
+                    effectiveHunt?.pivotTime,
+                    effectiveHunt?.time
+                ].compactMap { $0 }.filter { $0 > 0 }
                 if let earliest = times.min(), earliest < first.time {
                     if !didAttemptFullHistory {
                         Color.clear

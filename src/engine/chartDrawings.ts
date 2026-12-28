@@ -579,7 +579,7 @@ export function renderStructureOverlay(
           ctx.stroke();
 
           if (ap.isOrigin && oteZone.hasOriginLiquiditySweep === true) {
-            const liqText = 'Liq';
+            const liqText = oteZone.originHunt?.kind ?? 'Liq';
             ctx.save();
             ctx.setLineDash([]);
             ctx.font = '700 8.5px "JetBrains Mono", ui-monospace, monospace';
@@ -603,6 +603,140 @@ export function renderStructureOverlay(
             ctx.textBaseline = 'middle';
             ctx.fillText(liqText, bx + bw / 2, by + bh / 2 + 0.5);
             ctx.restore();
+          }
+        }
+      }
+
+      // Draw explicit amber hunt lines + rings + labels in AI Studio chart
+      const amber = darkMode ? '#F59E0B' : '#D97706';
+      const amberText = darkMode ? '#FCD34D' : '#92400E';
+      const amberBg = darkMode ? 'rgba(245, 158, 11, 0.20)' : 'rgba(254, 243, 199, 0.94)';
+      const drawHuntPill = (text: string, cx: number, cy: number) => {
+        ctx.save();
+        ctx.setLineDash([]);
+        ctx.font = '700 8.5px "JetBrains Mono", ui-monospace, monospace';
+        const tw = ctx.measureText(text).width;
+        const bw = Math.ceil(tw + 10);
+        const bh = 14;
+        const bx = Math.max(4, Math.min(width - bw - 4, cx - bw / 2));
+        const by = Math.max(4, Math.min(height - bh - 4, cy - bh / 2));
+        ctx.fillStyle = amberBg;
+        ctx.strokeStyle = amber;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.roundRect(bx, by, bw, bh, 3.5);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = amberText;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(text, bx + bw / 2, by + bh / 2 + 0.5);
+        ctx.restore();
+      };
+
+      const findIdxByTime = (t: number): number => {
+        let best = -1;
+        let bestDiff = Infinity;
+        for (let i = 0; i < candles.length; i++) {
+          const diff = Math.abs(candles[i].time - t);
+          if (diff < bestDiff) {
+            bestDiff = diff;
+            best = i;
+          }
+        }
+        return best;
+      };
+
+      // 1) Origin Hunt (origin candle swept a prior Liq / BOS / CHoCH pivot)
+      if (oteZone.originHunt && Number.isFinite(oteZone.originHunt.level)) {
+        const oh = oteZone.originHunt;
+        const pivIdx = findIdxByTime(oh.pivotTime);
+        const swIdx = findIdxByTime(oh.time);
+        const rawPivX = pivIdx >= 0 ? logicalToX(timeScale, pivIdx) : null;
+        const rawSwX = swIdx >= 0 ? logicalToX(timeScale, swIdx) : null;
+        const rawLevelY = series.priceToCoordinate(oh.level);
+        if (rawLevelY !== null && Number.isFinite(rawLevelY) && rawSwX !== null && Number.isFinite(rawSwX)) {
+          const ly = Math.round(Number(rawLevelY)) + 0.5;
+          const sx = Number(rawSwX);
+          const px = rawPivX !== null && Number.isFinite(rawPivX) ? Number(rawPivX) : 0;
+          const x1 = Math.max(0, Math.min(px, sx));
+          const x2 = Math.min(width - 2, Math.max(px, sx));
+          if (x2 >= 2 && x1 <= width - 2 && ly >= -6 && ly <= height + 6) {
+            ctx.save();
+            ctx.strokeStyle = amber;
+            ctx.lineWidth = 1.5;
+            ctx.setLineDash([5, 3]);
+            ctx.beginPath();
+            ctx.moveTo(x1, ly);
+            ctx.lineTo(x2, ly);
+            ctx.stroke();
+            ctx.setLineDash([]);
+            if (rawPivX !== null && Number(rawPivX) >= 0 && Number(rawPivX) <= width) {
+              ctx.fillStyle = darkMode ? '#131722' : '#FFFFFF';
+              ctx.beginPath();
+              ctx.arc(px, ly, 3.2, 0, Math.PI * 2);
+              ctx.fill();
+              ctx.stroke();
+            }
+            if (sx >= 0 && sx <= width) {
+              ctx.fillStyle = amberBg;
+              ctx.beginPath();
+              ctx.arc(sx, ly, 4.0, 0, Math.PI * 2);
+              ctx.fill();
+              ctx.stroke();
+            }
+            ctx.restore();
+            const label = oh.count > 1 ? `Liq · ${oh.kind} ×${oh.count}` : `Liq · ${oh.kind}`;
+            drawHuntPill(label, (x1 + x2) / 2, oteZone.direction === 'bullish' ? ly + 13 : ly - 13);
+          }
+        }
+      }
+
+      // 2) Return Hunt (pullback wicked past wave origin price and returned to OTE)
+      if (oteZone.returnHunt === true && oteZone.returnIndex != null && oteZone.returnPrice != null) {
+        const rawOriginLineX = logicalToX(timeScale, oteZone.startIndex);
+        const rawTurnX = logicalToX(timeScale, oteZone.returnIndex);
+        const rawOriginY = series.priceToCoordinate(oteZone.startPrice);
+        const rawTurnY = series.priceToCoordinate(oteZone.returnPrice);
+        if (
+          rawTurnX !== null && Number.isFinite(rawTurnX) &&
+          rawOriginY !== null && Number.isFinite(rawOriginY) &&
+          rawTurnY !== null && Number.isFinite(rawTurnY)
+        ) {
+          const tx = Number(rawTurnX);
+          const ox = rawOriginLineX !== null && Number.isFinite(rawOriginLineX) ? Math.max(0, Number(rawOriginLineX)) : 0;
+          const oy = Math.round(Number(rawOriginY)) + 0.5;
+          const ty = Number(rawTurnY);
+          const x1 = Math.max(0, Math.min(ox, tx));
+          const x2 = Math.min(width - 2, Math.max(ox, tx));
+          if (x2 >= 2 && x1 <= width - 2 && Math.min(oy, ty) <= height + 10 && Math.max(oy, ty) >= -10) {
+            ctx.save();
+            ctx.strokeStyle = amber;
+            ctx.lineWidth = 1.6;
+            ctx.setLineDash([5, 3]);
+            ctx.beginPath();
+            ctx.moveTo(x1, oy);
+            ctx.lineTo(x2, oy);
+            ctx.stroke();
+            ctx.setLineDash([]);
+            // Vertical wick marker from swept origin level to actual wick extreme
+            ctx.beginPath();
+            ctx.moveTo(tx, oy);
+            ctx.lineTo(tx, ty);
+            ctx.stroke();
+            if (tx >= 0 && tx <= width) {
+              ctx.fillStyle = amberBg;
+              ctx.beginPath();
+              ctx.arc(tx, ty, 4.2, 0, Math.PI * 2);
+              ctx.fill();
+              ctx.stroke();
+            }
+            ctx.restore();
+            drawHuntPill(
+              'Liq · Return',
+              (x1 + x2) / 2,
+              oteZone.direction === 'bullish' ? Math.max(oy, ty) + 12 : Math.min(oy, ty) - 12
+            );
           }
         }
       }
@@ -780,7 +914,7 @@ export function renderStructureOverlay(
                 ? 'CH m'
                 : brk.type === 'CHoCH'
                   ? 'CH'
-                  : 'Liq';
+                  : brk.sweptLevel ? `Liq · ${brk.sweptLevel}` : 'Liq';
         const tfSuffix =
           (brk.type === 'BOS' || isMajorChoch || isMinorChoch || isLowerOrInternalBos) &&
           brk.approxTf

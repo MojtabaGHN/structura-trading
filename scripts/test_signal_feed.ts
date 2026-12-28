@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { detectOriginHunt } from '../src/engine/marketStructure.ts';
+import { detectOriginHunt, findOteReturn } from '../src/engine/marketStructure.ts';
 import type { SwingPivot, StructureBreak } from '../src/types/market.ts';
 import type { OteScanHit, TimeframeId } from '../src/types/market.ts';
 import {
@@ -122,6 +122,40 @@ function runTests() {
     assert.equal(after.items?.[0].confluence?.marketWitnesses?.[0].status, 'aligned_ote');
     commit(3);
     assert.equal(store.getSnapshotVersion(), after.snapshotVersion);
+  });
+
+  test('reclaimed OTE returns outrank newer ordinary hits without changing ordinary power checks', () => {
+    const store = new SignalFeedStore({ initialScannerFilters: DEFAULT_SCANNER_FILTERS });
+    const ordinary = makeHit({ symbol: 'ETHUSDT', ticker: 'ETH/USDT', tf: '30m', scope: 'major',
+      kind: 'BOS', label: 'OTE BOS', direction: 'bearish', startTime: 100, endTime: 120,
+      price: 2, detectedAt: 300000, impulsePower: 2, pullbackPower: 1 });
+    const returned = makeHit({ symbol: 'BTCUSDT', ticker: 'BTC/USDT', tf: '30m', scope: 'major',
+      kind: 'BOS', label: 'OTE BOS', direction: 'bearish', startTime: 100, endTime: 120,
+      price: 50000, detectedAt: 200000, impulsePower: 1, pullbackPower: 2 });
+    returned.returnTime = 200;
+    for (const seq of [1, 2]) {
+      returned.returnHunt = seq === 2;
+      store.commitScanResults({ hits: [ordinary, returned], scanSequence: seq, scannedPairs: 2,
+        lastScanAtMs: 310000 + seq, lastScanDurationMs: 50, scannerFilters: DEFAULT_SCANNER_FILTERS });
+      const feed = store.buildFeedResponse({ isScanning: false, telegramConfigured: false });
+      assert.deepEqual(feed.items?.map(i => i.symbol), seq === 1 ? ['ETHUSDT'] : ['BTCUSDT', 'ETHUSDT']);
+    }
+  });
+
+  test('opposite OTE approach is distinct, mirrored and does not require a hunt', () => {
+    const candles = [[100, 101, 100], [162, 170, 165], [190, 201, 195], [168, 180, 170]]
+      .map(([low, high, close], time) => ({ low, high, close, open: close, time, volume: 1 }));
+    assert.deepEqual(findOteReturn(candles, 0, 200, 100), { turn: 2, price: 201, entry: 3, hunt: true });
+    const mirror = candles.map(b => ({ ...b, low: 300 - b.high, high: 300 - b.low, close: 300 - b.close }));
+    assert.equal(findOteReturn(mirror, 0, 100, 200)?.hunt, true);
+    candles[2].high = 199;
+    assert.equal(findOteReturn(candles, 0, 200, 100)?.hunt, false);
+    assert.equal(findOteReturn(candles.slice(0, 2), 0, 200, 100), undefined);
+    candles[2].high = candles[2].close = 201;
+    assert.equal(findOteReturn(candles, 0, 200, 100), undefined);
+    candles[2].close = 195;
+    candles[3].low = 99;
+    assert.equal(findOteReturn(candles, 0, 200, 100), undefined);
   });
 
   const bars = [10, 9, 8, 12].map((low, i) => ({

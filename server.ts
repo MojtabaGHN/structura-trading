@@ -3111,6 +3111,10 @@ const CATEGORY_FA_LABEL: Record<OteScanHit['category'], string> = {
   iran_stocks: 'بورس ایران',
 };
 
+function visitNotificationKey(zoneId: string, returnTime?: number): string {
+  return returnTime ? `${zoneId}:return:${returnTime}` : zoneId;
+}
+
 function formatSingleHitTelegramHtml(hit: OteScanHit): string {
   const dirIcon = hit.direction === 'bullish' ? '🟢 خرید (BUY ↗)' : '🔴 فروش (SELL ↘)';
   const scopeTag =
@@ -3147,7 +3151,9 @@ function formatSingleHitTelegramHtml(hit: OteScanHit): string {
     `<b>تایم‌فریم:</b> <code>${escapeHtml(hit.tfLabel)}</code>`,
     `<b>نوع ناحیه:</b> <b>${escapeHtml(hit.label)}${escapeHtml(scopeTag)}</b>`,
     `<b>جهت:</b> ${dirIcon}`,
-    `<b>برخورد اول:</b> <b>${escapeHtml(lvlText)}</b>`,
+    `<b>${hit.returnTime ? (hit.returnHunt ? 'بازگشت پس از هانت' : 'بازگشت به OTE') : 'برخورد اول'}:</b> <b>${escapeHtml(lvlText)}</b>`,
+    ...(hit.confluence?.pairHunt != null
+      ? [`<b>جفت ${escapeHtml(hit.confluence.pairTicker)}</b> · ${hit.confluence.pairHunt ? 'هانت' : 'بدون هانت'}`] : []),
     ...(compLine ? [compLine] : []),
     ...(confluenceLine ? [confluenceLine] : []),
     ...(marketLine ? [marketLine] : []),
@@ -3396,6 +3402,7 @@ async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
       const trendBySymTf = new Map<string, TrendDirection>();
       const witnessOtesBySymTf = new Map<string, WitnessOteSnapshot[]>();
       const witnessPendingBySymTf = new Map<string, WitnessPendingOte[]>();
+      const activeHunts = new Set<string>();
       const successfulPairsSet = new Set<string>();
       let scannedPairs = 0;
 
@@ -3434,12 +3441,14 @@ async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
               const isInsideClose = latest.close >= zoneLow && latest.close <= zoneHigh;
               const isWickTouch = latest.low <= zoneHigh && latest.high >= zoneLow;
               if (!isInsideClose && !isWickTouch) continue;
+              // A paired zone can have a hunt even when its power filter hides the signal.
+              if (zone.returnHunt || zone.hasOriginLiquiditySweep) {
+                activeHunts.add(`${symTfKey}:${zone.direction}`);
+              }
 
-              // Golden Power Rule (v42): STRICTLY require Impulse Power > Pullback Power!
-              // Skip violent/fast pullbacks (e.g. impulse 0.9 <= pullback 1.3).
-              // If price lingers inside OTE and slows down later so impulse > pullback, it qualifies right then!
+              // A reclaimed origin followed by OTE re-entry qualifies independently of power.
               const cmp = zone.comparison;
-              if (!cmp || cmp.impulsePower <= cmp.pullbackPower) {
+              if (!zone.returnHunt && (!cmp || cmp.impulsePower <= cmp.pullbackPower)) {
                 continue;
               }
 
@@ -3469,7 +3478,7 @@ async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
               // Only count a prior bar as "already qualified" if it BOTH touched this level AND
               // already had Impulse > Pullback at that bar (so a fast drop that later slows down inside OTE WILL fire!).
               let priorDeepestLevel: 0 | 1 | 2 | 3 = 0;
-              const priorEnd = latestIdx - 2;
+              const priorEnd = zone.returnTime ? -1 : latestIdx - 2;
               for (let i = Math.max(0, zone.endIndex + 1); i <= priorEnd; i++) {
                 const lvl = pctToTouchLevel(getBarRetracePct(candles[i], zone, span), tf);
                 if (lvl > priorDeepestLevel && isImpulseFasterAtBar(candles, zone, i, zoneLow, zoneHigh)) {
@@ -3498,12 +3507,12 @@ async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
                   break;
                 }
               }
-              const entryTimeMs = candles[entryIdx].time * 1000;
+              const entryTimeMs = (zone.returnTime ?? candles[entryIdx].time) * 1000;
 
               // Use immutable pivot timestamps (startTime/endTime) instead of shifting sliding-window bar indices
               // so opening a new candle NEVER changes the key or causes duplicate Telegram alerts!
               const dedupeKey = `${symDef.id}:${tf}:${zone.scope}:${zone.kind}:${zone.direction}:${zone.startTime}:${zone.endTime}`;
-              const prevNotifiedLevel = notifiedOteLevelMap.get(dedupeKey) ?? 0;
+              const prevNotifiedLevel = notifiedOteLevelMap.get(visitNotificationKey(dedupeKey, zone.returnTime)) ?? 0;
 
               const hit: OteScanHit = {
                 id: buildCanonicalSignalId(
@@ -3529,6 +3538,8 @@ async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
                   ? { bosNumber: zone.bosNumber }
                   : {}),
                 hasOriginLiquiditySweep: zone.hasOriginLiquiditySweep,
+                returnTime: zone.returnTime,
+                returnHunt: zone.returnHunt,
                 originHunt: zone.originHunt,
                 ...(zone.hasOriginLiquiditySweep === true
                   ? {
@@ -3793,6 +3804,8 @@ async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
           };
         }
 
+        // Missing scan data stays unknown. A completed scan with no matching hunt is negative.
+        if (hasPairData) confluence.pairHunt = activeHunts.has(`${pairKey}:${expectedDir}`);
         hit.confluence = confluence;
       }
 
@@ -3855,6 +3868,7 @@ async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
       foundContexts.sort((ca, cb) => {
         const a = ca.hit;
         const b = cb.hit;
+        if (!!a.returnHunt !== !!b.returnHunt) return a.returnHunt ? -1 : 1;
         if (b.detectedAt !== a.detectedAt) {
           return b.detectedAt - a.detectedAt;
         }
@@ -3877,7 +3891,7 @@ async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
         // Strictly ONCE per first touch of Level 1 (0.618), Level 2 (0.705), or Level 3 (0.786) — WITH chart PNG screenshot!
         for (const ctx of foundContexts) {
           const { hit, candles, analysis, zone, symDef, liveLevel, priorDeepestLevel } = ctx;
-          const prevNotified = notifiedOteLevelMap.get(hit.dedupeKey) ?? 0;
+          const prevNotified = notifiedOteLevelMap.get(visitNotificationKey(hit.dedupeKey, hit.returnTime)) ?? 0;
 
           if (prevNotified >= liveLevel) {
             hit.notifiedTelegram = true;
@@ -3887,7 +3901,7 @@ async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
           // If this zone ALREADY touched this level (or deeper) in earlier candles before now,
           // mark it silently so we NEVER send repeated/stale alerts while price lingers inside OTE!
           if (prevNotified === 0 && priorDeepestLevel >= liveLevel) {
-            notifiedOteLevelMap.set(hit.dedupeKey, Math.max(priorDeepestLevel, liveLevel));
+            notifiedOteLevelMap.set(visitNotificationKey(hit.dedupeKey, hit.returnTime), Math.max(priorDeepestLevel, liveLevel));
             hit.notifiedTelegram = true;
             continue;
           }
@@ -3924,7 +3938,7 @@ async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
           }
 
           if (res.ok) {
-            notifiedOteLevelMap.set(hit.dedupeKey, liveLevel);
+            notifiedOteLevelMap.set(visitNotificationKey(hit.dedupeKey, hit.returnTime), liveLevel);
             hit.notifiedTelegram = true;
             telegramState.sentCount++;
             telegramState.lastTelegramError = null;
@@ -4594,8 +4608,8 @@ app.post('/api/ote-scanner/notify-hit', async (req, res) => {
   }
 
   if (tgResult.ok) {
-    const prevLvl = notifiedOteLevelMap.get(hit.dedupeKey) ?? 0;
-    notifiedOteLevelMap.set(hit.dedupeKey, Math.max(prevLvl, sentLvl));
+    const prevLvl = notifiedOteLevelMap.get(visitNotificationKey(hit.dedupeKey, hit.returnTime)) ?? 0;
+    notifiedOteLevelMap.set(visitNotificationKey(hit.dedupeKey, hit.returnTime), Math.max(prevLvl, sentLvl));
     saveNotifiedOteCache();
     hit.notifiedTelegram = true;
     telegramState.sentCount++;
@@ -5031,6 +5045,8 @@ function serializeFeedItemAsMobileSignal(item: FeedSignalItem) {
       ? { bosNumber: item.bosNumber }
       : {}),
     hasOriginLiquiditySweep: item.hasOriginLiquiditySweep,
+    returnTime: item.returnTime,
+    returnHunt: item.returnHunt,
     originHunt: item.originHunt,
     ...(item.hasOriginLiquiditySweep === true &&
     typeof item.originSweepPrice === 'number' &&

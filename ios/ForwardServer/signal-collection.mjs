@@ -1,5 +1,5 @@
 import { observation } from './signal-archive.mjs';
-import { isSignalNotificationEligible } from './signal-notification-filter.mjs';
+import { isHuntedReturn, isSignalNotificationEligible } from './signal-notification-filter.mjs';
 import { hasMultiWitness, totalWitnessStatus } from './market-confirmation.mjs';
 
 const STRATEGY_PRIORITY = {
@@ -29,7 +29,7 @@ export async function collectSignalNotifications({ marketURL, projectURL, secret
       !feed.scanCoverage.successfulPairs.every(value => typeof value === 'string')) {
     throw new Error('Signal feed has no verified scan coverage');
   }
-  const rows = feed.items.map(item => ({ ...observation(item), notify_eligible: isSignalNotificationEligible(item), notify_multi: hasMultiWitness(item) }));
+  const rows = feed.items.map(item => ({ ...observation(item), notify_eligible: isSignalNotificationEligible(item), notify_hunt: isHuntedReturn(item), notify_multi: hasMultiWitness(item) }));
   const result = await fetcher(new URL('/rest/v1/rpc/ingest_signal_scan_v2', projectURL), {
     method: 'POST', redirect: 'error', signal: AbortSignal.timeout(20_000),
     headers: { apikey: secretKey, 'Content-Type': 'application/json' },
@@ -63,7 +63,10 @@ export async function collectSignalNotifications({ marketURL, projectURL, secret
     const multi = event.type !== 'initial';
     const heading = event.type === 'promotion' ? 'تأیید چندگانه جدید' : 'سیگنال جدید';
     const market = multi ? `\nبیت‌کوین: هم‌جهت در OTE\nTOTAL2: ${totalWitnessStatus(item, 'TOTAL2')}\nTOTAL3: ${totalWitnessStatus(item, 'TOTAL3')}` : '';
-    const text = `${heading} ${item.ticker}\nتایم‌فریم: ${item.timeframe}\nجهت: ${item.direction === 'bullish' ? 'خرید' : 'فروش'}\nاستراتژی: ${item.strategy?.name ?? item.kind}\nگواه: ${item.confluence.pairTicker ?? item.confluence.pairSymbol}${market}`;
+    const witness = isHuntedReturn(item) ? 'هانت مبدأ و بازگشت به OTE'
+      : item.confluence.pairTicker ?? item.confluence.pairSymbol;
+    const visit = item.returnTime ? '\nبازگشت از سمت مقابل به OTE' : '';
+    const text = `${heading} ${item.ticker}\nتایم‌فریم: ${item.timeframe}\nجهت: ${item.direction === 'bullish' ? 'خرید' : 'فروش'}\nاستراتژی: ${item.strategy?.name ?? item.kind}\nگواه: ${witness}${visit}${market}`;
     try {
       const tg = await fetcher(`https://api.telegram.org/bot${botToken}/sendMessage`, {
         method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10_000),

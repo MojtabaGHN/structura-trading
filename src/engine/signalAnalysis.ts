@@ -577,12 +577,23 @@ export interface AnalysisOteZoneGeometry {
   hasOriginLiquiditySweep?: boolean;
   originSweepPrice?: number;
   originSweepTime?: number;
+  originHunt?: {
+    kind: 'Liq' | 'BOS' | 'CHoCH';
+    level: number;
+    pivotTime: number;
+    time: number;
+    count: number;
+  };
+  returnHunt?: boolean;
+  returnTime?: number;
+  returnTurnTime?: number;
+  returnPrice?: number;
 }
 
 export interface AnalysisBreakLine {
   id: string;
   type: BreakType;
-  shortLabel: 'BOS' | 'CH M' | 'CH m';
+  shortLabel: 'BOS' | 'CH M' | 'CH m' | 'Liq';
   badgeText: string;
   bosNumber?: number;
   direction: 'bullish' | 'bearish';
@@ -812,7 +823,7 @@ function toBreakLine(
   symbol: string,
   isTrigger: boolean
 ): AnalysisBreakLine {
-  const shortLabel = getBreakShortLabel(brk.type);
+  const shortLabel = brk.bodyConfirmed ? getBreakShortLabel(brk.type) : 'Liq';
   const isCh = brk.type !== 'BOS';
   const colorHex = brk.direction === 'bullish' ? '#059669' : '#DC2626';
   const validBosNumber =
@@ -827,7 +838,7 @@ function toBreakLine(
     id: brk.id,
     type: brk.type,
     shortLabel,
-    badgeText: isTrigger ? `${displayShort} BREAK` : displayShort,
+    badgeText: brk.sweptLevel ? `Liq · ${brk.sweptLevel}` : isTrigger ? `${displayShort} BREAK` : displayShort,
     ...(validBosNumber !== undefined ? { bosNumber: validBosNumber } : {}),
     direction: brk.direction,
     level: brk.level,
@@ -838,7 +849,7 @@ function toBreakLine(
     bodyConfirmed: brk.bodyConfirmed,
     isTrigger,
     lineStyle: isTrigger ? (isCh ? 'dashed' : 'solid') : 'dashed',
-    colorHex,
+    colorHex: brk.bodyConfirmed ? colorHex : '#D97706',
     drawLayer: isTrigger ? 'above_candles' : 'behind_candles',
   };
 }
@@ -978,7 +989,7 @@ export function buildChartAnalysisGeometry(params: {
 
   const visibleBreaks: AnalysisBreakLine[] = [];
   for (const brk of analysis.breaks) {
-    if (!brk.bodyConfirmed || brk.isLowerTfOverlay) continue;
+    if (brk.isLowerTfOverlay || (!brk.bodyConfirmed && !brk.sweptLevel)) continue;
     if (brk.breakIndex < startIdx || brk.pivotIndex > latestIdx) continue;
     if (brk.pivotTime <= 0 || brk.breakTime <= 0) continue;
     const isTrig = Boolean(triggerBreak && brk.id === triggerBreak.id);
@@ -1056,9 +1067,9 @@ export function buildChartAnalysisGeometry(params: {
       ? {
           label: `PB ${powerComparison.pullbackPower.toFixed(1)}`,
           value: Number(powerComparison.pullbackPower.toFixed(2)),
-          startTime: extremeTime,
+          startTime: zone.returnIndex == null ? extremeTime : candles[zone.returnIndex].time,
           endTime: latest.time,
-          startPrice: zone.endPrice,
+          startPrice: zone.returnPrice ?? zone.endPrice,
           endPrice: latest.close,
           bgHex: '#FFF7ED',
           borderHex: '#EA580C',
@@ -1143,7 +1154,7 @@ export function buildChartAnalysisGeometry(params: {
               ...(typeof zone.originSweepTime === 'number' && zone.originSweepTime > 0
                 ? { sweepTime: zone.originSweepTime }
                 : {}),
-              liqBadgeText: 'Liq',
+              liqBadgeText: zone.originHunt?.kind ?? 'Liq',
             }
           : {}),
       },
@@ -1197,6 +1208,21 @@ export function buildChartAnalysisGeometry(params: {
                 : {}),
               ...(typeof zone.originSweepTime === 'number' && zone.originSweepTime > 0
                 ? { originSweepTime: zone.originSweepTime }
+                : {}),
+              ...(zone.originHunt ? { originHunt: zone.originHunt } : {}),
+            }
+          : {}),
+        ...(zone.returnHunt === true
+          ? {
+              returnHunt: true,
+              ...(typeof zone.returnTime === 'number' && zone.returnTime > 0
+                ? { returnTime: zone.returnTime }
+                : {}),
+              ...(typeof zone.returnIndex === 'number' && candles[zone.returnIndex]
+                ? { returnTurnTime: candles[zone.returnIndex].time }
+                : {}),
+              ...(typeof zone.returnPrice === 'number' && Number.isFinite(zone.returnPrice)
+                ? { returnPrice: zone.returnPrice }
                 : {}),
             }
           : {}),

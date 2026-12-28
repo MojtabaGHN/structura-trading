@@ -643,6 +643,7 @@ export const LiveSignalsSideRail: React.FC<LiveSignalsSideRailProps> = ({
                     </span>
                   </div>
 
+                  <OriginHuntBadge hit={sig} />
                   {sig.confluence && (sig.confluence.status === 'strong_ote' || (sig.confluence.alignedLeaders ?? 0) > 0) && (
                     <div className="mt-0.5 flex items-center justify-between gap-1 text-[8.5px]">
                       {sig.confluence.status === 'strong_ote' && sig.confluence.shortTag ? (
@@ -824,6 +825,7 @@ export const LiveSignalsSideRail: React.FC<LiveSignalsSideRailProps> = ({
                     {hit.tfLabel}
                   </span>
                 </div>
+                <OriginHuntBadge hit={hit} />
 
                 <div className="mt-0.5 flex items-center justify-between gap-1 text-[9.5px]">
                   <span className={`inline-flex items-center gap-0.5 font-medium ${zoneColor}`}>

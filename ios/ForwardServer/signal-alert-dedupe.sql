@@ -1,31 +1,13 @@
--- Apply after signal-multiwitness.sql.
--- Deduplicates Telegram signal alerts per (symbol, timeframe, direction) with a
--- timeframe-scaled cooldown so overlapping strategies (BOS/CHoCH, major/sub)
--- on the same setup send only one Telegram message while preserving all
--- observations in public.signal_observations.
+-- Apply after signal-multiwitness.sql. Archive each zone once and track visits separately.
 begin;
-create table if not exists public.signal_alert_cooldown (
-  dedupe_group text primary key,
-  stable_zone_id text not null references public.signal_observations(stable_zone_id),
-  last_sent_scan_ms bigint not null
+create table if not exists public.signal_alert_visits (
+  visit_key text primary key,
+  last_scan_ms bigint not null,
+  consumed boolean not null
 );
-alter table public.signal_alert_cooldown enable row level security;
-revoke all on public.signal_alert_cooldown from public, anon, authenticated;
-grant select, insert, update on public.signal_alert_cooldown to service_role;
-
--- Seed cooldown state from existing alerts so recent alerts are not re-sent.
-insert into public.signal_alert_cooldown (dedupe_group, stable_zone_id, last_sent_scan_ms)
-select distinct on (s.symbol, s.timeframe, s.direction)
-  s.symbol || ':' || s.timeframe || ':' || s.direction,
-  a.stable_zone_id,
-  a.initial_scan_ms
-from public.signal_market_alerts a
-join public.signal_observations s on s.stable_zone_id = a.stable_zone_id
-order by s.symbol, s.timeframe, s.direction, a.initial_scan_ms desc
-on conflict (dedupe_group) do update
-  set stable_zone_id = excluded.stable_zone_id,
-      last_sent_scan_ms = excluded.last_sent_scan_ms
-  where excluded.last_sent_scan_ms > public.signal_alert_cooldown.last_sent_scan_ms;
+alter table public.signal_alert_visits enable row level security;
+revoke all on public.signal_alert_visits from public, anon, authenticated;
+grant select, insert, update on public.signal_alert_visits to service_role;
 
 create or replace function public.ingest_signal_scan_v2(scan_ms bigint, successful_pairs text[], observations jsonb)
 returns jsonb language plpgsql security invoker set search_path = '' as $$
@@ -42,8 +24,11 @@ declare
   multi_continuous boolean;
   promoted_id text;
   dedupe_group_key text;
-  cooldown_ms bigint;
-  claimed_group text;
+  visit_id text;
+  prior_visit public.signal_alert_visits%rowtype;
+  eligible_now boolean;
+  is_return boolean;
+  sent_groups text[] := '{}';
 begin
   if scan_ms is null or successful_pairs is null or jsonb_typeof(observations) <> 'array'
      or scan_ms > (extract(epoch from pg_catalog.clock_timestamp()) * 1000)::bigint + 30000
@@ -83,43 +68,41 @@ begin
     symbol_key := (item->>'symbol') || ':' || (item->>'timeframe');
     witness_key := (item->'snapshot'->'confluence'->>'pairSymbol') || ':' || (item->>'timeframe');
     btc_key := 'BTCUSDT:' || (item->>'timeframe');
-    paired_continuous := continuous and item->>'notify_eligible' = 'true'
-      and symbol_key = any(previous.successful_pairs) and witness_key = any(previous.successful_pairs)
-      and symbol_key = any(successful_pairs) and witness_key = any(successful_pairs);
+    eligible_now := coalesce(item->>'notify_eligible' = 'true', false);
+    paired_continuous := continuous and eligible_now
+      and symbol_key = any(previous.successful_pairs) and symbol_key = any(successful_pairs)
+      and (coalesce(item->>'notify_hunt' = 'true', false) or
+        (witness_key = any(previous.successful_pairs) and witness_key = any(successful_pairs)));
     multi_continuous := paired_continuous and item->>'notify_multi' = 'true'
       and btc_key = any(previous.successful_pairs) and btc_key = any(successful_pairs);
-    if saved_id is not null and paired_continuous then
-      dedupe_group_key := (item->>'symbol') || ':' || (item->>'timeframe') || ':' || (item->>'direction');
-      cooldown_ms := case item->>'timeframe'
-        when '5m' then 3600000
-        when '15m' then 7200000
-        when '30m' then 10800000
-        when '4h' then 28800000
-        when '1d' then 86400000
-        else 3600000
-      end;
-      claimed_group := null;
-      insert into public.signal_alert_cooldown (dedupe_group, stable_zone_id, last_sent_scan_ms)
-      values (dedupe_group_key, saved_id, scan_ms)
-      on conflict (dedupe_group) do update
-        set stable_zone_id = excluded.stable_zone_id,
-            last_sent_scan_ms = excluded.last_sent_scan_ms
-        where excluded.last_sent_scan_ms - public.signal_alert_cooldown.last_sent_scan_ms >= cooldown_ms
-      returning dedupe_group into claimed_group;
-      if claimed_group is not null then
-        insert into public.signal_market_alerts (stable_zone_id, initial_scan_ms, initial_snapshot, promoted_scan_ms, promoted_snapshot)
-        values (saved_id, scan_ms, item->'snapshot', case when multi_continuous then scan_ms end,
-          case when multi_continuous then item->'snapshot' end);
-        new_alerts := new_alerts || pg_catalog.jsonb_build_array(pg_catalog.jsonb_build_object(
-          'type', case when multi_continuous then 'initial_multi' else 'initial' end, 'signal', item->'snapshot'));
-      end if;
-    elsif saved_id is null and multi_continuous then
+    is_return := item->'snapshot'->>'returnTime' is not null;
+    dedupe_group_key := symbol_key || ':' || (item->>'direction');
+    visit_id := (item->>'stable_zone_id') || ':' || coalesce(item->'snapshot'->>'returnTime', 'first');
+    select * into prior_visit from public.signal_alert_visits where visit_key = visit_id;
+    -- Remember silent baselines too. Only a continuously observed pending visit can qualify later.
+    insert into public.signal_alert_visits values (visit_id, scan_ms, eligible_now)
+      on conflict (visit_key) do update set last_scan_ms = excluded.last_scan_ms,
+        consumed = signal_alert_visits.consumed or excluded.consumed;
+    if paired_continuous and not (dedupe_group_key = any(sent_groups))
+      and ((prior_visit.visit_key is null and (saved_id is not null or is_return)) or
+           (prior_visit.last_scan_ms = previous.scan_at_ms and not prior_visit.consumed))
+      and (is_return or not exists (select 1 from public.signal_market_alerts
+        where stable_zone_id = item->>'stable_zone_id')) then
+      sent_groups := array_append(sent_groups, dedupe_group_key);
+      insert into public.signal_market_alerts (stable_zone_id, initial_scan_ms, initial_snapshot, promoted_scan_ms, promoted_snapshot)
+        values (item->>'stable_zone_id', scan_ms, item->'snapshot', case when multi_continuous then scan_ms end,
+          case when multi_continuous then item->'snapshot' end)
+        on conflict (stable_zone_id) do nothing;
+      new_alerts := new_alerts || pg_catalog.jsonb_build_array(pg_catalog.jsonb_build_object(
+        'type', case when multi_continuous then 'initial_multi' else 'initial' end, 'signal', item->'snapshot'));
+    elsif not is_return and multi_continuous and not (dedupe_group_key = any(sent_groups)) then
       promoted_id := null;
       update public.signal_market_alerts set promoted_scan_ms=scan_ms, promoted_snapshot=item->'snapshot'
         where stable_zone_id=item->>'stable_zone_id' and promoted_scan_ms is null
           and scan_ms >= initial_scan_ms and scan_ms - initial_scan_ms <= 1800000
         returning stable_zone_id into promoted_id;
       if promoted_id is not null then
+        sent_groups := array_append(sent_groups, dedupe_group_key);
         new_alerts := new_alerts || pg_catalog.jsonb_build_array(pg_catalog.jsonb_build_object(
           'type', 'promotion', 'signal', item->'snapshot'));
       end if;

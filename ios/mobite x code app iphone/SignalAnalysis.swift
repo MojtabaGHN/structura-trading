@@ -205,6 +205,10 @@ nonisolated struct AnalysisAnchor: Codable {
     let time: Double
     let price: Double
     let badgeText: String?
+    var hasLiquiditySweep: Bool? = nil
+    var sweepPrice: Double? = nil
+    var sweepTime: Double? = nil
+    var liqBadgeText: String? = nil
 }
 nonisolated struct AnalysisWave: Codable {
     let origin: AnalysisAnchor
@@ -228,6 +232,14 @@ nonisolated struct AnalysisZone: Codable {
     let borderStyle: String?
     let levels: [AnalysisLevel]?
     let colors: AnalysisColors?
+    var hasOriginLiquiditySweep: Bool? = nil
+    var originSweepPrice: Double? = nil
+    var originSweepTime: Double? = nil
+    var originHunt: OriginHunt? = nil
+    var returnHunt: Bool? = nil
+    var returnTime: Double? = nil
+    var returnTurnTime: Double? = nil
+    var returnPrice: Double? = nil
 }
 nonisolated struct AnalysisLevel: Codable {
     let tag: String
@@ -898,11 +910,308 @@ private nonisolated func analysisDash(_ style: String?) -> [CGFloat] {
     }
 }
 
+/// Draws an explicit liquidity/structure origin hunt line, swept pivot marker, sweep ring, and badge.
+/// Supports BOTH:
+/// 1. Origin Hunt (the wave origin swept a prior Liq / BOS / CHoCH pivot), and
+/// 2. Return Hunt (the pullback wicked past `wave.origin.price` before returning to OTE, e.g. `AUD/USD 30m`).
+nonisolated func drawOriginHuntOverlay(
+    _ context: inout GraphicsContext,
+    hunt: OriginHunt?,
+    geometry: AnalysisGeometry?,
+    layout: ChartLayout,
+    plot: CGRect,
+    step: CGFloat,
+    intervalSeconds: Double,
+    priceY: (Double) -> CGFloat,
+    occupiedLabels: inout [CGRect],
+    returnHuntFlag: Bool = false
+) {
+    let candles = layout.slice
+    guard !candles.isEmpty else { return }
+
+    let firstTime = candles[0].time
+    let lastTime = candles[candles.count - 1].time
+    let serverStyle = layout.serverStyle
+    let compact = !serverStyle
+    let amber = Color(red: 0.851, green: 0.467, blue: 0.024)       // #D97706
+    let amberDark = Color(red: 0.573, green: 0.251, blue: 0.055)   // #92400E
+    let amberBg = Color(red: 0.996, green: 0.953, blue: 0.780)     // #FEF3C7
+
+    func xForTime(_ time: Double) -> CGFloat? {
+        guard time.isFinite else { return nil }
+        let tolerance = max(intervalSeconds * 0.75, 1)
+        if time < firstTime - tolerance || time > lastTime + tolerance {
+            return nil
+        }
+        var low = 0, high = candles.count
+        while low < high {
+            let mid = (low + high) / 2
+            if candles[mid].time < time { low = mid + 1 } else { high = mid }
+        }
+        let index: Int
+        if low == 0 {
+            index = 0
+        } else if low >= candles.count {
+            index = candles.count - 1
+        } else {
+            index = abs(candles[low - 1].time - time) <= abs(candles[low].time - time) ? (low - 1) : low
+        }
+        return (CGFloat(Double(index) + layout.pad) + 0.5) * step
+    }
+
+    var clipped = context
+    clipped.clip(to: Path(plot))
+
+    // --- 1) Origin Hunt (origin swept a prior Liq / BOS / CHoCH level) ---
+    let effectiveHunt = hunt ?? geometry?.oteZone?.originHunt
+    let fallbackLevel = geometry?.wave?.origin.sweepPrice ?? geometry?.oteZone?.originSweepPrice
+    let fallbackTime = geometry?.wave?.origin.sweepTime ?? geometry?.oteZone?.originSweepTime ?? geometry?.wave?.origin.time
+    let hasGeoSweep = geometry?.wave?.origin.hasLiquiditySweep == true || geometry?.oteZone?.hasOriginLiquiditySweep == true
+
+    var originLevel: Double? = nil
+    var originPivotTime: Double? = nil
+    var originSweepTime: Double? = nil
+    var originKindText = "Liq"
+    var originCount: Int? = nil
+
+    if let effectiveHunt, effectiveHunt.level.isFinite, effectiveHunt.level > 0 {
+        originLevel = effectiveHunt.level
+        originPivotTime = effectiveHunt.pivotTime.isFinite && effectiveHunt.pivotTime > 0 ? effectiveHunt.pivotTime : nil
+        originSweepTime = effectiveHunt.time.isFinite && effectiveHunt.time > 0 ? effectiveHunt.time : fallbackTime
+        originKindText = effectiveHunt.kind.isEmpty ? "Liq" : effectiveHunt.kind
+        originCount = effectiveHunt.count > 0 ? effectiveHunt.count : nil
+    } else if hasGeoSweep, let fallbackLevel, fallbackLevel.isFinite, fallbackLevel > 0 {
+        originLevel = fallbackLevel
+        originPivotTime = nil
+        originSweepTime = fallbackTime
+        originKindText = geometry?.wave?.origin.liqBadgeText ?? "Liq"
+        originCount = nil
+    }
+
+    if let level = originLevel {
+        let y = priceY(level)
+        if y >= plot.minY - 8 && y <= plot.maxY + 8 {
+            let clampedY = min(max(y, plot.minY + 1), plot.maxY - 1)
+            let isPivotBeforeWindow = (originPivotTime ?? .infinity) < firstTime
+            let startX: CGFloat? = {
+                if let pt = originPivotTime {
+                    return pt < firstTime ? plot.minX : xForTime(pt)
+                } else if let st = originSweepTime, let sx = xForTime(st) {
+                    return max(plot.minX, sx - step * 18)
+                }
+                return nil
+            }()
+            let endX: CGFloat? = {
+                if let st = originSweepTime {
+                    return st > lastTime ? plot.maxX : xForTime(st)
+                }
+                return plot.maxX
+            }()
+            if let sX = startX, let eX = endX, eX >= plot.minX && sX <= plot.maxX {
+                let drawStart = max(plot.minX, min(sX, eX))
+                let drawEnd = min(plot.maxX, max(sX, eX))
+                if drawEnd > drawStart || xForTime(originSweepTime ?? 0) != nil {
+                    let lineEnd = max(drawEnd, min(plot.maxX, drawStart + (serverStyle ? 28 : 16)))
+                    var line = Path()
+                    line.move(to: CGPoint(x: drawStart, y: clampedY))
+                    line.addLine(to: CGPoint(x: lineEnd, y: clampedY))
+                    clipped.fill(
+                        Path(CGRect(x: drawStart, y: clampedY - (serverStyle ? 2.5 : 1.5), width: lineEnd - drawStart, height: serverStyle ? 5 : 3)),
+                        with: .color(amber.opacity(0.14))
+                    )
+                    clipped.stroke(
+                        line,
+                        with: .color(amber),
+                        style: StrokeStyle(lineWidth: serverStyle ? 1.8 : 1.2, dash: serverStyle ? [5, 3] : [4, 2.5])
+                    )
+
+                    let ringRadius: CGFloat = serverStyle ? 4.5 : 3.0
+                    if let pt = originPivotTime, let px = xForTime(pt), px >= plot.minX, px <= plot.maxX {
+                        let ring = Path(ellipseIn: CGRect(x: px - ringRadius, y: clampedY - ringRadius, width: ringRadius * 2, height: ringRadius * 2))
+                        clipped.fill(ring, with: .color(.white))
+                        clipped.stroke(ring, with: .color(amber), lineWidth: serverStyle ? 2.0 : 1.2)
+                    }
+                    if let st = originSweepTime, let sx = xForTime(st), sx >= plot.minX, sx <= plot.maxX {
+                        let outerR: CGFloat = serverStyle ? 7.5 : 5.0
+                        let outer = Path(ellipseIn: CGRect(x: sx - outerR, y: clampedY - outerR, width: outerR * 2, height: outerR * 2))
+                        clipped.fill(outer, with: .color(amber.opacity(0.18)))
+                        let ring = Path(ellipseIn: CGRect(x: sx - ringRadius, y: clampedY - ringRadius, width: ringRadius * 2, height: ringRadius * 2))
+                        clipped.fill(ring, with: .color(amberBg))
+                        clipped.stroke(ring, with: .color(amberDark), lineWidth: serverStyle ? 2.0 : 1.3)
+                    }
+
+                    let badgeLabel: String = {
+                        var text = "Liq · \(originKindText)"
+                        if let originCount, originCount > 1 { text += " ×\(originCount)" }
+                        return text
+                    }()
+                    let badgeX = (drawStart + lineEnd) / 2
+                    let badgeAbove = clampedY > plot.minY + (serverStyle ? 26 : 16)
+                    let badgeY = clampedY + (badgeAbove ? (serverStyle ? -13 : -8) : (serverStyle ? 13 : 8))
+                    drawPill(
+                        &clipped,
+                        badgeLabel,
+                        at: CGPoint(x: badgeX, y: badgeY),
+                        anchor: .center,
+                        textColor: amberDark,
+                        fill: amberBg,
+                        border: amber,
+                        size: serverStyle ? 9.5 : 5.2,
+                        compact: compact,
+                        within: plot,
+                        avoiding: &occupiedLabels
+                    )
+
+                    if isPivotBeforeWindow, let pt = originPivotTime, lineEnd - drawStart > (serverStyle ? 56 : 36) {
+                        let stamp = serverChartDateFormatter("MMM dd").string(from: Date(timeIntervalSince1970: pt))
+                        drawPill(
+                            &clipped,
+                            "← \(stamp)",
+                            at: CGPoint(x: plot.minX + 4, y: badgeY),
+                            anchor: UnitPoint(x: 0, y: 0.5),
+                            textColor: amberDark,
+                            fill: amberBg,
+                            border: amber.opacity(0.75),
+                            size: serverStyle ? 8.5 : 4.8,
+                            compact: compact,
+                            within: plot,
+                            avoiding: &occupiedLabels
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    // --- 2) Return Hunt (pullback wicked past `wave.origin.price` then returned to OTE) ---
+    let isReturnHunt = returnHuntFlag || geometry?.oteZone?.returnHunt == true
+    if isReturnHunt, let wave = geometry?.wave {
+        let originPrice = wave.origin.price
+        let originTime = wave.origin.time
+        let extremeTime = wave.extreme.time
+        let isLong = (geometry?.oteZone?.direction ?? (originPrice < wave.extreme.price ? "bullish" : "bearish")) == "bullish"
+
+        // Prefer exact server returnTurnTime / returnPrice; otherwise scan loaded candles for the swept wick
+        // so it works immediately even against an older deployed server!
+        var resolvedTurnTime: Double? = geometry?.oteZone?.returnTurnTime
+        var resolvedTurnPrice: Double? = geometry?.oteZone?.returnPrice
+        if resolvedTurnTime == nil || resolvedTurnPrice == nil {
+            var bestTime: Double? = nil
+            var bestPrice: Double? = nil
+            for bar in candles where bar.time > extremeTime {
+                if isLong {
+                    if bar.low < originPrice && bar.close >= originPrice {
+                        if bestPrice == nil || bar.low < bestPrice! {
+                            bestPrice = bar.low
+                            bestTime = bar.time
+                        }
+                    }
+                } else {
+                    if bar.high > originPrice && bar.close <= originPrice {
+                        if bestPrice == nil || bar.high > bestPrice! {
+                            bestPrice = bar.high
+                            bestTime = bar.time
+                        }
+                    }
+                }
+            }
+            // Fallback: pick most extreme wick after `extremeTime` if it touched or nearly swept origin
+            if bestTime == nil {
+                for bar in candles where bar.time > extremeTime {
+                    if isLong {
+                        if bar.low < originPrice {
+                            if bestPrice == nil || bar.low < bestPrice! {
+                                bestPrice = bar.low
+                                bestTime = bar.time
+                            }
+                        }
+                    } else {
+                        if bar.high > originPrice {
+                            if bestPrice == nil || bar.high > bestPrice! {
+                                bestPrice = bar.high
+                                bestTime = bar.time
+                            }
+                        }
+                    }
+                }
+            }
+            resolvedTurnTime = resolvedTurnTime ?? bestTime
+            resolvedTurnPrice = resolvedTurnPrice ?? bestPrice
+        }
+
+        let oy = priceY(originPrice)
+        if oy >= plot.minY - 8 && oy <= plot.maxY + 8 {
+            let clampedOY = min(max(oy, plot.minY + 1), plot.maxY - 1)
+            let startX = originTime < firstTime ? plot.minX : (xForTime(originTime) ?? plot.minX)
+            let turnX: CGFloat = {
+                if let tt = resolvedTurnTime {
+                    return tt > lastTime ? plot.maxX : (xForTime(tt) ?? plot.maxX)
+                }
+                return plot.maxX
+            }()
+            let drawStart = max(plot.minX, min(startX, turnX))
+            let drawEnd = min(plot.maxX, max(startX, turnX))
+            if drawEnd > drawStart {
+                // Highlighted dashed horizontal level at the swept origin price
+                var hLine = Path()
+                hLine.move(to: CGPoint(x: drawStart, y: clampedOY))
+                hLine.addLine(to: CGPoint(x: drawEnd, y: clampedOY))
+                clipped.fill(
+                    Path(CGRect(x: drawStart, y: clampedOY - (serverStyle ? 2.5 : 1.5), width: drawEnd - drawStart, height: serverStyle ? 5 : 3)),
+                    with: .color(amber.opacity(0.14))
+                )
+                clipped.stroke(
+                    hLine,
+                    with: .color(amber),
+                    style: StrokeStyle(lineWidth: serverStyle ? 2.0 : 1.3, dash: serverStyle ? [5, 3] : [4, 2.5])
+                )
+
+                var labelY = clampedOY + (isLong ? (serverStyle ? 15 : 9) : (serverStyle ? -15 : -9))
+                // Vertical wick connector + sweep ring at the exact candle that hunted origin
+                if let tp = resolvedTurnPrice, let tt = resolvedTurnTime, let tx = xForTime(tt),
+                   tx >= plot.minX && tx <= plot.maxX {
+                    let ty = min(max(priceY(tp), plot.minY + 1), plot.maxY - 1)
+                    var vLine = Path()
+                    vLine.move(to: CGPoint(x: tx, y: clampedOY))
+                    vLine.addLine(to: CGPoint(x: tx, y: ty))
+                    clipped.stroke(vLine, with: .color(amber), lineWidth: serverStyle ? 2.0 : 1.3)
+
+                    let outerR: CGFloat = serverStyle ? 7.5 : 5.0
+                    let ringR: CGFloat = serverStyle ? 4.5 : 3.0
+                    let outer = Path(ellipseIn: CGRect(x: tx - outerR, y: ty - outerR, width: outerR * 2, height: outerR * 2))
+                    clipped.fill(outer, with: .color(amber.opacity(0.20)))
+                    let ring = Path(ellipseIn: CGRect(x: tx - ringR, y: ty - ringR, width: ringR * 2, height: ringR * 2))
+                    clipped.fill(ring, with: .color(amberBg))
+                    clipped.stroke(ring, with: .color(amberDark), lineWidth: serverStyle ? 2.0 : 1.3)
+
+                    labelY = (isLong ? max(clampedOY, ty) : min(clampedOY, ty)) + (isLong ? (serverStyle ? 14 : 9) : (serverStyle ? -14 : -9))
+                }
+
+                drawPill(
+                    &clipped,
+                    "Liq · Return",
+                    at: CGPoint(x: (drawStart + drawEnd) / 2, y: labelY),
+                    anchor: .center,
+                    textColor: amberDark,
+                    fill: amberBg,
+                    border: amber,
+                    size: serverStyle ? 9.5 : 5.2,
+                    compact: compact,
+                    within: plot,
+                    avoiding: &occupiedLabels
+                )
+            }
+        }
+    }
+}
+
 /// Draws the server analysis in the same visual language as the server's chart image.
 /// `aboveCandles == false` draws the layers that sit behind the candles; `true` draws the rest.
 nonisolated func drawSignalAnalysis(_ context: inout GraphicsContext, geometry: AnalysisGeometry,
                                     layout: ChartLayout, plot: CGRect, step: CGFloat, intervalSeconds: Double,
-                                    priceY: (Double) -> CGFloat, aboveCandles: Bool) {
+                                    priceY: (Double) -> CGFloat, aboveCandles: Bool,
+                                    originHunt: OriginHunt? = nil,
+                                    returnHunt: Bool = false) {
     let candles = layout.slice
     guard !candles.isEmpty else { return }
     var clipped = context
@@ -943,15 +1252,20 @@ nonisolated func drawSignalAnalysis(_ context: inout GraphicsContext, geometry: 
 
     struct ZoneBox { let left: CGFloat; let right: CGFloat; let upper: CGFloat; let lower: CGFloat }
     func zoneBox(_ zone: AnalysisZone) -> ZoneBox? {
-        let left: CGFloat? = x(zone.boxStartTime) ?? (zone.boxStartTime < candles[0].time ? plot.minX : nil)
-        guard let left, zone.boxStartTime <= candles[candles.count - 1].time else { return nil }
+        guard zone.fib618.isFinite, zone.fib786.isFinite,
+              zone.boxStartTime <= candles[candles.count - 1].time + intervalSeconds else { return nil }
         let snapshotEnd = max(zone.boxEndTime, geometry.liveCandle?.time ?? 0)
         let liveTail = candles[candles.count - 1].time
         let latest = (liveTail > snapshotEnd && liveTail - snapshotEnd <= intervalSeconds * 40) ? liveTail : snapshotEnd
-        let anchorX = x(latest) ?? (latest > candles[candles.count - 1].time ? plot.maxX : nil)
-        guard let anchorX else { return nil }
-        let right = min(plot.maxX - (serverStyle ? 20 : 4),
-                        anchorX + CGFloat(max(0, zone.extendRightBars ?? 0)) * step)
+        guard latest >= candles[0].time - intervalSeconds else { return nil }
+        let left: CGFloat? = x(zone.boxStartTime) ?? (zone.boxStartTime <= candles[0].time ? plot.minX : nil)
+        let anchorX: CGFloat? = x(latest) ?? (latest >= candles[candles.count - 1].time ? plot.maxX : nil)
+        guard let left else { return nil }
+        let resolvedAnchorX = anchorX ?? plot.maxX
+        let reserve: CGFloat = serverStyle ? 20 : 4
+        let rawRight = min(plot.maxX - reserve,
+                           resolvedAnchorX + CGFloat(max(0, zone.extendRightBars ?? 0)) * step)
+        let right = max(rawRight, min(plot.maxX - reserve, left + (serverStyle ? 24 : 14)))
         guard right > left else { return nil }
         return ZoneBox(left: left, right: right,
                        upper: priceY(max(zone.fib618, zone.fib786)), lower: priceY(min(zone.fib618, zone.fib786)))
@@ -1067,6 +1381,20 @@ nonisolated func drawSignalAnalysis(_ context: inout GraphicsContext, geometry: 
         }
     }
 
+    // Origin liquidity / structure hunt marker + return hunt marker
+    drawOriginHuntOverlay(
+        &context,
+        hunt: originHunt,
+        geometry: geometry,
+        layout: layout,
+        plot: plot,
+        step: step,
+        intervalSeconds: intervalSeconds,
+        priceY: priceY,
+        occupiedLabels: &occupiedLabels,
+        returnHuntFlag: returnHunt
+    )
+
     // Impulse guide with ring anchors and the origin badge.
     if let wave = geometry.wave, let start = x(wave.origin.time), let end = x(wave.extreme.time) {
         let color = analysisColor(wave.impulseGuideStyle?.colorHex, fallback: purple)
@@ -1085,7 +1413,10 @@ nonisolated func drawSignalAnalysis(_ context: inout GraphicsContext, geometry: 
             clipped.stroke(ring, with: .color(color), lineWidth: serverStyle ? 2 : 1.2)
             if serverStyle, let label = anchor.badgeText {
                 let above = isOrigin ? originIsHigh : !originIsHigh
-                drawPill(&clipped, label, at: CGPoint(x: cx, y: cy + (above ? -anchorOffset : anchorOffset)), textColor: .white,
+                let badgeText = (isOrigin && (anchor.hasLiquiditySweep == true || originHunt != nil))
+                    ? "\(label) · \(originHunt?.kind ?? anchor.liqBadgeText ?? "Liq")"
+                    : label
+                drawPill(&clipped, badgeText, at: CGPoint(x: cx, y: cy + (above ? -anchorOffset : anchorOffset)), textColor: .white,
                          fill: color, border: nil, size: pillSize, compact: compact, within: plot, avoiding: &occupiedLabels)
             }
         }

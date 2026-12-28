@@ -53,6 +53,7 @@ export interface ProjectedPivotOverlay {
 export type BreakType = 'BOS' | 'CHoCH' | 'CHoCH M' | 'CHoCH m' | 'CHoCH / Liq';
 
 export interface StructureBreak {
+  sweptLevel?: 'CHoCH M' | 'CHoCH m' | 'BOS';
   id: string;
   type: BreakType;
   direction: 'bullish' | 'bearish';
@@ -167,6 +168,10 @@ export interface OriginHunt {
 }
 
 export interface OteZone {
+  returnIndex?: number;
+  returnPrice?: number;
+  returnTime?: number;
+  returnHunt?: boolean;
   originHunt?: OriginHunt;
   id: string;
   kind: 'BOS' | 'CHoCH';
@@ -337,6 +342,7 @@ export interface OteMarketWitness {
 }
 
 export interface OtePairConfluence {
+  pairHunt?: boolean;
   pairSymbol: SymbolId;
   pairTicker: string;
   relation: 'inverse' | 'same';
@@ -353,6 +359,8 @@ export interface OtePairConfluence {
 }
 
 export interface OteScanHit {
+  returnTime?: number;
+  returnHunt?: boolean;
   originHunt?: OriginHunt;
   id: string;
   dedupeKey: string;
@@ -412,7 +420,7 @@ export interface TelegramScannerConfig {
   lastTelegramError: string | null;
 }
 
-export interface TelegramSignalLog {
+export interface TelegramSignalLog extends Pick<OteScanHit, 'returnHunt' | 'hasOriginLiquiditySweep' | 'originHunt'> {
   id: string;
   dedupeKey: string;
   symbol: SymbolId;
