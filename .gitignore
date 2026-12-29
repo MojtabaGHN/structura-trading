@@ -16,3 +16,13 @@ coverage/
 # Xcode user-specific state
 xcuserdata/
 *.xcuserstate
+
+# Local MT5 demo configuration and runtime data
+/mt5/StructuraAccount.mqh
+/ios/mobite x code app iphone/StructuraDemoAccount.txt
+/mt5/*.ex5
+/mt5/Pairing.txt
+/mt5/*.key
+/mt5/key
+/mt5/ea
+/mt5/journal.json*

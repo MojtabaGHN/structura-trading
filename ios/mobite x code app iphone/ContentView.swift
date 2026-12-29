@@ -4016,7 +4016,7 @@ struct SignalDetailSheet: View {
                     }
 
                     if let levels {
-                        LBankTradeCard(
+                        SignalExecutionCard(
                             signal: signal,
                             entryPrice: levels.entry,
                             stopLoss: levels.stop,
@@ -5288,7 +5288,7 @@ struct StrategySettingsView: View {
 struct SettingsSheet: View {
     @ObservedObject var vm: SignalsViewModel
     @ObservedObject private var wsConnection = MarketDataService.shared.connection
-    @ObservedObject private var lbankStore = LBankExecutionStore.shared
+    private let hyperliquidStore = HyperliquidExecutionStore.shared
     @AppStorage("forward_cloud_credential_revision") private var journalCredentialRevision = 0
     @State private var forwardToken = ""
     @State private var forwardSettingsError: String?
@@ -5330,26 +5330,31 @@ struct SettingsSheet: View {
                         }
                     }
                     NavigationLink {
-                        LBankSettingsView()
+                        MT5SettingsView()
+                    } label: {
+                        Label("متاتریدر ۵ (حساب آزمایشی)", systemImage: "desktopcomputer")
+                    }
+                    NavigationLink {
+                        HyperliquidSettingsView()
                     } label: {
                         LabeledContent {
                             let label: String = {
-                                if !lbankStore.hasConfiguredKeys { return "تنظیم نشده" }
-                                if let ok = lbankStore.isConnected {
+                                if !hyperliquidStore.hasConfiguredKeys { return "تنظیم نشده" }
+                                if let ok = hyperliquidStore.isConnected {
                                     return ok ? "متصل" : "خطای اتصال"
                                 }
                                 return "آماده تست"
                             }()
                             let color: Color = {
-                                if !lbankStore.hasConfiguredKeys { return .secondary }
-                                if let ok = lbankStore.isConnected { return ok ? .green : .red }
+                                if !hyperliquidStore.hasConfiguredKeys { return .secondary }
+                                if let ok = hyperliquidStore.isConnected { return ok ? .green : .red }
                                 return .orange
                             }()
                             Text(label)
                                 .font(.caption.bold())
                                 .foregroundStyle(color)
                         } label: {
-                            Label("اتصال LBank (فیوچرز و تست API)", systemImage: "bolt.shield.fill")
+                            Label("اتصال Hyperliquid (فیوچرز و تست API)", systemImage: "bolt.shield.fill")
                         }
                     }
                 }

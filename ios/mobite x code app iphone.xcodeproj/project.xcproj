@@ -46,6 +46,7 @@
         "ENABLE_USER_SELECTED_FILES": "readonly",
         "GENERATE_INFOPLIST_FILE": "YES",
         "INFOPLIST_KEY_CFBundleDisplayName": "Structura Trading",
+        "INFOPLIST_KEY_NSLocalNetworkUsageDescription": "برای ارتباط با متاتریدر روی مک و نمایش حساب آزمایشی، دسترسی به شبکهٔ محلی لازم است.",
         "INFOPLIST_KEY_NSViewGestureRecognizerIsExclusive": "NO",
         "INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphoneos*]": "YES",
         "INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphonesimulator*]": "YES",

@@ -5921,8 +5921,8 @@ private struct NativeChartsView: View {
                     .foregroundStyle(.red)
             }
 
-            if let levels, LBankRiskCalculator.normalizedFuturesSymbol(signal.symbol) != nil {
-                LBankTradeCard(
+            if let levels, HyperliquidRiskCalculator.normalizedFuturesSymbol(signal.symbol) != nil {
+                SignalExecutionCard(
                     signal: signal,
                     entryPrice: levels.entry,
                     stopLoss: levels.stop,

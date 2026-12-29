@@ -53,7 +53,7 @@ struct ForwardTradeChartView: View {
                                 trade: trade,
                                 cell: MarketDataService.shared.cell(for: trade.symbol),
                                 fallbackPrice: (interval == "5m" ? verificationFeed.candles.last?.close : feed.candles.last?.close),
-                                execRecord: LBankExecutionStore.shared.submittedRecord(for: trade.signalId)
+                                execRecord: HyperliquidExecutionStore.shared.submittedRecord(for: trade.signalId)
                             )
                         }
                         if trade.serverStatus == "unresolved" {
@@ -502,7 +502,7 @@ struct ForwardTradeChartView: View {
                let pnl = LiveTradePnL.compute(
                 for: trade,
                 livePrice: livePrice,
-                executionRecord: LBankExecutionStore.shared.submittedRecord(for: trade.signalId)
+                executionRecord: HyperliquidExecutionStore.shared.submittedRecord(for: trade.signalId)
                ) {
                 Divider()
                 level("قیمت لحظه‌ای", color: pnl.tintColor, price: livePrice, reference: trade.priceReference)
@@ -721,7 +721,7 @@ private struct ForwardTradeLivePnLCard: View {
     let trade: ConfirmedTrade
     @ObservedObject var cell: MarketDataService.SymbolQuoteCell
     let fallbackPrice: Double?
-    let execRecord: LBankExecutionRecord?
+    let execRecord: HyperliquidExecutionRecord?
 
     private var effectivePrice: Double? {
         if let quotePrice = cell.quote?.price, quotePrice.isFinite, quotePrice > 0 {

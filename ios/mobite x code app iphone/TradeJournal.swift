@@ -886,7 +886,7 @@ struct LiveTradePnL {
     static func compute(
         for trade: ConfirmedTrade,
         livePrice: Double,
-        executionRecord: LBankExecutionRecord? = nil
+        executionRecord: HyperliquidExecutionRecord? = nil
     ) -> LiveTradePnL? {
         guard livePrice.isFinite, livePrice > 0,
               trade.entryPrice.isFinite, trade.entryPrice > 0 else { return nil }
@@ -914,7 +914,7 @@ struct LiveTradePnL {
 
 private struct OpenTradesLiveSummaryView: View {
     let trades: [ConfirmedTrade]
-    @ObservedObject var lbankStore: LBankExecutionStore
+    let hyperliquidStore: HyperliquidExecutionStore
     @ObservedObject private var pulse = MarketDataService.shared.auxPulse
 
     var body: some View {
@@ -926,7 +926,7 @@ private struct OpenTradesLiveSummaryView: View {
         var hasLive = false
         for trade in trades {
             guard let price = MarketDataService.shared.cell(for: trade.symbol).quote?.price,
-                  let pnl = LiveTradePnL.compute(for: trade, livePrice: price, executionRecord: lbankStore.submittedRecord(for: trade.signalId)) else {
+                  let pnl = LiveTradePnL.compute(for: trade, livePrice: price, executionRecord: hyperliquidStore.submittedRecord(for: trade.signalId)) else {
                 continue
             }
             hasLive = true
@@ -983,7 +983,7 @@ private struct OpenTradesLiveSummaryView: View {
 private struct OpenTradeLivePnLStrip: View {
     let trade: ConfirmedTrade
     @ObservedObject var cell: MarketDataService.SymbolQuoteCell
-    let execRecord: LBankExecutionRecord?
+    let execRecord: HyperliquidExecutionRecord?
 
     var body: some View {
         if let price = cell.quote?.price,
@@ -1046,7 +1046,7 @@ private struct OpenTradeLivePnLStrip: View {
 
 struct TradesJournalView: View {
     @ObservedObject var store: TradeStore
-    @ObservedObject private var lbankStore = LBankExecutionStore.shared
+    private let hyperliquidStore = HyperliquidExecutionStore.shared
     @Environment(\.scenePhase) private var scenePhase
     let chartBaseURL: String
     let onTradeDeleted: (String) async -> String?
@@ -1068,6 +1068,13 @@ struct TradesJournalView: View {
         let sortedTrades = store.cachedSortedAllTrades
         NavigationStack(path: $navPath) {
             List {
+                if MT5Store.shared.paired {
+                    NavigationLink {
+                        MT5Journal()
+                    } label: {
+                        Label("ژورنال دموی متاتریدر", systemImage: "desktopcomputer")
+                    }
+                }
                 if let error = store.serverSyncError {
                     Section {
                         Label(error, systemImage: "exclamationmark.triangle.fill")
@@ -1127,8 +1134,8 @@ struct TradesJournalView: View {
                         onTradeDeleted: onTradeDeleted
                     )
                 case .filter(let filter):
-                    let lbankIDs = Set(lbankStore.recordsBySignalID.values.filter { $0.status == "submitted" }.map(\.signalId))
-                    let matches = filter.trades(in: store.trades, lbankSignalIDs: lbankIDs)
+                    let hyperliquidIDs = Set(hyperliquidStore.recordsBySignalID.values.filter { $0.status == "submitted" }.map(\.signalId))
+                    let matches = filter.trades(in: store.trades, hyperliquidSignalIDs: hyperliquidIDs)
                     List {
                         if matches.isEmpty {
                             Text("در این بخش معامله‌ای ثبت نشده است.")
@@ -1164,7 +1171,7 @@ struct TradesJournalView: View {
                             Image(systemName: "arrow.counterclockwise")
                         }
                     }
-                    .disabled((store.trades.isEmpty && lbankStore.recordsBySignalID.isEmpty) || store.isResetting)
+                    .disabled((store.trades.isEmpty && hyperliquidStore.recordsBySignalID.isEmpty) || store.isResetting)
                     .accessibilityLabel("ریست فوروارد تست")
 
                     Button("خروجی CSV", systemImage: "square.and.arrow.up") {
@@ -1206,11 +1213,11 @@ struct TradesJournalView: View {
                         }
                     }
                 }
-                if !lbankStore.recordsBySignalID.isEmpty {
-                    Button("ریست کامل (فوروارد تست + سوابق LBank)", role: .destructive) {
+                if !hyperliquidStore.recordsBySignalID.isEmpty {
+                    Button("ریست کامل (فوروارد تست + سوابق Hyperliquid)", role: .destructive) {
                         Task {
                             resetError = await store.resetAll(onTradeDeleted: onTradeDeleted)
-                            lbankStore.clearAllRecords()
+                            hyperliquidStore.clearAllRecords()
                         }
                     }
                 }
@@ -1333,9 +1340,9 @@ struct TradesJournalView: View {
     private var statisticsCard: some View {
         let stats = store.cachedStatistics
         let rColor: Color = stats.totalR > 0 ? ChartPalette.up : (stats.totalR < 0 ? ChartPalette.down : .primary)
-        let submittedIDs = Set(lbankStore.recordsBySignalID.values.lazy.filter { $0.status == "submitted" }.map(\.signalId))
-        let lbankCount = submittedIDs.intersection(store.tradeIDSet).count
-        let telegramOnlyCount = max(0, stats.totalCount - lbankCount)
+        let submittedIDs = Set(hyperliquidStore.recordsBySignalID.values.lazy.filter { $0.status == "submitted" }.map(\.signalId))
+        let hyperliquidCount = submittedIDs.intersection(store.tradeIDSet).count
+        let telegramOnlyCount = max(0, stats.totalCount - hyperliquidCount)
 
         return VStack(spacing: 10) {
             HStack(spacing: 10) {
@@ -1391,13 +1398,16 @@ struct TradesJournalView: View {
                 filterChip("ضرر", value: stats.stopCount.formatted(), tint: ChartPalette.down, filter: .stop)
             }
 
+            Text(hyperliquidStore.network.title)
+                .font(.caption)
+                .foregroundStyle(hyperliquidStore.network == .mainnet ? Color.red : .secondary)
             HStack(spacing: 8) {
-                filterChip("معامله LBank", value: lbankCount.formatted(), tint: .indigo, filter: .lbankOnly)
-                filterChip("تأیید دستی (بدون LBank)", value: telegramOnlyCount.formatted(), tint: .secondary, filter: .telegramOnly)
+                filterChip("معامله Hyperliquid", value: hyperliquidCount.formatted(), tint: .indigo, filter: .hyperliquidOnly)
+                filterChip("تأیید دستی (بدون Hyperliquid)", value: telegramOnlyCount.formatted(), tint: .secondary, filter: .telegramOnly)
             }
 
             if !openTrades.isEmpty {
-                OpenTradesLiveSummaryView(trades: openTrades, lbankStore: lbankStore)
+                OpenTradesLiveSummaryView(trades: openTrades, hyperliquidStore: hyperliquidStore)
             }
 
             if stats.resolvedCount > 0 {
@@ -1604,19 +1614,19 @@ struct TradesJournalView: View {
                 OpenTradeLivePnLStrip(
                     trade: trade,
                     cell: MarketDataService.shared.cell(for: trade.symbol),
-                    execRecord: lbankStore.submittedRecord(for: trade.signalId)
+                    execRecord: hyperliquidStore.submittedRecord(for: trade.signalId)
                 )
             }
 
             HStack(spacing: 8) {
-                let execRecord = lbankStore.submittedRecord(for: trade.signalId)
-                let source: TradeExecutionSource = execRecord != nil ? .lbankFutures : .telegramOnly
-                Label(source.badgeTitle, systemImage: source == .lbankFutures ? "bolt.shield.fill" : "paperplane")
+                let execRecord = hyperliquidStore.submittedRecord(for: trade.signalId)
+                let source: TradeExecutionSource = execRecord != nil ? .hyperliquidFutures : .telegramOnly
+                Label(source.badgeTitle, systemImage: source == .hyperliquidFutures ? "bolt.shield.fill" : "paperplane")
                     .font(.caption2.weight(.semibold))
-                    .foregroundStyle(source == .lbankFutures ? .indigo : .secondary)
+                    .foregroundStyle(source == .hyperliquidFutures ? .indigo : .secondary)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
-                    .background((source == .lbankFutures ? Color.indigo : Color.secondary).opacity(0.12), in: Capsule())
+                    .background((source == .hyperliquidFutures ? Color.indigo : Color.secondary).opacity(0.12), in: Capsule())
                 if let execRecord {
                     Text(String(format: "-$%.2f · %dx", execRecord.actualRiskUsd, execRecord.leverage))
                         .font(.caption2.monospacedDigit())
@@ -1674,7 +1684,7 @@ struct TradesJournalView: View {
     }
 
     private enum JournalFilter: Hashable {
-        case all, open, closed, target, stop, review, lbankOnly, telegramOnly
+        case all, open, closed, target, stop, review, hyperliquidOnly, telegramOnly
 
         var title: LocalizedStringKey {
             switch self {
@@ -1684,12 +1694,12 @@ struct TradesJournalView: View {
             case .target: "سودها"
             case .stop: "ضررها"
             case .review: "نیاز به بررسی"
-            case .lbankOnly: "معامله‌های اجراشده در LBank"
-            case .telegramOnly: "تأیید دستی (بدون معامله LBank)"
+            case .hyperliquidOnly: "معامله‌های اجراشده در Hyperliquid"
+            case .telegramOnly: "تأیید دستی (بدون معامله Hyperliquid)"
             }
         }
 
-        func trades(in trades: [ConfirmedTrade], lbankSignalIDs: Set<String> = []) -> [ConfirmedTrade] {
+        func trades(in trades: [ConfirmedTrade], hyperliquidSignalIDs: Set<String> = []) -> [ConfirmedTrade] {
             let matches = trades.filter { trade in
                 switch self {
                 case .all: true
@@ -1698,8 +1708,8 @@ struct TradesJournalView: View {
                 case .target: trade.status == .target
                 case .stop: trade.status == .stop
                 case .review: trade.serverStatus == "unresolved"
-                case .lbankOnly: lbankSignalIDs.contains(trade.signalId)
-                case .telegramOnly: !lbankSignalIDs.contains(trade.signalId)
+                case .hyperliquidOnly: hyperliquidSignalIDs.contains(trade.signalId)
+                case .telegramOnly: !hyperliquidSignalIDs.contains(trade.signalId)
                 }
             }
             return matches.sorted { lhs, rhs in
