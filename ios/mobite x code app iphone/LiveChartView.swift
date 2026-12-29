@@ -4203,114 +4203,196 @@ struct LiveChartPanel: View {
         }
     }
 
-    var body: some View {
-        let barSec: Double = switch interval {
-        case "1m": 60
-        case "15m": 900
-        case "30m": 1800
-        case "1h": 3600
-        case "4h": 14400
-        case "1d": 86400
-        default: 300
+    private var intervalSecondsValue: Double {
+        switch interval {
+        case "1m": return 60
+        case "15m": return 900
+        case "30m": return 1800
+        case "1h": return 3600
+        case "4h": return 14400
+        case "1d": return 86400
+        default: return 300
         }
-        let effectiveAnalysis: AnalysisGeometry? = analysis ?? ((allowLocalStructureFallback && feed.candles.count >= 40) ? LocalStructureOverlay.analyze(candles: feed.candles) : nil)
-        let tlBreak = effectiveAnalysis?.resolvedTrendlineBreak(in: feed.candles, intervalSeconds: barSec)
-        let panelUseLog = panelLogScaleOverride ?? !usesServerStyle
-        VStack(alignment: .leading, spacing: 4) {
-            let approach = effectiveAnalysis?.approachPower(in: feed.candles)
-            if usesServerStyle && (signal != nil || customServerHeader != nil) {
-                HStack(alignment: .center, spacing: 8) {
-                    if let calls = effectiveAnalysis?.powerCallouts {
-                        ViewThatFits(in: .horizontal) {
-                            HStack(spacing: 8) { waveValues(calls, approach: approach, trendlineBreak: tlBreak) }
-                            VStack(alignment: .leading, spacing: 3) { waveValues(calls, approach: approach, trendlineBreak: tlBreak) }
-                        }
-                        .font(.subheadline.bold().monospacedDigit())
-                    } else if let tlBreak {
-                        Text("✓ خط روند \(tlBreak.direction == "bearish" ? "↘" : "↗")")
-                            .font(.caption.bold())
-                            .foregroundStyle(Color(red: 0.008, green: 0.518, blue: 0.780))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color(red: 0.878, green: 0.949, blue: 0.996), in: Capsule())
-                    }
-                    Spacer(minLength: 4)
-                    Button {
-                        panelLogScaleOverride = !panelUseLog
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    } label: {
-                        HStack(spacing: 3) {
-                            if panelUseLog {
-                                Image(systemName: "checkmark")
-                                    .font(.system(size: 8.5, weight: .bold))
-                            }
-                            Text("Log")
-                                .font(.system(size: 11, weight: .bold, design: .monospaced))
-                        }
-                        .foregroundStyle(panelUseLog ? .white : .primary)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(
-                            panelUseLog ? Color.accentColor : Color.secondary.opacity(0.14),
-                            in: RoundedRectangle(cornerRadius: 7)
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .environment(\.layoutDirection, .leftToRight)
+    }
+
+    private func resolvedServerHeader(for effectiveAnalysis: AnalysisGeometry?) -> ServerTradeChartHeader? {
+        if let customServerHeader { return customServerHeader }
+        guard usesServerStyle, let signal else { return nil }
+        return ServerTradeChartHeader(
+            ticker: signal.ticker,
+            timeframe: signal.tfLabel,
+            priceReference: signal.priceFormatted,
+            label: signal.strategyDisplayTitle,
+            direction: signal.direction,
+            analysis: effectiveAnalysis
+        )
+    }
+
+    @ViewBuilder
+    private func trendlinePill(_ tl: AnalysisTrendlineBreak) -> some View {
+        Text("✓ خط روند \(tl.direction == "bearish" ? "↘" : "↗")")
+            .font(.caption.bold())
+            .foregroundStyle(Color(red: 0.008, green: 0.518, blue: 0.780))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(Color(red: 0.878, green: 0.949, blue: 0.996), in: Capsule())
+    }
+
+    @ViewBuilder
+    private func panelLogToggleButton(isOn: Bool) -> some View {
+        Button {
+            panelLogScaleOverride = !isOn
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        } label: {
+            HStack(spacing: 3) {
+                if isOn {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 8.5, weight: .bold))
                 }
-                .environment(\.layoutDirection, .rightToLeft)
-            } else if signal != nil, let calls = effectiveAnalysis?.powerCallouts {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 10) { waveValues(calls, approach: approach, trendlineBreak: tlBreak) }
-                    VStack(alignment: .leading, spacing: 3) { waveValues(calls, approach: approach, trendlineBreak: tlBreak) }
-                }
-                .font(.subheadline.bold().monospacedDigit())
-                .environment(\.layoutDirection, .rightToLeft)
+                Text("Log")
+                    .font(.system(size: 11, weight: .bold, design: .monospaced))
             }
-            if (signal == nil || !usesServerStyle) && customServerHeader == nil { header }
-            ZStack {
-                ChartPalette.background
-                if feed.candles.count >= 2 {
-                    CandleChartCanvas(
-                        candles: feed.candles, interval: interval, symbol: symbol, overlay: overlay,
-                        position: position, analysis: effectiveAnalysis, approachPower: approach,
-                        originHunt: originHunt ?? signal?.originHunt,
-                        returnHunt: returnHunt || (signal?.returnHunt == true),
-                        serverHeader: customServerHeader ?? (usesServerStyle ? signal : nil).map {
-                            ServerTradeChartHeader(ticker: $0.ticker, timeframe: $0.tfLabel, priceReference: $0.priceFormatted,
-                                                   label: $0.strategyDisplayTitle, direction: $0.direction, analysis: effectiveAnalysis)
-                        },
-                        initialVisibleBars: comparisonVisibleBars,
-                        synchronizedVisibleBars: synchronizedVisibleBars,
-                        useLogScale: panelUseLog,
-                        onInteractionChange: onChartInteractionChange,
-                        onTargetPriceDrag: onTargetPriceDrag,
-                        onStopPriceDrag: onStopPriceDrag
-                    )
-                    .id("\(symbol)|\(interval)")
-                } else if let err = feed.errorMessage {
-                    VStack(spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle")
-                            .font(.title3)
-                            .foregroundStyle(.orange)
-                        Text(err)
-                            .font(.caption)
-                            .multilineTextAlignment(.center)
-                            .foregroundStyle(.primary.opacity(0.75))
-                            .padding(.horizontal, 16)
-                        Button("تلاش دوباره") { retryCount += 1 }
-                            .buttonStyle(.bordered)
+            .foregroundStyle(isOn ? .white : .primary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(
+                isOn ? Color.accentColor : Color.secondary.opacity(0.14),
+                in: RoundedRectangle(cornerRadius: 7)
+            )
+        }
+        .buttonStyle(.plain)
+        .environment(\.layoutDirection, .leftToRight)
+    }
+
+    @ViewBuilder
+    private func panelTopWaveHeader(
+        effectiveAnalysis: AnalysisGeometry?,
+        approach: Double?,
+        tlBreak: AnalysisTrendlineBreak?,
+        panelUseLog: Bool
+    ) -> some View {
+        if usesServerStyle && (signal != nil || customServerHeader != nil) {
+            HStack(alignment: .center, spacing: 8) {
+                if let calls = effectiveAnalysis?.powerCallouts {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 8) { waveValues(calls, approach: approach, trendlineBreak: tlBreak) }
+                        VStack(alignment: .leading, spacing: 3) { waveValues(calls, approach: approach, trendlineBreak: tlBreak) }
                     }
-                    .environment(\.layoutDirection, .rightToLeft)
-                } else {
-                    ProgressView("در حال دریافت چارت...")
-                        .tint(.primary)
-                        .foregroundStyle(.primary.opacity(0.8))
+                    .font(.subheadline.bold().monospacedDigit())
+                } else if let tlBreak {
+                    trendlinePill(tlBreak)
+                }
+                Spacer(minLength: 4)
+                panelLogToggleButton(isOn: panelUseLog)
+            }
+            .environment(\.layoutDirection, .rightToLeft)
+        } else if signal != nil, let calls = effectiveAnalysis?.powerCallouts {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) { waveValues(calls, approach: approach, trendlineBreak: tlBreak) }
+                VStack(alignment: .leading, spacing: 3) { waveValues(calls, approach: approach, trendlineBreak: tlBreak) }
+            }
+            .font(.subheadline.bold().monospacedDigit())
+            .environment(\.layoutDirection, .rightToLeft)
+        }
+    }
+
+    @ViewBuilder
+    private func panelChartPlot(
+        effectiveAnalysis: AnalysisGeometry?,
+        approach: Double?,
+        panelUseLog: Bool
+    ) -> some View {
+        ZStack {
+            ChartPalette.background
+            if feed.candles.count >= 2 {
+                CandleChartCanvas(
+                    candles: feed.candles,
+                    interval: interval,
+                    symbol: symbol,
+                    overlay: overlay,
+                    position: position,
+                    analysis: effectiveAnalysis,
+                    approachPower: approach,
+                    originHunt: originHunt ?? signal?.originHunt,
+                    returnHunt: returnHunt || (signal?.returnHunt == true),
+                    serverHeader: resolvedServerHeader(for: effectiveAnalysis),
+                    initialVisibleBars: comparisonVisibleBars,
+                    synchronizedVisibleBars: synchronizedVisibleBars,
+                    useLogScale: panelUseLog,
+                    onInteractionChange: onChartInteractionChange,
+                    onTargetPriceDrag: onTargetPriceDrag,
+                    onStopPriceDrag: onStopPriceDrag
+                )
+                .id("\(symbol)|\(interval)")
+            } else if let err = feed.errorMessage {
+                VStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .font(.title3)
+                        .foregroundStyle(.orange)
+                    Text(err)
                         .font(.caption)
+                        .multilineTextAlignment(.center)
+                        .foregroundStyle(.primary.opacity(0.75))
+                        .padding(.horizontal, 16)
+                    Button("تلاش دوباره") { retryCount += 1 }
+                        .buttonStyle(.bordered)
+                }
+                .environment(\.layoutDirection, .rightToLeft)
+            } else {
+                ProgressView("در حال دریافت چارت...")
+                    .tint(.primary)
+                    .foregroundStyle(.primary.opacity(0.8))
+                    .font(.caption)
+            }
+        }
+        .frame(minHeight: fixedHeight ?? 280, maxHeight: fixedHeight ?? .infinity)
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+    }
+
+    @ViewBuilder
+    private func panelHistoryNotice(effectiveAnalysis: AnalysisGeometry?) -> some View {
+        if let first = feed.candles.first {
+            let effectiveHunt = originHunt ?? signal?.originHunt
+            let times = [
+                effectiveAnalysis?.wave?.origin.time,
+                effectiveAnalysis?.wave?.extreme.time,
+                effectiveAnalysis?.triggerBreak?.startTime,
+                effectiveHunt?.pivotTime,
+                effectiveHunt?.time
+            ].compactMap { $0 }.filter { $0 > 0 }
+            if let earliest = times.min(), earliest < first.time {
+                if !didAttemptFullHistory {
+                    Color.clear
+                        .frame(height: 0)
+                        .onAppear { needsFullHistory = true }
+                } else {
+                    Text("بخشی از تاریخچهٔ تحلیل در کندل‌های دریافت‌شده نیست.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .environment(\.layoutDirection, .rightToLeft)
                 }
             }
-            .frame(minHeight: fixedHeight ?? 280, maxHeight: fixedHeight ?? .infinity)
-            .clipShape(RoundedRectangle(cornerRadius: 12))
+        }
+    }
+
+    var body: some View {
+        let effectiveAnalysis: AnalysisGeometry? = analysis ?? ((allowLocalStructureFallback && feed.candles.count >= 40) ? LocalStructureOverlay.analyze(candles: feed.candles) : nil)
+        let tlBreak = effectiveAnalysis?.resolvedTrendlineBreak(in: feed.candles, intervalSeconds: intervalSecondsValue)
+        let panelUseLog = panelLogScaleOverride ?? !usesServerStyle
+        let approach = effectiveAnalysis?.approachPower(in: feed.candles)
+        VStack(alignment: .leading, spacing: 4) {
+            panelTopWaveHeader(
+                effectiveAnalysis: effectiveAnalysis,
+                approach: approach,
+                tlBreak: tlBreak,
+                panelUseLog: panelUseLog
+            )
+            if (signal == nil || !usesServerStyle) && customServerHeader == nil { header }
+            panelChartPlot(
+                effectiveAnalysis: effectiveAnalysis,
+                approach: approach,
+                panelUseLog: panelUseLog
+            )
             .onChange(of: tlBreak, initial: true) { _, newValue in
                 onTrendlineResolved?(newValue)
             }
@@ -4320,28 +4402,7 @@ struct LiveChartPanel: View {
                     .foregroundStyle(.secondary)
                     .environment(\.layoutDirection, .rightToLeft)
             }
-            if let first = feed.candles.first {
-                let effectiveHunt = originHunt ?? signal?.originHunt
-                let times = [
-                    effectiveAnalysis?.wave?.origin.time,
-                    effectiveAnalysis?.wave?.extreme.time,
-                    effectiveAnalysis?.triggerBreak?.startTime,
-                    effectiveHunt?.pivotTime,
-                    effectiveHunt?.time
-                ].compactMap { $0 }.filter { $0 > 0 }
-                if let earliest = times.min(), earliest < first.time {
-                    if !didAttemptFullHistory {
-                        Color.clear
-                            .frame(height: 0)
-                            .onAppear { needsFullHistory = true }
-                    } else {
-                        Text("بخشی از تاریخچهٔ تحلیل در کندل‌های دریافت‌شده نیست.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .environment(\.layoutDirection, .rightToLeft)
-                    }
-                }
-            }
+            panelHistoryNotice(effectiveAnalysis: effectiveAnalysis)
         }
         .environment(\.layoutDirection, .leftToRight)
         .onChange(of: "\(baseURL)|\(symbol)|\(interval)", initial: true) {
