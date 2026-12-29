@@ -159,9 +159,27 @@ nonisolated struct WitnessZoneSummary: Codable {
             powerCallouts: nil,
             renderRules: nil,
             liveCandle: nil,
-            powerComparison: nil
+            powerComparison: nil,
+            trendlineBreak: nil
         )
     }
+}
+
+nonisolated struct AnalysisTrendlineBreak: Codable, Hashable {
+    let direction: String
+    let startTime: Double
+    let startPrice: Double
+    let touchTime: Double
+    let touchPrice: Double
+    let breakTime: Double
+    let breakPrice: Double
+    let endTime: Double
+    let endPrice: Double
+    let touches: Int?
+    let bodyConfirmed: Bool?
+    let label: String?
+    let badgeTextFa: String?
+    let colorHex: String?
 }
 
 nonisolated struct AnalysisGeometry: Codable {
@@ -176,6 +194,27 @@ nonisolated struct AnalysisGeometry: Codable {
     let renderRules: AnalysisRules?
     let liveCandle: AnalysisLiveCandle?
     let powerComparison: AnalysisPower?
+    var trendlineBreak: AnalysisTrendlineBreak? = nil
+
+    nonisolated func resolvedTrendlineBreak(in candles: [Candle], intervalSeconds: Double = 300) -> AnalysisTrendlineBreak? {
+        if let trendlineBreak { return trendlineBreak }
+        guard candles.count >= 12 else { return nil }
+        let tol = max(intervalSeconds, 60)
+        if let wave = self.wave,
+           let oriIdx = candles.firstIndex(where: { abs($0.time - wave.origin.time) <= tol }),
+           let extIdx = candles.firstIndex(where: { abs($0.time - wave.extreme.time) <= tol }) {
+            let dir = self.oteZone?.direction ?? (wave.origin.price < wave.extreme.price ? "bullish" : "bearish")
+            return LocalStructureOverlay.detectPullbackTrendlineBreak(
+                candles: candles,
+                direction: dir,
+                originIndex: oriIdx,
+                extremeIndex: extIdx,
+                originPrice: wave.origin.price,
+                extremePrice: wave.extreme.price
+            )
+        }
+        return nil
+    }
 }
 
 nonisolated struct AnalysisPower: Codable {
@@ -483,7 +522,7 @@ enum SignalAnalysisService {
         }
 
         private func trimEntries() {
-            while entries.count > 48,
+            while entries.count > 96,
                   let oldest = entries.min(by: { $0.value.savedAt < $1.value.savedAt })?.key {
                 entries.removeValue(forKey: oldest)
             }
@@ -540,13 +579,13 @@ enum SignalAnalysisService {
                        at: dir,
                        includingPropertiesForKeys: [.contentModificationDateKey],
                        options: .skipsHiddenFiles
-                   ), files.count > 40 {
+                   ), files.count > 96 {
                     let sorted = files.sorted { lhs, rhs in
                         let lDate = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
                         let rDate = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
                         return lDate < rDate
                     }
-                    for obsolete in sorted.prefix(files.count - 40) {
+                    for obsolete in sorted.prefix(files.count - 96) {
                         try? fm.removeItem(at: obsolete)
                     }
                 }
@@ -844,13 +883,576 @@ enum SignalAnalysisService {
             case .unavailable:
                 return "سرور مختصات دقیق همین سیگنال را تأیید نکرد."
             case .expiredOnServer:
-                return "این سیگنال هم‌اکنون از لیست فعال OTE سرور خارج شده است؛ محدودهٔ OTE ثبت‌شده به‌صورت زنده روی چارت نمایش داده می‌شود."
+                return "این سیگنال هم‌اکنون از لیست فعال OTE سرور خارج شده است؛ ساختار زنده بازار و محدودهٔ OTE ثبت‌شده روی چارت نمایش داده می‌شود."
             case .server(let status):
                 return "درخواست تحلیل به سرور ناموفق بود (HTTP \(status))."
             case .invalidResponse:
                 return "قالب پاسخ تحلیل سرور قابل خواندن نیست."
             }
         }
+    }
+
+    private struct ChartStructureResponse: Codable {
+        let ok: Bool
+        let schemaVersion: String?
+        let timestampUnit: String?
+        let symbol: String?
+        let timeframe: String?
+        let geometry: AnalysisGeometry?
+    }
+
+    private actor StructureCache {
+        private struct Entry {
+            let geometry: AnalysisGeometry
+            let savedAt: Date
+        }
+        private var entries: [String: Entry] = [:]
+        private var unsupportedBases: [String: Date] = [:]
+        private var inFlight: [String: Task<AnalysisGeometry?, Never>] = [:]
+
+        func isUnsupported(_ baseURL: String) -> Bool {
+            guard let at = unsupportedBases[baseURL] else { return false }
+            if Date().timeIntervalSince(at) < 300 { return true }
+            unsupportedBases.removeValue(forKey: baseURL)
+            return false
+        }
+
+        func markUnsupported(_ baseURL: String) {
+            unsupportedBases[baseURL] = Date()
+        }
+
+        func get(_ key: String) -> AnalysisGeometry? {
+            guard let entry = entries[key], Date().timeIntervalSince(entry.savedAt) < 18 else {
+                return nil
+            }
+            return entry.geometry
+        }
+
+        func getLastKnown(_ key: String) -> AnalysisGeometry? {
+            entries[key]?.geometry
+        }
+
+        func set(_ key: String, geometry: AnalysisGeometry) {
+            entries[key] = Entry(geometry: geometry, savedAt: Date())
+            if entries.count > 64, let oldest = entries.min(by: { $0.value.savedAt < $1.value.savedAt })?.key {
+                entries.removeValue(forKey: oldest)
+            }
+        }
+
+        func task(for key: String, bypassCache: Bool, create: @escaping @Sendable () async -> AnalysisGeometry?) -> Task<AnalysisGeometry?, Never> {
+            if !bypassCache, let existing = inFlight[key] {
+                return existing
+            }
+            let created = Task {
+                defer { inFlight.removeValue(forKey: key) }
+                let geom = await create()
+                if let geom { set(key, geometry: geom) }
+                return geom
+            }
+            inFlight[key] = created
+            return created
+        }
+    }
+
+    private static let structureCache = StructureCache()
+
+    static func cachedSymbolStructure(baseURL: String, symbol: String, timeframe: String, allowActiveOte: Bool) async -> AnalysisGeometry? {
+        let key = "\(baseURL)|\(symbol)|\(timeframe)|\(allowActiveOte ? 1 : 0)"
+        return await structureCache.getLastKnown(key)
+    }
+
+    /// Fetches live market structure geometry (BOS/CHoCH breaks, pivots, Wave Power)
+    /// for any symbol+timeframe from `/api/v1/chart/structure`.
+    /// Returns `nil` silently if the server does not yet support the endpoint or fails transiently.
+    static func loadSymbolStructure(
+        baseURL: String,
+        symbol: String,
+        timeframe: String,
+        allowActiveOte: Bool,
+        bypassCache: Bool = false
+    ) async -> AnalysisGeometry? {
+        let trimmedBase = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedBase.isEmpty else { return nil }
+        if await structureCache.isUnsupported(trimmedBase) {
+            return nil
+        }
+        let key = "\(trimmedBase)|\(symbol)|\(timeframe)|\(allowActiveOte ? 1 : 0)"
+        if !bypassCache, let hit = await structureCache.get(key) {
+            return hit
+        }
+        let shared = await structureCache.task(for: key, bypassCache: bypassCache) {
+            guard var components = URLComponents(string: trimmedBase) else { return nil }
+            let prefix = components.percentEncodedPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            components.percentEncodedPath = (prefix.isEmpty ? "" : "/" + prefix) + "/api/v1/chart/structure"
+            components.queryItems = [
+                URLQueryItem(name: "symbol", value: symbol),
+                URLQueryItem(name: "interval", value: timeframe),
+                URLQueryItem(name: "includeZone", value: allowActiveOte ? "1" : "0")
+            ]
+            guard let url = components.url else { return nil }
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 14
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            guard let (data, response) = try? await session.data(for: request),
+                  let http = response as? HTTPURLResponse else {
+                return nil
+            }
+            if http.statusCode == 404 || http.statusCode == 405 {
+                await structureCache.markUnsupported(trimmedBase)
+                return nil
+            }
+            guard (200...299).contains(http.statusCode),
+                  let decoded = try? JSONDecoder().decode(ChartStructureResponse.self, from: data),
+                  decoded.ok,
+                  let geom = decoded.geometry else {
+                return nil
+            }
+            return geom
+        }
+        return await shared.value
+    }
+}
+
+/// On-device market structure + Wave Power fallback analyzer used ONLY when the server
+/// cannot provide analysis (e.g. an expired signal before `/api/v1/chart/structure` is deployed).
+/// Computes alternating swing pivots, confirmed BOS/CHoCH breaks, and exact v41 Wave Power.
+enum LocalStructureOverlay {
+    nonisolated static func analyze(candles: [Candle]) -> AnalysisGeometry? {
+        let n = candles.count
+        guard n >= 40 else { return nil }
+
+        // 1. ATR(14) median % for Brownian Wave Power normalization
+        var tr = [Double](repeating: 0, count: n)
+        tr[0] = max(0, candles[0].high - candles[0].low)
+        for i in 1..<n {
+            let hl = candles[i].high - candles[i].low
+            let hc = abs(candles[i].high - candles[i - 1].close)
+            let lc = abs(candles[i].low - candles[i - 1].close)
+            tr[i] = max(hl, max(hc, lc))
+        }
+        var atr = [Double](repeating: 0, count: n)
+        let period = 14
+        var sum = 0.0
+        for i in 0..<n {
+            sum += tr[i]
+            if i >= period { sum -= tr[i - period] }
+            atr[i] = i >= period - 1 ? sum / Double(period) : sum / Double(i + 1)
+        }
+        var ratios: [Double] = []
+        for i in max(0, n - 400)..<n where candles[i].close > 0 && atr[i] > 0 {
+            ratios.append(atr[i] / candles[i].close)
+        }
+        ratios.sort()
+        let normBase = max(ratios.isEmpty ? 0.02 : ratios[ratios.count / 2], 0.0005)
+
+        // 2. Alternating major swing highs / lows (window = 4 bars each side)
+        struct RawPivot { let index: Int; let time: Double; let price: Double; let isHigh: Bool }
+        let win = 4
+        var candidates: [RawPivot] = []
+        if n > win * 2 + 1 {
+            for i in win..<(n - win) {
+                var isH = true
+                var isL = true
+                let h = candles[i].high
+                let l = candles[i].low
+                for k in (i - win)...(i + win) where k != i {
+                    if candles[k].high >= h { isH = false }
+                    if candles[k].low <= l { isL = false }
+                    if !isH && !isL { break }
+                }
+                if isH { candidates.append(RawPivot(index: i, time: candles[i].time, price: h, isHigh: true)) }
+                if isL { candidates.append(RawPivot(index: i, time: candles[i].time, price: l, isHigh: false)) }
+            }
+        }
+        var swings: [RawPivot] = []
+        for p in candidates {
+            if let prev = swings.last {
+                if prev.isHigh == p.isHigh {
+                    if (p.isHigh && p.price >= prev.price) || (!p.isHigh && p.price <= prev.price) {
+                        swings[swings.count - 1] = p
+                    }
+                } else {
+                    let minMove = max(atr[p.index] * 0.9, prev.price * normBase * 0.9)
+                    if abs(p.price - prev.price) >= minMove {
+                        swings.append(p)
+                    }
+                }
+            } else {
+                swings.append(p)
+            }
+        }
+        guard swings.count >= 3 else { return nil }
+
+        // 3. Detect body-close structural breaks (BOS / CHoCH)
+        var breaks: [AnalysisBreak] = []
+        var trend: String? = nil
+        var lastHigh: RawPivot? = nil
+        var lastLow: RawPivot? = nil
+        var sIdx = 0
+        var brokenHighIndices: Set<Int> = []
+        var brokenLowIndices: Set<Int> = []
+        var bosCount = 0
+
+        for i in 0..<n {
+            while sIdx < swings.count && swings[sIdx].index <= i - win {
+                let sw = swings[sIdx]
+                if sw.isHigh { lastHigh = sw } else { lastLow = sw }
+                sIdx += 1
+            }
+            let c = candles[i]
+            if let lh = lastHigh, !brokenHighIndices.contains(lh.index), i > lh.index, c.close > lh.price {
+                brokenHighIndices.insert(lh.index)
+                let isChoch = trend == "bearish"
+                trend = "bullish"
+                if isChoch { bosCount = 0 } else { bosCount += 1 }
+                let label = isChoch ? "CH M" : "BOS \(bosCount)"
+                breaks.append(AnalysisBreak(
+                    id: "local-brk-h-\(lh.index)-\(i)",
+                    shortLabel: label,
+                    badgeText: label,
+                    level: lh.price,
+                    startTime: lh.time,
+                    endTime: c.time,
+                    isTrigger: false,
+                    lineStyle: isChoch ? "dashed" : "solid",
+                    colorHex: isChoch ? "#0D9488" : "#2563EB",
+                    drawLayer: "behind_candles"
+                ))
+            }
+            if let ll = lastLow, !brokenLowIndices.contains(ll.index), i > ll.index, c.close < ll.price {
+                brokenLowIndices.insert(ll.index)
+                let isChoch = trend == "bullish"
+                trend = "bearish"
+                if isChoch { bosCount = 0 } else { bosCount += 1 }
+                let label = isChoch ? "CH M" : "BOS \(bosCount)"
+                breaks.append(AnalysisBreak(
+                    id: "local-brk-l-\(ll.index)-\(i)",
+                    shortLabel: label,
+                    badgeText: label,
+                    level: ll.price,
+                    startTime: ll.time,
+                    endTime: c.time,
+                    isTrigger: false,
+                    lineStyle: isChoch ? "dashed" : "solid",
+                    colorHex: isChoch ? "#7C3AED" : "#EA580C",
+                    drawLayer: "behind_candles"
+                ))
+            }
+        }
+
+        // Promote the latest structural break so its pill draws cleanly
+        if let last = breaks.popLast() {
+            breaks.append(AnalysisBreak(
+                id: last.id,
+                shortLabel: last.shortLabel,
+                badgeText: last.badgeText,
+                level: last.level,
+                startTime: last.startTime,
+                endTime: last.endTime,
+                isTrigger: true,
+                lineStyle: last.lineStyle,
+                colorHex: last.colorHex,
+                drawLayer: "above_candles"
+            ))
+        }
+
+        // 4. Pivot markers
+        let pivots: [AnalysisPivot] = swings.suffix(12).map { p in
+            AnalysisPivot(
+                time: p.time,
+                price: p.price,
+                label: nil,
+                type: p.isHigh ? "high" : "low",
+                colorHex: p.isHigh ? "#F23645" : "#089981"
+            )
+        }
+
+        // 5. Wave Power (v41 formula) on latest 2 legs (completed impulse + live pullback)
+        func wavePower(from s: Int, to e: Int, pStart: Double, pEnd: Double) -> Double {
+            let bars = max(1, e - s)
+            let safeStart = max(abs(pStart), 1e-12)
+            let safeEnd = max(abs(pEnd), 1e-12)
+            let logDist = abs(log(safeEnd / safeStart))
+            guard logDist > 1e-12 else { return 0.1 }
+            var totalPath = 0.0
+            if e > s {
+                for k in (s + 1)...e {
+                    totalPath += abs(candles[k].close - candles[k - 1].close)
+                }
+            }
+            let eff = totalPath > 1e-12 ? min(1.0, max(0.08, abs(pEnd - pStart) / totalPath)) : 1.0
+            let raw = (logDist / (normBase * pow(Double(bars), 0.85))) * pow(eff, 0.75) * 4.0
+            return max(0.1, (raw * 10).rounded() / 10)
+        }
+
+        var waveLegs: [AnalysisLeg] = []
+        let lastSwing = swings[swings.count - 1]
+        let prevSwing = swings[swings.count - 2]
+        let impPower = wavePower(from: prevSwing.index, to: lastSwing.index, pStart: prevSwing.price, pEnd: lastSwing.price)
+        let impIsBull = lastSwing.price >= prevSwing.price
+        let impCallout = AnalysisCallout(
+            label: String(format: "IMP %.1f", impPower),
+            value: impPower,
+            startTime: prevSwing.time,
+            endTime: lastSwing.time,
+            startPrice: prevSwing.price,
+            endPrice: lastSwing.price,
+            textHex: impIsBull ? "#065F46" : "#991B1B",
+            bgHex: "#ECFDF5",
+            borderHex: "#059669"
+        )
+        waveLegs.append(AnalysisLeg(
+            startTime: prevSwing.time,
+            endTime: lastSwing.time,
+            startPrice: prevSwing.price,
+            endPrice: lastSwing.price,
+            power: impPower,
+            isSignalImpulse: true,
+            isSignalPullback: false,
+            colorHex: impIsBull ? "#047857" : "#DC2626"
+        ))
+
+        var pbCallout: AnalysisCallout? = nil
+        let latest = candles[n - 1]
+        if n - 1 > lastSwing.index {
+            let pbPower = wavePower(from: lastSwing.index, to: n - 1, pStart: lastSwing.price, pEnd: latest.close)
+            pbCallout = AnalysisCallout(
+                label: String(format: "PB %.1f", pbPower),
+                value: pbPower,
+                startTime: lastSwing.time,
+                endTime: latest.time,
+                startPrice: lastSwing.price,
+                endPrice: latest.close,
+                textHex: "#9A3412",
+                bgHex: "#FFF7ED",
+                borderHex: "#EA580C"
+            )
+            waveLegs.append(AnalysisLeg(
+                startTime: lastSwing.time,
+                endTime: latest.time,
+                startPrice: lastSwing.price,
+                endPrice: latest.close,
+                power: pbPower,
+                isSignalImpulse: false,
+                isSignalPullback: true,
+                colorHex: latest.close >= lastSwing.price ? "#047857" : "#DC2626"
+            ))
+        }
+
+        let localTrendline: AnalysisTrendlineBreak? = {
+            guard n - 1 - lastSwing.index >= 4 else { return nil }
+            let dir = impIsBull ? "bullish" : "bearish"
+            return detectPullbackTrendlineBreak(
+                candles: candles,
+                direction: dir,
+                originIndex: prevSwing.index,
+                extremeIndex: lastSwing.index,
+                originPrice: prevSwing.price,
+                extremePrice: lastSwing.price
+            )
+        }()
+
+        let startBar = candles[max(0, n - 140)]
+        return AnalysisGeometry(
+            viewport: AnalysisViewport(
+                fromTime: startBar.time,
+                toTime: latest.time,
+                visibleBarCount: min(n, 140),
+                rightPadBars: 14,
+                zoom: "auto",
+                paddedMinPrice: nil,
+                paddedMaxPrice: nil,
+                yPaddingRatio: 0.11
+            ),
+            wave: nil,
+            oteZone: nil,
+            triggerBreak: breaks.last,
+            breaks: Array(breaks.suffix(6)),
+            pivots: pivots,
+            waveLegs: waveLegs,
+            powerCallouts: AnalysisCallouts(impulse: impCallout, pullback: pbCallout),
+            renderRules: nil,
+            liveCandle: AnalysisLiveCandle(
+                time: latest.time,
+                close: latest.close,
+                retracementPct: nil,
+                touchLevelCode: nil
+            ),
+            powerComparison: nil,
+            trendlineBreak: localTrendline
+        )
+    }
+
+    nonisolated static func detectPullbackTrendlineBreak(
+        candles: [Candle],
+        direction: String,
+        originIndex: Int,
+        extremeIndex: Int,
+        originPrice: Double,
+        extremePrice: Double
+    ) -> AnalysisTrendlineBreak? {
+        let n = candles.count
+        let latestIdx = n - 1
+        guard n >= 10, extremeIndex >= 0, latestIdx - extremeIndex >= 4 else { return nil }
+        let isBull = direction == "bullish"
+        let waveSpanPrice = abs(extremePrice - originPrice)
+        guard waveSpanPrice > 0 else { return nil }
+
+        let sampleStart = max(0, latestIdx - 120)
+        var ranges: [Double] = []
+        ranges.reserveCapacity(latestIdx - sampleStart + 1)
+        for i in sampleStart...latestIdx {
+            let r = candles[i].high - candles[i].low
+            if r.isFinite && r > 0 { ranges.append(r) }
+        }
+        ranges.sort()
+        let medianRange = ranges.isEmpty ? waveSpanPrice * 0.04 : ranges[ranges.count / 2]
+        let localAtr = max(medianRange, waveSpanPrice * 0.015)
+
+        let pullbackLen = latestIdx - extremeIndex
+        var startCandidates: [Int] = [extremeIndex]
+        let earlyLimit = min(latestIdx - 4, extremeIndex + max(2, Int(Double(pullbackLen) * 0.35)))
+        if earlyLimit >= extremeIndex + 1 {
+            for i in (extremeIndex + 1)...earlyLimit {
+                if isBull {
+                    if candles[i].high >= candles[i - 1].high && candles[i].high >= candles[i + 1].high &&
+                        candles[i].high <= candles[extremeIndex].high + localAtr * 0.25 {
+                        startCandidates.append(i)
+                    }
+                } else {
+                    if candles[i].low <= candles[i - 1].low && candles[i].low <= candles[i + 1].low &&
+                        candles[i].low >= candles[extremeIndex].low - localAtr * 0.25 {
+                        startCandidates.append(i)
+                    }
+                }
+            }
+        }
+
+        let closeTol = localAtr * 0.16
+        let wickTol = localAtr * 0.42
+        let touchBand = localAtr * 0.34
+        var bestScore: Double = -Double.infinity
+        var bestResult: AnalysisTrendlineBreak? = nil
+
+        for a in startCandidates {
+            let pA = isBull ? candles[a].high : candles[a].low
+            guard pA.isFinite, pA > 0, a + 2 <= latestIdx - 1 else { continue }
+
+            var anchor2Candidates: [Int] = []
+            for j in (a + 2)...(latestIdx - 1) {
+                let bar = candles[j]
+                if isBull {
+                    let isPeak = bar.high >= candles[j - 1].high && bar.high >= candles[j + 1].high
+                    if bar.high < pA && (isPeak || j - a >= 3) { anchor2Candidates.append(j) }
+                } else {
+                    let isTrough = bar.low <= candles[j - 1].low && bar.low <= candles[j + 1].low
+                    if bar.low > pA && (isTrough || j - a >= 3) { anchor2Candidates.append(j) }
+                }
+            }
+
+            for j in anchor2Candidates {
+                let pJ = isBull ? candles[j].high : candles[j].low
+                guard pJ.isFinite, pJ > 0 else { continue }
+                let slope = (pJ - pA) / Double(j - a)
+                if isBull ? (slope >= 0) : (slope <= 0) { continue }
+                guard abs(pJ - pA) >= max(waveSpanPrice * 0.10, localAtr * 0.45) else { continue }
+
+                var validBeforeJ = true
+                if j > a + 1 {
+                    for k in (a + 1)..<j {
+                        let lineK = pA + slope * Double(k - a)
+                        let c = candles[k]
+                        if isBull {
+                            if c.close > lineK + closeTol || c.high > lineK + wickTol { validBeforeJ = false; break }
+                        } else {
+                            if c.close < lineK - closeTol || c.low < lineK - wickTol { validBeforeJ = false; break }
+                        }
+                    }
+                }
+                guard validBeforeJ else { continue }
+
+                var breakIdx = -1
+                for t in (j + 1)...latestIdx {
+                    let lineT = pA + slope * Double(t - a)
+                    guard lineT.isFinite, lineT > 0 else { break }
+                    let c = candles[t]
+                    let margin = max(c.close * 0.0003, localAtr * 0.06)
+                    let broke = isBull
+                        ? (c.close > lineT + margin && (c.close > c.open || c.close > lineT + localAtr * 0.18))
+                        : (c.close < lineT - margin && (c.close < c.open || c.close < lineT - localAtr * 0.18))
+                    if broke { breakIdx = t; break }
+                    if isBull {
+                        if c.close > lineT + closeTol || c.high > lineT + wickTol { breakIdx = -1; break }
+                    } else {
+                        if c.close < lineT - closeTol || c.low < lineT - wickTol { breakIdx = -1; break }
+                    }
+                }
+                guard breakIdx >= 0 else { continue }
+
+                let lineAtBreak = pA + slope * Double(breakIdx - a)
+                guard lineAtBreak.isFinite, lineAtBreak > 0,
+                      abs(lineAtBreak - pA) >= max(waveSpanPrice * 0.14, localAtr * 0.6) else { continue }
+
+                var negatedOrigin = false
+                for k in max(originIndex + 1, a)...breakIdx {
+                    if isBull ? (candles[k].close < originPrice) : (candles[k].close > originPrice) {
+                        negatedOrigin = true; break
+                    }
+                }
+                guard !negatedOrigin else { continue }
+
+                var touchIndices: [Int] = [a]
+                var lastTouch = a
+                if breakIdx > a + 1 {
+                    for k in (a + 1)..<breakIdx {
+                        let lineK = pA + slope * Double(k - a)
+                        let edge = isBull ? candles[k].high : candles[k].low
+                        if abs(edge - lineK) <= touchBand && k - lastTouch >= 2 {
+                            touchIndices.append(k)
+                            lastTouch = k
+                        }
+                    }
+                }
+                if !touchIndices.contains(j), let prevT = touchIndices.last, j - prevT >= 1 {
+                    touchIndices.append(j)
+                }
+                guard touchIndices.count >= 2 else { continue }
+
+                let secondTouchIdx = touchIndices[1]
+                let secondTouchPrice = pA + slope * Double(secondTouchIdx - a)
+                let endIdx = min(latestIdx, breakIdx + 3)
+                let endPrice = max(1e-12, pA + slope * Double(endIdx - a))
+
+                let touches = touchIndices.count
+                let recencyBonus = Double(max(0, 12 - (latestIdx - breakIdx))) * 0.8
+                let extremeBonus = (a == extremeIndex) ? 6.0 : 0.0
+                let spanBonus = min(6.0, Double(breakIdx - a) * 0.35)
+                let isRealPivot = isBull
+                    ? (candles[j].high >= candles[j - 1].high && candles[j].high >= candles[j + 1].high)
+                    : (candles[j].low <= candles[j - 1].low && candles[j].low <= candles[j + 1].low)
+                let score = Double(touches * 14) + extremeBonus + recencyBonus + spanBonus + (isRealPivot ? 6.0 : 0.0)
+                if score > bestScore {
+                    bestScore = score
+                    bestResult = AnalysisTrendlineBreak(
+                        direction: direction,
+                        startTime: candles[a].time,
+                        startPrice: pA,
+                        touchTime: candles[secondTouchIdx].time,
+                        touchPrice: secondTouchPrice,
+                        breakTime: candles[breakIdx].time,
+                        breakPrice: lineAtBreak,
+                        endTime: candles[endIdx].time,
+                        endPrice: endPrice,
+                        touches: touches,
+                        bodyConfirmed: true,
+                        label: isBull ? "TL ↗" : "TL ↘",
+                        badgeTextFa: "شکست خط روند اصلاحی (\(touches) برخورد)",
+                        colorHex: "#0284C7"
+                    )
+                }
+            }
+        }
+        return bestResult
     }
 }
 
@@ -879,26 +1481,53 @@ nonisolated func analysisColor(_ hex: String?, fallback: Color) -> Color {
 private nonisolated func drawPill(_ context: inout GraphicsContext, _ text: String, at point: CGPoint,
                                   anchor: UnitPoint = .center, textColor: Color, fill: Color, border: Color?,
                                   size fontSize: CGFloat = 9, compact: Bool = false, within bounds: CGRect? = nil,
-                                  avoiding occupied: inout [CGRect]) {
+                                  avoiding occupied: inout [CGRect], forceDraw: Bool = false) {
     let resolved = context.resolve(Text(verbatim: text).font(ServerChartFonts.mono(fontSize, bold: true))
         .foregroundColor(textColor))
-    let measured = resolved.measure(in: CGSize(width: 400, height: 40))
+    let measured = resolved.measure(in: CGSize(width: 400, height: 60))
     let size = CGSize(
-        width: measured.width + (compact ? 3.8 : 10),
-        height: measured.height + (compact ? 1.8 : 4)
+        width: measured.width + (compact ? 4.4 : 10),
+        height: measured.height + (compact ? 2.2 : 4)
     )
-    var origin = CGPoint(x: point.x - size.width * anchor.x, y: point.y - size.height * anchor.y)
-    if let bounds {
-        if bounds.width > size.width { origin.x = min(max(origin.x, bounds.minX), bounds.maxX - size.width) }
-        if bounds.height > size.height { origin.y = min(max(origin.y, bounds.minY), bounds.maxY - size.height) }
+    func clampedRect(dx: CGFloat, dy: CGFloat) -> CGRect {
+        var origin = CGPoint(x: point.x + dx - size.width * anchor.x, y: point.y + dy - size.height * anchor.y)
+        if let bounds {
+            if bounds.width > size.width { origin.x = min(max(origin.x, bounds.minX), bounds.maxX - size.width) }
+            if bounds.height > size.height { origin.y = min(max(origin.y, bounds.minY), bounds.maxY - size.height) }
+        }
+        return CGRect(origin: origin, size: size)
     }
-    let rect = CGRect(origin: origin, size: size)
-    let spacing: CGFloat = compact ? 1.6 : -2
-    if occupied.contains(where: { $0.intersects(rect.insetBy(dx: spacing, dy: spacing)) }) { return }
+
+    let spacing: CGFloat = compact ? 1.0 : -1.5
+    let stepY = size.height + (compact ? 2 : 5)
+    let stepX = size.width * 0.65
+    let candidates: [(CGFloat, CGFloat)] = [
+        (0, 0),
+        (0, -stepY), (0, stepY),
+        (-stepX, 0), (stepX, 0),
+        (0, -stepY * 2), (0, stepY * 2),
+        (-stepX, -stepY), (stepX, -stepY)
+    ]
+    var chosenRect: CGRect? = nil
+    for (dx, dy) in candidates {
+        let candidate = clampedRect(dx: dx, dy: dy)
+        if !occupied.contains(where: { $0.intersects(candidate.insetBy(dx: spacing, dy: spacing)) }) {
+            chosenRect = candidate
+            break
+        }
+    }
+    if chosenRect == nil {
+        if forceDraw {
+            chosenRect = clampedRect(dx: 0, dy: 0)
+        } else {
+            return
+        }
+    }
+    guard let rect = chosenRect else { return }
     occupied.append(rect)
-    let path = Path(roundedRect: rect, cornerRadius: compact ? 2.0 : 4)
-    context.fill(path, with: .color(fill.opacity(compact ? 0.86 : 1.0)))
-    if let border { context.stroke(path, with: .color(border), lineWidth: compact ? 0.5 : 1) }
+    let path = Path(roundedRect: rect, cornerRadius: compact ? 2.5 : 4)
+    context.fill(path, with: .color(fill.opacity(compact ? 0.90 : 1.0)))
+    if let border { context.stroke(path, with: .color(border), lineWidth: compact ? 0.6 : 1) }
     context.draw(resolved, at: CGPoint(x: rect.midX, y: rect.midY), anchor: .center)
 }
 
@@ -1059,7 +1688,7 @@ nonisolated func drawOriginHuntOverlay(
                         textColor: amberDark,
                         fill: amberBg,
                         border: amber,
-                        size: serverStyle ? 30 : 11,
+                        size: serverStyle ? 20 : 10,
                         compact: compact,
                         within: plot,
                         avoiding: &occupiedLabels
@@ -1075,7 +1704,7 @@ nonisolated func drawOriginHuntOverlay(
                             textColor: amberDark,
                             fill: amberBg,
                             border: amber.opacity(0.75),
-                            size: serverStyle ? 28 : 10,
+                            size: serverStyle ? 18 : 9.5,
                             compact: compact,
                             within: plot,
                             avoiding: &occupiedLabels
@@ -1198,7 +1827,7 @@ nonisolated func drawOriginHuntOverlay(
                     textColor: amberDark,
                     fill: amberBg,
                     border: amber,
-                    size: serverStyle ? 30 : 11,
+                    size: serverStyle ? 20 : 10,
                     compact: compact,
                     within: plot,
                     avoiding: &occupiedLabels
@@ -1221,8 +1850,8 @@ nonisolated func drawSignalAnalysis(_ context: inout GraphicsContext, geometry: 
     clipped.clip(to: Path(plot))
     let serverStyle = layout.serverStyle
     let compact = !serverStyle
-    let pillSize: CGFloat = serverStyle ? 30 : 11
-    let otePillSize: CGFloat = serverStyle ? 31 : 11
+    let pillSize: CGFloat = serverStyle ? 21 : 10.5
+    let otePillSize: CGFloat = serverStyle ? 22 : 11
     var occupiedLabels: [CGRect] = []
 
     let palette = geometry.renderRules?.palette
@@ -1411,29 +2040,45 @@ nonisolated func drawSignalAnalysis(_ context: inout GraphicsContext, geometry: 
 
     // Impulse / pullback power numbers: always shown as clean, frameless bold text (no box/border)
     // with a subtle light halo so both impulse and pullback values stay readable from any angle.
+    // Reserve the right trailing handle strip if TP/SL projection handles exist so power numbers stay 100% unobstructed.
+    let liveCandleEdgeX: CGFloat = {
+        let lastIdxEdge = (CGFloat(Double(candles.count - 1) + layout.pad) + 0.5) * step
+        return min(plot.maxX, lastIdxEdge)
+    }()
+
     func drawFramelessPowerNumber(
         _ text: String,
         at point: CGPoint,
         color: Color,
-        fontSize: CGFloat
+        fontSize: CGFloat,
+        keepLeftOfLiveCandle: Bool = false
     ) {
         let font = ServerChartFonts.mono(fontSize, bold: true)
         let haloResolved = clipped.resolve(Text(verbatim: text).font(font).foregroundColor(ChartPalette.background))
         let fgResolved = clipped.resolve(Text(verbatim: text).font(font).foregroundColor(color))
-        let measured = fgResolved.measure(in: CGSize(width: 120, height: 32))
-        let clampedX = min(max(point.x, plot.minX + measured.width / 2 + 4), plot.maxX - measured.width / 2 - 4)
+        let measured = fgResolved.measure(in: CGSize(width: 240, height: 64))
+        let rightLimit = keepLeftOfLiveCandle
+            ? max(plot.minX + measured.width + 12, liveCandleEdgeX - measured.width / 2 - 4)
+            : (plot.maxX - measured.width / 2 - 4)
+        let clampedX = min(max(point.x, plot.minX + measured.width / 2 + 4), rightLimit)
         let clampedY = min(max(point.y, plot.minY + measured.height / 2 + 3), plot.maxY - measured.height / 2 - 3)
         let target = CGPoint(x: clampedX, y: clampedY)
         let rect = CGRect(x: clampedX - measured.width / 2 - 2, y: clampedY - measured.height / 2 - 1, width: measured.width + 4, height: measured.height + 2)
-        // Skip only if directly on top of a higher-priority pill (never hide unnecessarily when shifted slightly).
+        // Try shifting vertically/horizontally so both Impulse & Pullback numbers remain visible cleanly.
         var drawPoint = target
         var drawRect = rect
         if occupiedLabels.contains(where: { $0.intersects(drawRect) }) {
-            for dy in [-1, 1, -2, 2].map({ CGFloat($0) * (measured.height + 4) }) {
+            let candidates: [(CGFloat, CGFloat)] = [
+                (0, -(measured.height + 5)), (0, measured.height + 5),
+                (-measured.width * 0.9, 0), (-measured.width * 0.9, -(measured.height + 5)),
+                (0, -(measured.height + 5) * 2), (0, (measured.height + 5) * 2)
+            ]
+            for (dx, dy) in candidates {
+                let candidateX = min(max(clampedX + dx, plot.minX + measured.width / 2 + 4), rightLimit)
                 let candidateY = min(max(clampedY + dy, plot.minY + measured.height / 2 + 3), plot.maxY - measured.height / 2 - 3)
-                let candidateRect = CGRect(x: clampedX - measured.width / 2 - 2, y: candidateY - measured.height / 2 - 1, width: measured.width + 4, height: measured.height + 2)
+                let candidateRect = CGRect(x: candidateX - measured.width / 2 - 2, y: candidateY - measured.height / 2 - 1, width: measured.width + 4, height: measured.height + 2)
                 if !occupiedLabels.contains(where: { $0.intersects(candidateRect) }) {
-                    drawPoint = CGPoint(x: clampedX, y: candidateY)
+                    drawPoint = CGPoint(x: candidateX, y: candidateY)
                     drawRect = candidateRect
                     break
                 }
@@ -1449,7 +2094,7 @@ nonisolated func drawSignalAnalysis(_ context: inout GraphicsContext, geometry: 
         clipped.draw(fgResolved, at: drawPoint, anchor: .center)
     }
 
-    let powerFontSize: CGFloat = serverStyle ? 42.0 : 15.0
+    let powerFontSize: CGFloat = serverStyle ? 30.0 : 14.0
     let calloutEntries: [(callout: AnalysisCallout?, fallbackLeg: AnalysisLeg?, defaultColor: Color)] = [
         (geometry.powerCallouts?.impulse,
          geometry.waveLegs?.first(where: { $0.isSignalImpulse == true }),
@@ -1506,7 +2151,8 @@ nonisolated func drawSignalAnalysis(_ context: inout GraphicsContext, geometry: 
                 }
             }
             let midX = (startX + endX) / 2
-            let midY = (startY + endY) / 2
+            let yNudge: CGFloat = isPullback && abs(endX - startX) < (serverStyle ? 28 : 12) ? (serverStyle ? -18 : -10) : 0
+            let midY = (startY + endY) / 2 + yNudge
             let text: String = {
                 if let val = callout.value, val.isFinite {
                     return String(format: "%.1f", val)
@@ -1514,7 +2160,7 @@ nonisolated func drawSignalAnalysis(_ context: inout GraphicsContext, geometry: 
                 let digits = callout.label.replacingOccurrences(of: "IMP ", with: "").replacingOccurrences(of: "PB ", with: "")
                 return digits.trimmingCharacters(in: .whitespacesAndNewlines)
             }()
-            drawFramelessPowerNumber(text, at: CGPoint(x: midX, y: midY), color: color, fontSize: powerFontSize)
+            drawFramelessPowerNumber(text, at: CGPoint(x: midX, y: midY), color: color, fontSize: powerFontSize, keepLeftOfLiveCandle: isPullback)
         } else if let leg = entry.fallbackLeg, let power = leg.power, power.isFinite {
             let startX = x(leg.startTime) ?? plot.minX
             let endX = x(leg.endTime) ?? plot.maxX
@@ -1540,12 +2186,81 @@ nonisolated func drawSignalAnalysis(_ context: inout GraphicsContext, geometry: 
             }
             let midX = (startX + endX) / 2
             let midY = (startY + endY) / 2
-            drawFramelessPowerNumber(String(format: "%.1f", power), at: CGPoint(x: midX, y: midY), color: color, fontSize: powerFontSize)
+            drawFramelessPowerNumber(String(format: "%.1f", power), at: CGPoint(x: midX, y: midY), color: color, fontSize: powerFontSize, keepLeftOfLiveCandle: isPullback)
         }
     }
 
-    // Break labels: trigger break badge first, then supporting structural breaks (without redundant "BREAK" suffix).
-    let orderedBreaks = breaks.filter { $0.isTrigger == true } + breaks.filter { $0.isTrigger != true }
+    // Auto-detected Pullback Trendline Break ("شکست خط روند اصلاحی")
+    let resolvedTrendline = geometry.resolvedTrendlineBreak(in: candles, intervalSeconds: intervalSeconds)
+
+    if let tl = resolvedTrendline, tl.endTime >= candles[0].time, tl.startTime <= candles[candles.count - 1].time {
+        let tlColor = analysisColor(tl.colorHex, fallback: Color(red: 0.008, green: 0.518, blue: 0.780))
+        func xClampedOrInterpolated(_ t: Double, refTime: Double, refIdxEdge: CGFloat) -> CGFloat? {
+            if let exact = x(t) { return exact }
+            let barsDelta = (t - refTime) / max(intervalSeconds, 1)
+            return refIdxEdge + CGFloat(barsDelta) * step
+        }
+        let firstEdgeX = (CGFloat(layout.pad) + 0.5) * step
+        let lastEdgeX = (CGFloat(Double(candles.count - 1) + layout.pad) + 0.5) * step
+        if let rawSX = xClampedOrInterpolated(tl.startTime, refTime: candles[0].time, refIdxEdge: firstEdgeX),
+           let rawBX = xClampedOrInterpolated(tl.breakTime, refTime: candles[candles.count - 1].time, refIdxEdge: lastEdgeX),
+           let rawEX = xClampedOrInterpolated(tl.endTime, refTime: candles[candles.count - 1].time, refIdxEdge: lastEdgeX) {
+            let sy = priceY(tl.startPrice)
+            let by = priceY(tl.breakPrice)
+            let ey = priceY(tl.endPrice)
+
+            var mainLine = Path()
+            mainLine.move(to: CGPoint(x: rawSX, y: sy))
+            mainLine.addLine(to: CGPoint(x: rawBX, y: by))
+            clipped.stroke(mainLine, with: .color(tlColor), style: StrokeStyle(lineWidth: serverStyle ? 2.4 : 1.5, lineCap: .round))
+
+            if rawEX > rawBX {
+                var extLine = Path()
+                extLine.move(to: CGPoint(x: rawBX, y: by))
+                extLine.addLine(to: CGPoint(x: rawEX, y: ey))
+                clipped.stroke(extLine, with: .color(tlColor.opacity(0.75)), style: StrokeStyle(lineWidth: serverStyle ? 1.8 : 1.1, dash: [4, 3]))
+            }
+
+            let anchorR: CGFloat = serverStyle ? 4.0 : 2.5
+            for (ptX, ptP) in [(x(tl.startTime), tl.startPrice), (x(tl.touchTime), tl.touchPrice)] {
+                guard let cx = ptX, cx >= plot.minX, cx <= plot.maxX else { continue }
+                let cy = priceY(ptP)
+                let ring = Path(ellipseIn: CGRect(x: cx - anchorR, y: cy - anchorR, width: anchorR * 2, height: anchorR * 2))
+                clipped.fill(ring, with: .color(.white))
+                clipped.stroke(ring, with: .color(tlColor), lineWidth: serverStyle ? 2.0 : 1.2)
+            }
+
+            if rawBX >= plot.minX && rawBX <= plot.maxX {
+                let outerR: CGFloat = serverStyle ? 7.5 : 4.8
+                let innerR: CGFloat = serverStyle ? 4.2 : 2.8
+                clipped.fill(Path(ellipseIn: CGRect(x: rawBX - outerR, y: by - outerR, width: outerR * 2, height: outerR * 2)),
+                             with: .color(tlColor.opacity(0.20)))
+                let inner = Path(ellipseIn: CGRect(x: rawBX - innerR, y: by - innerR, width: innerR * 2, height: innerR * 2))
+                clipped.fill(inner, with: .color(tlColor))
+                clipped.stroke(inner, with: .color(.white), lineWidth: serverStyle ? 1.6 : 1.0)
+            }
+
+            let tlLabel = tl.label ?? (tl.direction == "bearish" ? "TL ↘" : "TL ↗")
+            let tlPillOffsetY: CGFloat = tl.direction == "bullish" ? (serverStyle ? -16 : -10) : (serverStyle ? 16 : 10)
+            drawPill(
+                &clipped, tlLabel,
+                at: CGPoint(x: rawBX, y: by + tlPillOffsetY),
+                anchor: .center,
+                textColor: Color(red: 0.012, green: 0.412, blue: 0.631),
+                fill: Color(red: 0.878, green: 0.949, blue: 0.996),
+                border: tlColor,
+                size: serverStyle ? 19 : 9.5,
+                compact: compact,
+                within: plot,
+                avoiding: &occupiedLabels,
+                forceDraw: true
+            )
+        }
+    }
+
+    // Break labels: trigger break badge first, then supporting structural breaks (CH M, BOS) without dropping important labels.
+    let orderedBreaks = breaks.filter { $0.isTrigger == true } + breaks.filter { $0.isTrigger != true }.reversed()
+    var drawnSecondaryBreaks = 0
     for item in orderedBreaks {
         guard item.level.isFinite, let (start, end) = visibleBreakSpan(item),
               let rawLabel = item.badgeText ?? item.shortLabel else { continue }
@@ -1558,16 +2273,22 @@ nonisolated func drawSignalAnalysis(_ context: inout GraphicsContext, geometry: 
         let mid = (start + end) / 2
         if item.isTrigger == true {
             drawPill(&clipped, label, at: CGPoint(x: mid, y: y + (serverStyle ? -15 : 8)), textColor: .white, fill: color, border: nil,
-                     size: pillSize, compact: compact, within: plot, avoiding: &occupiedLabels)
+                     size: pillSize, compact: compact, within: plot, avoiding: &occupiedLabels, forceDraw: true)
             let ringRadius: CGFloat = serverStyle ? 4 : 2.5
             for cx in [x(item.startTime), x(item.endTime)].compactMap({ $0 }) {
                 let ring = Path(ellipseIn: CGRect(x: cx - ringRadius, y: y - ringRadius, width: ringRadius * 2, height: ringRadius * 2))
                 clipped.fill(ring, with: .color(.white))
                 clipped.stroke(ring, with: .color(color), lineWidth: serverStyle ? 2 : 1.2)
             }
-        } else if serverStyle {
-            drawPill(&clipped, label, at: CGPoint(x: mid, y: y - 11), textColor: color, fill: pillFill,
-                     border: color.opacity(0.5), size: pillSize, compact: compact, within: plot, avoiding: &occupiedLabels)
+        } else {
+            let isImportantBreak = item.shortLabel == "CH M" || (item.shortLabel?.hasPrefix("BOS") == true)
+            if serverStyle || geometry.oteZone == nil || (isImportantBreak && drawnSecondaryBreaks < 3) {
+                if !serverStyle && drawnSecondaryBreaks >= 4 { continue }
+                drawnSecondaryBreaks += 1
+                drawPill(&clipped, label, at: CGPoint(x: mid, y: y - (serverStyle ? 11 : 8)), textColor: color, fill: pillFill,
+                         border: color.opacity(0.65), size: pillSize, compact: compact, within: plot, avoiding: &occupiedLabels,
+                         forceDraw: isImportantBreak)
+            }
         }
     }
 
@@ -1598,8 +2319,8 @@ nonisolated struct ServerTradeChartHeader {
 
     private static let timestampFormatter = serverChartDateFormatter("yyyy-MM-dd HH:mm 'UTC'")
 
-    func draw(in context: inout GraphicsContext, layout: ChartLayout) {
-        let background = Path(CGRect(x: 0, y: 0, width: 1280, height: 720))
+    func draw(in context: inout GraphicsContext, layout: ChartLayout, canvasHeight: CGFloat = 720) {
+        let background = Path(CGRect(x: 0, y: 0, width: 1280, height: max(720, canvasHeight)))
         context.fill(background, with: .color(.white))
         context.fill(Path(CGRect(x: 0, y: 0, width: 1280, height: 58)), with: .color(ServerChartStyle.header))
         let rule = Path { path in

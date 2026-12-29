@@ -825,6 +825,13 @@ final class CandleFeed: ObservableObject {
         isDisplayingCached = false
     }
 
+    static func cancelInFlightLoads() {
+        for task in inFlightLoads.values {
+            task.cancel()
+        }
+        inFlightLoads.removeAll()
+    }
+
     /// Clear in-memory and disk candle caches (used by Settings cache reset).
     static func clearCache() {
         recentCandles.removeAll()
@@ -1287,8 +1294,9 @@ private nonisolated struct CandleChartFrame {
     init(size: CGSize, serverStyle: Bool) {
         if serverStyle {
             scale = max(size.width / 1280, 0.001)
+            let logicalHeight = max(720, size.height / scale)
             origin = CGPoint(x: 16, y: 68)
-            self.size = CGSize(width: 1264, height: 652)
+            self.size = CGSize(width: 1264, height: logicalHeight - 68)
             axisWidth = 112
             axisHeight = 32
         } else {
@@ -1536,7 +1544,8 @@ private nonisolated func forwardPositionRightEdge(
     let left = anchoredX ?? (entryNearSnapshotEnd ? lastVisibleEdge
                              : position.entryTime < firstCandle.time ? plot.minX : plot.maxX)
     if position.isProjection || position.keepsEntryFrame {
-        return min(plot.maxX, max(lastVisibleEdge, left + step * 12))
+        let minProjW: CGFloat = layout.serverStyle ? 104 : 62
+        return min(plot.maxX - (layout.serverStyle ? 4 : 2), max(lastVisibleEdge + minProjW, left + step * 12))
     }
     return exitX ?? (position.exitTime.map { $0 < firstCandle.time } == true ? plot.minX : lastVisibleEdge)
 }
@@ -1547,9 +1556,9 @@ private nonisolated func forwardPositionHandleRect(
     plot: CGRect,
     serverStyle: Bool
 ) -> CGRect {
-    let handleW: CGFloat = serverStyle ? 156 : 58
-    let handleH: CGFloat = serverStyle ? 64 : 26
-    let handleX = max(plot.minX, min(right - handleW, plot.maxX - handleW - (serverStyle ? 6 : 2)))
+    let handleW: CGFloat = serverStyle ? 86 : 52
+    let handleH: CGFloat = serverStyle ? 34 : 22
+    let handleX = max(plot.minX, min(right - handleW, plot.maxX - handleW - (serverStyle ? 4 : 2)))
     let handleY = min(max(y - handleH / 2, plot.minY), plot.maxY - handleH)
     return CGRect(x: handleX, y: handleY, width: handleW, height: handleH)
 }
@@ -1588,7 +1597,8 @@ private nonisolated func drawForwardPosition(
                              : position.entryTime < firstCandle.time ? plot.minX : plot.maxX)
     let right: CGFloat
     if position.isProjection || position.keepsEntryFrame {
-        right = min(plot.maxX, max(lastVisibleEdge, left + step * 12))
+        let minProjW: CGFloat = layout.serverStyle ? 104 : 62
+        right = min(plot.maxX - (layout.serverStyle ? 4 : 2), max(lastVisibleEdge + minProjW, left + step * 12))
     } else {
         right = exitX ?? (position.exitTime.map { $0 < firstCandle.time } == true ? plot.minX : lastVisibleEdge)
     }
@@ -1672,10 +1682,10 @@ private nonisolated func drawForwardPosition(
                     let handleRect = forwardPositionHandleRect(right: right, y: y, plot: plot, serverStyle: layout.serverStyle)
                     let handlePath = Path(roundedRect: handleRect, cornerRadius: handleRect.height / 2)
                     plotContext.fill(handlePath, with: .color(isTPHandle ? ChartPalette.up : ChartPalette.down))
-                    plotContext.stroke(handlePath, with: .color(Color.white.opacity(0.95)), lineWidth: layout.serverStyle ? 3.2 : 1.3)
+                    plotContext.stroke(handlePath, with: .color(Color.white.opacity(0.95)), lineWidth: layout.serverStyle ? 1.8 : 1.1)
                     plotContext.draw(
                         Text(verbatim: isTPHandle ? "⇅ TP" : "⇅ SL")
-                            .font(layout.serverStyle ? ServerChartFonts.mono(30, bold: true) : Font.system(size: 11, weight: .bold, design: .monospaced))
+                            .font(layout.serverStyle ? ServerChartFonts.mono(17, bold: true) : Font.system(size: 10, weight: .bold, design: .monospaced))
                             .foregroundColor(.white),
                         at: CGPoint(x: handleRect.midX, y: handleRect.midY),
                         anchor: .center
@@ -1978,9 +1988,15 @@ struct CandleChartCanvas: View {
     private var effectiveLogScale: Bool { logScaleOverride ?? useLogScale }
     private var trailingSlots: Int {
         guard serverStyle else { return 18 }
-        if initialVisibleBars != nil { return 14 }
+        let basePad = min(50, max(12, analysis?.viewport?.rightPadBars ?? 14))
+        if initialVisibleBars != nil { return max(14, basePad) }
         if wideServerViewport, analysis?.viewport?.zoom != "out" { return 24 }
-        return min(50, max(0, analysis?.viewport?.rightPadBars ?? 14))
+        if position != nil {
+            // Keep enough trailing margin on the right so ⇅ TP / ⇅ SL sit beside candles, not over them.
+            let projectionPad = Int((max(visibleCount, 15) * 0.13).rounded(.up))
+            return min(55, max(basePad, projectionPad, 14))
+        }
+        return basePad
     }
 
     @State private var visibleCount: Double = 100
@@ -2108,7 +2124,7 @@ struct CandleChartCanvas: View {
             } else {
                 VStack(spacing: 8) {
                     chartCanvas
-                        .aspectRatio(ServerChartStyle.aspectRatio, contentMode: .fit)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .clipShape(.rect(cornerRadius: 12))
                     if drawingContext != nil { historyControls }
                 }
@@ -2126,7 +2142,8 @@ struct CandleChartCanvas: View {
                 guard let layout else { return }
                 ctx.scaleBy(x: frame.scale, y: frame.scale)
                 if let serverHeader {
-                    serverHeader.draw(in: &ctx, layout: layout)
+                    let logicalH = max(720, frame.origin.y + frame.size.height)
+                    serverHeader.draw(in: &ctx, layout: layout, canvasHeight: logicalH)
                 }
                 ctx.translateBy(x: frame.origin.x, y: frame.origin.y)
                 drawCandleChart(&ctx, frame: frame, layout: layout)
@@ -2458,37 +2475,33 @@ struct CandleChartCanvas: View {
                     EmptyView()
                 }
             }
-            .overlay(alignment: .topTrailing) {
-                Button {
-                    priceOffset = 0
-                    viewportAdjusted = true
-                    logScaleOverride = !effectiveLogScale
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                } label: {
-                    HStack(spacing: 3) {
-                        if effectiveLogScale {
-                            Image(systemName: "checkmark")
-                                .font(.system(size: 8.5, weight: .bold))
-                        }
+            .overlay(alignment: .bottomTrailing) {
+                if hidesControlsBar {
+                    Button {
+                        priceOffset = 0
+                        viewportAdjusted = true
+                        logScaleOverride = !effectiveLogScale
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    } label: {
                         Text("Log")
-                            .font(.system(size: serverStyle ? 10.5 : 10, weight: .bold))
+                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                            .foregroundStyle(effectiveLogScale ? .white : .primary)
+                            .padding(.horizontal, 6)
+                            .frame(height: 18)
+                            .background(
+                                effectiveLogScale ? Color.accentColor : Color(.secondarySystemBackground).opacity(0.92),
+                                in: RoundedRectangle(cornerRadius: 4)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 4)
+                                    .stroke(effectiveLogScale ? Color.clear : Color.primary.opacity(0.16), lineWidth: 0.6)
+                            )
                     }
-                    .foregroundStyle(effectiveLogScale ? .white : .primary)
-                    .padding(.horizontal, serverStyle ? 8 : 7)
-                    .frame(height: serverStyle ? 24 : 22)
-                    .background(
-                        effectiveLogScale ? Color.accentColor : Color(.secondarySystemBackground).opacity(0.82),
-                        in: RoundedRectangle(cornerRadius: 6)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6)
-                            .stroke(effectiveLogScale ? Color.clear : Color.primary.opacity(0.14), lineWidth: 0.7)
-                    )
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(effectiveLogScale ? "غیرفعال کردن مقیاس لگاریتمی" : "فعال کردن مقیاس لگاریتمی")
+                    .padding(.trailing, 4)
+                    .padding(.bottom, 2)
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(effectiveLogScale ? "غیرفعال کردن مقیاس لگاریتمی" : "فعال کردن مقیاس لگاریتمی")
-                .padding(.trailing, frame.axisWidth + 6)
-                .padding(.top, 6)
             }
             .onAppear {
                 loadDrawings()
@@ -2754,13 +2767,16 @@ struct CandleChartCanvas: View {
         }
 
         if let analysis {
+            let hasWave = analysis.wave != nil
+            var coreStartLimit = Double.infinity
             if let wave = analysis.wave {
                 includeTime(wave.origin.time); includePrice(wave.origin.price)
                 includeTime(wave.extreme.time); includePrice(wave.extreme.price)
+                coreStartLimit = min(coreStartLimit, wave.origin.time)
                 if wave.origin.hasLiquiditySweep == true {
                     includePrice(wave.origin.sweepPrice)
                     if let swt = wave.origin.sweepTime,
-                       abs(wave.origin.time - swt) <= intervalDuration * 260 {
+                       abs(wave.origin.time - swt) <= intervalDuration * 65 {
                         includeTime(swt)
                     }
                 }
@@ -2786,9 +2802,17 @@ struct CandleChartCanvas: View {
                 includeTime(trig.startTime)
                 includeTime(trig.endTime)
                 includePrice(trig.level)
+                coreStartLimit = min(coreStartLimit, trig.startTime)
+            }
+            if let tl = analysis.trendlineBreak {
+                includeTime(tl.startTime); includePrice(tl.startPrice)
+                includeTime(tl.endTime); includePrice(tl.endPrice)
             }
             if let breaks = analysis.breaks {
-                for brk in breaks {
+                let breakFloor = hasWave && coreStartLimit.isFinite
+                    ? coreStartLimit - intervalDuration * 28
+                    : -Double.infinity
+                for brk in breaks where brk.startTime >= breakFloor {
                     includeTime(brk.startTime)
                     includeTime(brk.endTime)
                     includePrice(brk.level)
@@ -2810,7 +2834,8 @@ struct CandleChartCanvas: View {
                 includeTime(live.time)
                 includePrice(live.close)
             }
-            if let vp = analysis.viewport {
+            // Only fall back to broad server viewport bounds when there is no specific wave OTE setup.
+            if !hasWave, let vp = analysis.viewport {
                 includeTime(vp.fromTime)
                 includeTime(vp.toTime)
             }
@@ -2820,7 +2845,7 @@ struct CandleChartCanvas: View {
                 includeTime(hunt.time)
             }
             if hunt.pivotTime.isFinite, hunt.pivotTime > 0, hunt.time.isFinite,
-               abs(hunt.time - hunt.pivotTime) <= intervalDuration * 260 {
+               abs(hunt.time - hunt.pivotTime) <= intervalDuration * 65 {
                 includeTime(hunt.pivotTime)
             }
             includePrice(hunt.level)
@@ -2876,17 +2901,17 @@ struct CandleChartCanvas: View {
             }
 
             let rawSpan = max(1, rightIdx - structureIdx + 1)
-            let padBars = max(6, Int((Double(rawSpan) * 0.12).rounded(.up)))
-            let paddedLeft = max(0, structureIdx - padBars)
-            let paddedRight = min(lastIdx, max(1, rightIdx + padBars))
-            let targetVisible = min(1200, max(55, paddedRight - paddedLeft + 1))
+            let padLeft = max(4, min(20, Int((Double(rawSpan) * 0.08).rounded(.up))))
+            let paddedLeft = max(0, structureIdx - padLeft)
+            let paddedRight = min(lastIdx, rightIdx)
+            let targetVisible = min(1200, max(44, paddedRight - paddedLeft + 1))
             visibleCount = Double(targetVisible)
             scrollBack = min(maximumScrollBack, Double(max(0, lastIdx - paddedRight)))
             return
         }
 
         // Smart auto-fit framing for Signal Detail charts covering origin, Fib anchors/levels,
-        // BOS/CHoCH breaks, trigger reason, and callouts with ~12% horizontal padding.
+        // BOS/CHoCH breaks, trigger reason, and callouts tightly so candles fill the frame.
         if serverStyle, framesAnalysisViewport, position == nil, !wideServerViewport,
            initialVisibleBars == nil, snapshotEndTime == nil, focusTime == nil,
            let analysis, chartCandles.count >= 2 {
@@ -2897,11 +2922,11 @@ struct CandleChartCanvas: View {
                 let coreStart = min(minIdx, maxIdx)
                 let coreEnd = max(minIdx, maxIdx)
                 let rawSpan = max(1, coreEnd - coreStart + 1)
-                let padLeft = max(6, Int((Double(rawSpan) * 0.12).rounded(.up)))
-                let padRight = max(4, Int((Double(rawSpan) * 0.10).rounded(.up)))
+                let padLeft = max(5, min(22, Int((Double(rawSpan) * 0.08).rounded(.up))))
+                let padRight = max(2, min(10, Int((Double(rawSpan) * 0.05).rounded(.up))))
                 let paddedLeft = max(0, coreStart - padLeft)
                 let paddedRight = min(lastIdx, coreEnd + padRight)
-                let targetVisible = min(1200, max(45, paddedRight - paddedLeft + 1))
+                let targetVisible = min(1200, max(42, paddedRight - paddedLeft + 1))
                 visibleCount = Double(targetVisible)
                 let desiredBack = max(0, lastIdx - paddedRight)
                 scrollBack = min(maximumScrollBack, Double(desiredBack))
@@ -3719,10 +3744,10 @@ struct CandleChartCanvas: View {
                     let handleRect = forwardPositionHandleRect(right: right, y: tpY, plot: plotRect, serverStyle: layout.serverStyle)
                     let handlePath = Path(roundedRect: handleRect, cornerRadius: handleRect.height / 2)
                     clipped.fill(handlePath, with: .color(ChartPalette.up))
-                    clipped.stroke(handlePath, with: .color(Color.white.opacity(0.95)), lineWidth: layout.serverStyle ? 3.2 : 1.3)
+                    clipped.stroke(handlePath, with: .color(Color.white.opacity(0.95)), lineWidth: layout.serverStyle ? 1.8 : 1.1)
                     clipped.draw(
                         Text(verbatim: "⇅ TP")
-                            .font(layout.serverStyle ? ServerChartFonts.mono(30, bold: true) : Font.system(size: 11, weight: .bold, design: .monospaced))
+                            .font(layout.serverStyle ? ServerChartFonts.mono(17, bold: true) : Font.system(size: 10, weight: .bold, design: .monospaced))
                             .foregroundColor(.white),
                         at: CGPoint(x: handleRect.midX, y: handleRect.midY),
                         anchor: .center
@@ -3738,10 +3763,10 @@ struct CandleChartCanvas: View {
                     let handleRect = forwardPositionHandleRect(right: right, y: slY, plot: plotRect, serverStyle: layout.serverStyle)
                     let handlePath = Path(roundedRect: handleRect, cornerRadius: handleRect.height / 2)
                     clipped.fill(handlePath, with: .color(ChartPalette.down))
-                    clipped.stroke(handlePath, with: .color(Color.white.opacity(0.95)), lineWidth: layout.serverStyle ? 3.2 : 1.3)
+                    clipped.stroke(handlePath, with: .color(Color.white.opacity(0.95)), lineWidth: layout.serverStyle ? 1.8 : 1.1)
                     clipped.draw(
                         Text(verbatim: "⇅ SL")
-                            .font(layout.serverStyle ? ServerChartFonts.mono(30, bold: true) : Font.system(size: 11, weight: .bold, design: .monospaced))
+                            .font(layout.serverStyle ? ServerChartFonts.mono(17, bold: true) : Font.system(size: 10, weight: .bold, design: .monospaced))
                             .foregroundColor(.white),
                         at: CGPoint(x: handleRect.midX, y: handleRect.midY),
                         anchor: .center
@@ -4115,11 +4140,13 @@ struct LiveChartPanel: View {
     var registeredTrade: ConfirmedTrade? = nil
     var usesServerStyle = true
     var customServerHeader: ServerTradeChartHeader? = nil
+    var allowLocalStructureFallback: Bool = false
     var comparisonVisibleBars: Int? = nil
     var synchronizedVisibleBars: Binding<Double>? = nil
     var onChartInteractionChange: ((Bool) -> Void)? = nil
     var onTargetPriceDrag: ((Double) -> Void)? = nil
     var onStopPriceDrag: ((Double) -> Void)? = nil
+    var onTrendlineResolved: ((AnalysisTrendlineBreak?) -> Void)? = nil
 
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var feed = CandleFeed()
@@ -4128,6 +4155,7 @@ struct LiveChartPanel: View {
     @State private var didAttemptFullHistory = false
     @State private var isKlineLive = false
     @State private var lastKlineAt: Date? = nil
+    @State private var panelLogScaleOverride: Bool? = nil
 
     private var position: ForwardChartPosition? {
         guard let tradeLevels, let last = feed.candles.last else { return nil }
@@ -4151,7 +4179,7 @@ struct LiveChartPanel: View {
     }
 
     @ViewBuilder
-    private func waveValues(_ calls: AnalysisCallouts, approach: Double?) -> some View {
+    private func waveValues(_ calls: AnalysisCallouts, approach: Double?, trendlineBreak: AnalysisTrendlineBreak?) -> some View {
         if let value = calls.impulse?.value {
             Text("موج اصلی \(value, specifier: "%.1f")")
         }
@@ -4165,15 +4193,76 @@ struct LiveChartPanel: View {
                 Text("اصلاح \(value, specifier: "%.1f")")
             }
         }
+        if let tl = trendlineBreak {
+            Text("✓ خط روند \(tl.direction == "bearish" ? "↘" : "↗")")
+                .font(.caption.bold())
+                .foregroundStyle(Color(red: 0.008, green: 0.518, blue: 0.780))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(Color(red: 0.878, green: 0.949, blue: 0.996), in: Capsule())
+        }
     }
 
     var body: some View {
+        let barSec: Double = switch interval {
+        case "1m": 60
+        case "15m": 900
+        case "30m": 1800
+        case "1h": 3600
+        case "4h": 14400
+        case "1d": 86400
+        default: 300
+        }
+        let effectiveAnalysis: AnalysisGeometry? = analysis ?? ((allowLocalStructureFallback && feed.candles.count >= 40) ? LocalStructureOverlay.analyze(candles: feed.candles) : nil)
+        let tlBreak = effectiveAnalysis?.resolvedTrendlineBreak(in: feed.candles, intervalSeconds: barSec)
+        let panelUseLog = panelLogScaleOverride ?? !usesServerStyle
         VStack(alignment: .leading, spacing: 4) {
-            let approach = analysis?.approachPower(in: feed.candles)
-            if signal != nil, let calls = analysis?.powerCallouts {
+            let approach = effectiveAnalysis?.approachPower(in: feed.candles)
+            if usesServerStyle && (signal != nil || customServerHeader != nil) {
+                HStack(alignment: .center, spacing: 8) {
+                    if let calls = effectiveAnalysis?.powerCallouts {
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 8) { waveValues(calls, approach: approach, trendlineBreak: tlBreak) }
+                            VStack(alignment: .leading, spacing: 3) { waveValues(calls, approach: approach, trendlineBreak: tlBreak) }
+                        }
+                        .font(.subheadline.bold().monospacedDigit())
+                    } else if let tlBreak {
+                        Text("✓ خط روند \(tlBreak.direction == "bearish" ? "↘" : "↗")")
+                            .font(.caption.bold())
+                            .foregroundStyle(Color(red: 0.008, green: 0.518, blue: 0.780))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color(red: 0.878, green: 0.949, blue: 0.996), in: Capsule())
+                    }
+                    Spacer(minLength: 4)
+                    Button {
+                        panelLogScaleOverride = !panelUseLog
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    } label: {
+                        HStack(spacing: 3) {
+                            if panelUseLog {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 8.5, weight: .bold))
+                            }
+                            Text("Log")
+                                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        }
+                        .foregroundStyle(panelUseLog ? .white : .primary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(
+                            panelUseLog ? Color.accentColor : Color.secondary.opacity(0.14),
+                            in: RoundedRectangle(cornerRadius: 7)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .environment(\.layoutDirection, .leftToRight)
+                }
+                .environment(\.layoutDirection, .rightToLeft)
+            } else if signal != nil, let calls = effectiveAnalysis?.powerCallouts {
                 ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 12) { waveValues(calls, approach: approach) }
-                    VStack(alignment: .leading) { waveValues(calls, approach: approach) }
+                    HStack(spacing: 10) { waveValues(calls, approach: approach, trendlineBreak: tlBreak) }
+                    VStack(alignment: .leading, spacing: 3) { waveValues(calls, approach: approach, trendlineBreak: tlBreak) }
                 }
                 .font(.subheadline.bold().monospacedDigit())
                 .environment(\.layoutDirection, .rightToLeft)
@@ -4184,16 +4273,16 @@ struct LiveChartPanel: View {
                 if feed.candles.count >= 2 {
                     CandleChartCanvas(
                         candles: feed.candles, interval: interval, symbol: symbol, overlay: overlay,
-                        position: position, analysis: analysis, approachPower: approach,
+                        position: position, analysis: effectiveAnalysis, approachPower: approach,
                         originHunt: originHunt ?? signal?.originHunt,
                         returnHunt: returnHunt || (signal?.returnHunt == true),
                         serverHeader: customServerHeader ?? (usesServerStyle ? signal : nil).map {
                             ServerTradeChartHeader(ticker: $0.ticker, timeframe: $0.tfLabel, priceReference: $0.priceFormatted,
-                                                   label: $0.strategyDisplayTitle, direction: $0.direction, analysis: analysis)
+                                                   label: $0.strategyDisplayTitle, direction: $0.direction, analysis: effectiveAnalysis)
                         },
                         initialVisibleBars: comparisonVisibleBars,
                         synchronizedVisibleBars: synchronizedVisibleBars,
-                        useLogScale: !usesServerStyle,
+                        useLogScale: panelUseLog,
                         onInteractionChange: onChartInteractionChange,
                         onTargetPriceDrag: onTargetPriceDrag,
                         onStopPriceDrag: onStopPriceDrag
@@ -4222,6 +4311,9 @@ struct LiveChartPanel: View {
             }
             .frame(minHeight: fixedHeight ?? 280, maxHeight: fixedHeight ?? .infinity)
             .clipShape(RoundedRectangle(cornerRadius: 12))
+            .onChange(of: tlBreak, initial: true) { _, newValue in
+                onTrendlineResolved?(newValue)
+            }
             if feed.isDisplayingCached || (feed.errorMessage != nil && !feed.candles.isEmpty) {
                 Text(feed.errorMessage == nil ? "در حال به‌روزرسانی کندل‌ها…" : "به‌روزرسانی کندل‌ها ناموفق بود؛ آخرین دادهٔ دریافت‌شده نمایش داده می‌شود.")
                     .font(.caption)
@@ -4231,9 +4323,9 @@ struct LiveChartPanel: View {
             if let first = feed.candles.first {
                 let effectiveHunt = originHunt ?? signal?.originHunt
                 let times = [
-                    analysis?.wave?.origin.time,
-                    analysis?.wave?.extreme.time,
-                    analysis?.triggerBreak?.startTime,
+                    effectiveAnalysis?.wave?.origin.time,
+                    effectiveAnalysis?.wave?.extreme.time,
+                    effectiveAnalysis?.triggerBreak?.startTime,
                     effectiveHunt?.pivotTime,
                     effectiveHunt?.time
                 ].compactMap { $0 }.filter { $0 > 0 }
@@ -4280,7 +4372,7 @@ struct LiveChartPanel: View {
                 let sleepSeconds: Int
                 let hasFreshKline = isKlineLive && lastKlineAt.map { Date().timeIntervalSince($0) < 25 } == true
                 if feed.errorMessage != nil && feed.candles.isEmpty {
-                    sleepSeconds = 20
+                    sleepSeconds = 4
                 } else if isIran {
                     sleepSeconds = 60
                 } else if hasFreshKline {
@@ -4294,7 +4386,12 @@ struct LiveChartPanel: View {
                 catch { return }
             }
         }
-        .task(id: "kline|\(symbol)|\(interval)|\(isActive)|\(scenePhase == .active)") {
+        .onReceive(NotificationCenter.default.publisher(for: .marketNetworkDidReconnect)) { _ in
+            guard isActive && scenePhase == .active else { return }
+            CandleFeed.cancelInFlightLoads()
+            retryCount &+= 1
+        }
+        .task(id: "kline|\(symbol)|\(interval)|\(isActive)|\(scenePhase == .active)|\(retryCount)") {
             isKlineLive = false
             lastKlineAt = nil
             guard isActive && scenePhase == .active,
@@ -4766,6 +4863,8 @@ private struct NativeChartsView: View {
     @State private var isAnalysisFailed = false
     @State private var analysisError: String?
     @State private var isExpiredOnServer = false
+    @State private var allowLocalStructureFallback = false
+    @State private var analysisReconnectCount = 0
 
     @State private var confirmError: String?
     @State private var isPreparingTrade = false
@@ -5029,6 +5128,7 @@ private struct NativeChartsView: View {
                             tradeLevels: showAlignmentLayers ? levels : nil,
                             registeredTrade: trade,
                             usesServerStyle: false,
+                            allowLocalStructureFallback: showAnalysisLayers && allowLocalStructureFallback,
                             onChartInteractionChange: { isChartInteracting = $0 },
                             onTargetPriceDrag: trade == nil ? { newTarget in
                                 guard let refLevels = levels else { return }
@@ -5083,11 +5183,12 @@ private struct NativeChartsView: View {
                         overlay: nil,
                         fixedHeight: nil,
                         isActive: isActive,
-                        analysis: nil,
+                        analysis: showAnalysisLayers ? activeAnalysis : nil,
                         signal: nil,
                         tradeLevels: nil,
                         registeredTrade: nil,
-                        usesServerStyle: false
+                        usesServerStyle: false,
+                        allowLocalStructureFallback: showAnalysisLayers && allowLocalStructureFallback
                     )
                 }
                 .padding(.horizontal, 12)
@@ -5183,18 +5284,49 @@ private struct NativeChartsView: View {
                 syncSmartDefaultSymbol(in: selectedCategory)
             }
         }
-        .task(id: "\(vm.cleanedBaseURL)|\(activeSignal?.id ?? "")|\(isActive)|\(scenePhase == .active)") {
+        .onReceive(NotificationCenter.default.publisher(for: .marketNetworkDidReconnect)) { _ in
+            guard isActive && scenePhase == .active else { return }
+            if isAnalysisFailed || analysisError != nil || activeAnalysis == nil {
+                analysisReconnectCount &+= 1
+            }
+        }
+        .task(id: "\(vm.cleanedBaseURL)|\(symbol)|\(effectiveInterval)|\(activeSignal?.id ?? "")|\(isActive)|\(scenePhase == .active)|\(analysisReconnectCount)") {
+            guard isActive && scenePhase == .active else { return }
             guard let target = activeSignal else {
-                activeAnalysis = nil
                 analysisWitness = nil
                 isAnalysisLoaded = false
                 isAnalysisFailed = false
                 analysisError = nil
                 isExpiredOnServer = false
+                if let cachedStruct = await SignalAnalysisService.cachedSymbolStructure(
+                    baseURL: vm.cleanedBaseURL, symbol: symbol, timeframe: effectiveInterval, allowActiveOte: true
+                ) {
+                    activeAnalysis = cachedStruct
+                    allowLocalStructureFallback = false
+                } else {
+                    activeAnalysis = nil
+                    allowLocalStructureFallback = false
+                }
+                var structPoll = 0
+                while !Task.isCancelled {
+                    if let geom = await SignalAnalysisService.loadSymbolStructure(
+                        baseURL: vm.cleanedBaseURL, symbol: symbol, timeframe: effectiveInterval,
+                        allowActiveOte: true, bypassCache: structPoll > 0
+                    ) {
+                        guard !Task.isCancelled else { return }
+                        activeAnalysis = geom
+                        allowLocalStructureFallback = false
+                    } else if activeAnalysis == nil {
+                        allowLocalStructureFallback = true
+                    }
+                    structPoll += 1
+                    do { try await Task.sleep(for: .seconds(20)) }
+                    catch { return }
+                }
                 return
             }
-            guard isActive && scenePhase == .active else { return }
 
+            allowLocalStructureFallback = false
             if let cached = await SignalAnalysisService.cachedLive(baseURL: vm.cleanedBaseURL, signalID: target.id, wide: false) {
                 activeAnalysis = cached.signal.geometry
                 analysisWitness = cached.witness
@@ -5238,6 +5370,7 @@ private struct NativeChartsView: View {
                     isAnalysisFailed = false
                     analysisError = nil
                     isExpiredOnServer = false
+                    allowLocalStructureFallback = false
                 } catch {
                     pollCount += 1
                     guard !Task.isCancelled else { return }
@@ -5246,19 +5379,34 @@ private struct NativeChartsView: View {
                         activeAnalysis = known.signal.geometry
                         analysisWitness = known.witness
                     }
+                    if activeAnalysis == nil {
+                        if let fallbackStruct = await SignalAnalysisService.loadSymbolStructure(
+                            baseURL: vm.cleanedBaseURL, symbol: target.symbol, timeframe: target.timeframe,
+                            allowActiveOte: false, bypassCache: false
+                        ) {
+                            guard !Task.isCancelled else { return }
+                            activeAnalysis = fallbackStruct
+                            allowLocalStructureFallback = false
+                        } else {
+                            allowLocalStructureFallback = true
+                        }
+                    }
                     isAnalysisLoaded = false
                     isAnalysisFailed = true
                     let typedError = error as? SignalAnalysisService.AnalysisError
                     isExpiredOnServer = (typedError == .expiredOnServer)
-                    if isExpiredOnServer && activeAnalysis != nil {
-                        analysisError = "این سیگنال هم‌اکنون از لیست فعال OTE سرور خارج شده است؛ آخرین ساختار تحلیل سرور روی کندل‌های زنده نمایش داده می‌شود."
+                    if isExpiredOnServer && (activeAnalysis != nil || allowLocalStructureFallback) {
+                        analysisError = "این سیگنال هم‌اکنون از لیست فعال OTE سرور خارج شده است؛ ساختار زنده بازار و محدودهٔ OTE ثبت‌شده روی چارت نمایش داده می‌شود."
                     } else {
                         analysisError = typedError?.errorDescription
                             ?? "ارتباط با سرویس تحلیل برقرار نشد."
                     }
-                    if isExpiredOnServer { return }
+                    if isExpiredOnServer {
+                        await vm.fetchSignals(bypassInFlight: true)
+                        return
+                    }
                 }
-                do { try await Task.sleep(for: .seconds(analysisError == nil ? 10 : 12)) }
+                do { try await Task.sleep(for: .seconds(analysisError == nil ? 10 : 4)) }
                 catch { return }
             }
         }

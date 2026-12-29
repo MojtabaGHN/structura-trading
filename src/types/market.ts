@@ -2,7 +2,7 @@ import type {
   SignalReasonInfo,
   SignalStrategyInfo,
 } from '../engine/signalStrategy.ts';
-import type { ChartAnalysisGeometry } from '../engine/signalAnalysis.ts';
+import type { AnalysisTrendlineBreak, ChartAnalysisGeometry } from '../engine/signalAnalysis.ts';
 
 export type SymbolId = string;
 
@@ -399,6 +399,7 @@ export interface OteScanHit {
   signalReason?: SignalReasonInfo;
   hasOriginLiquiditySweep?: boolean;
   originSweepPrice?: number;
+  trendlineBreak?: AnalysisTrendlineBreak | null;
 }
 
 export interface TelegramScannerConfig {
@@ -420,7 +421,7 @@ export interface TelegramScannerConfig {
   lastTelegramError: string | null;
 }
 
-export interface TelegramSignalLog extends Pick<OteScanHit, 'returnHunt' | 'hasOriginLiquiditySweep' | 'originHunt'> {
+export interface TelegramSignalLog extends Pick<OteScanHit, 'returnHunt' | 'hasOriginLiquiditySweep' | 'originHunt' | 'trendlineBreak'> {
   id: string;
   dedupeKey: string;
   symbol: SymbolId;

@@ -225,6 +225,7 @@ nonisolated struct OteSignal: Codable, Identifiable, Hashable {
     var waveStartPrice: Double? = nil
     var strategy: SignalClassification? = nil
     var signalReason: SignalReason? = nil
+    var trendlineBreak: AnalysisTrendlineBreak? = nil
 
     var isBuy: Bool { direction == "bullish" }
     /// Compact strategy label including BOS sequence number when present (e.g. `OTE BOS 1`, `OTE BOS 2`, `OTE CHoCH`).
@@ -486,6 +487,11 @@ final class SignalsViewModel: ObservableObject {
     @Published var selectedMarketGroup: MarketSignalCounts.Group? = nil {
         didSet { if oldValue != selectedMarketGroup { recomputeDerivedFilters() } }
     }
+    @Published var onlyTrendlineBreaks: Bool = false {
+        didSet { if oldValue != onlyTrendlineBreaks { recomputeDerivedFilters() } }
+    }
+    @Published private(set) var cachedTrendlineCount: Int = 0
+    @Published private(set) var resolvedTrendlineBySignalID: [String: AnalysisTrendlineBreak] = [:]
     @Published var searchText: String = "" {
         didSet { if oldValue != searchText { recomputeDerivedFilters() } }
     }
@@ -512,6 +518,8 @@ final class SignalsViewModel: ObservableObject {
     private static let witnessVerifyCooldownSeconds: TimeInterval = 60
     private var initialCacheTask: Task<Void, Never>?
     private var tradesCancellable: AnyCancellable?
+    private var reconnectObserver: AnyCancellable?
+    @Published private(set) var networkReconnectRevision: Int = 0
 
     func waitForInitialCache() async {
         await initialCacheTask?.value
@@ -525,17 +533,34 @@ final class SignalsViewModel: ObservableObject {
 
     private static let networkSession: URLSession = AppNetwork.session
 
-    /// Poll visible signals every three seconds, retaining backoff on failures.
+    /// Poll visible signals every three seconds, retaining a short retry cadence on errors so VPN recovery is quick.
     func nextSyncDelaySeconds(baseInterval: Int, signalsVisible: Bool = false) -> Int {
         if consecutiveFetchErrors > 0 {
-            let backoff = baseInterval * (1 << min(consecutiveFetchErrors, 2))
-            return min(backoff, 15)
+            if signalsVisible {
+                return consecutiveFetchErrors <= 8 ? 3 : 5
+            }
+            return min(baseInterval, consecutiveFetchErrors <= 4 ? 5 : 10)
         }
         if signalsVisible { return 3 }
         if consecutiveNotModifiedCount >= 6 {
             return min(max(baseInterval, 8), 20)
         }
         return baseInterval
+    }
+
+    func handleNetworkReconnect() {
+        AppNetwork.resetConnections()
+        consecutiveFetchErrors = 0
+        consecutiveNotModifiedCount = 0
+        alertsConsecutiveErrors = 0
+        lastAlertsCooldownSeconds = Self.alertsRefreshIntervalSeconds
+        networkReconnectRevision &+= 1
+        if alertsError != nil || hasLoadedAlerts {
+            Task { [weak self] in
+                await self?.fetchTelegramAlerts(force: true)
+            }
+        }
+        tradeStore.handleNetworkReconnect()
     }
 
     private nonisolated struct CachedSignalsPayload: Codable {
@@ -583,6 +608,11 @@ final class SignalsViewModel: ObservableObject {
                 self.confirmedTradeSignalIDs = updatedIDs
                 self.rebuildSignalIndex()
                 self.recomputeDerivedFilters()
+            }
+        reconnectObserver = NotificationCenter.default.publisher(for: .marketNetworkDidReconnect)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.handleNetworkReconnect()
             }
         loadCachedStateAsync()
     }
@@ -650,6 +680,19 @@ final class SignalsViewModel: ObservableObject {
         marketCounts = MarketSignalCounts(signals: [])
         rebuildSignalIndex()
         recomputeDerivedFilters()
+    }
+
+    func effectiveTrendlineBreak(for signal: OteSignal) -> AnalysisTrendlineBreak? {
+        signal.trendlineBreak ?? resolvedTrendlineBySignalID[signal.id]
+    }
+
+    func recordTrendlineBreak(_ tl: AnalysisTrendlineBreak?, for signalID: String) {
+        if let tl {
+            if resolvedTrendlineBySignalID[signalID] != tl {
+                resolvedTrendlineBySignalID[signalID] = tl
+                recomputeDerivedFilters()
+            }
+        }
     }
 
     func recordWitnessPower(for signalID: String, signalDirection: String, witness: AnalysisWitness?) {
@@ -784,7 +827,7 @@ final class SignalsViewModel: ObservableObject {
         let candidates = Array(
             signals.lazy
                 .filter { self.effectiveDecision(for: $0) != "reject" }
-                .prefix(4)
+                .prefix(12)
         )
         guard !candidates.isEmpty else { return }
         prefetchTask?.cancel()
@@ -965,12 +1008,14 @@ final class SignalsViewModel: ObservableObject {
         var allCount = 0
         var otherGroupSignalsCount = 0
 
+        var trendlineCount = 0
         var activeFilteredSignals: [OteSignal] = []
         for sig in searchMatchedSignals {
             let decision = effectiveDecision(for: sig)
             // Keep historical confirmed/rejected items, but enforce impulse > pullback on active/pending signals.
             guard decision != "pending" || sig.returnHunt == true || sig.hasSlowPullbackPower else { continue }
             let inGroup = selectedMarketGroup?.includes(sig.marketGroup) ?? true
+            let hasTL = effectiveTrendlineBreak(for: sig) != nil
             if inGroup {
                 allCount += 1
                 switch decision {
@@ -987,7 +1032,10 @@ final class SignalsViewModel: ObservableObject {
             case .confirm: decision == "confirm"
             case .reject: decision == "reject"
             }
-            if matchesSelectedFilter {
+            if matchesSelectedFilter && inGroup && hasTL {
+                trendlineCount += 1
+            }
+            if matchesSelectedFilter && (!onlyTrendlineBreaks || hasTL) {
                 if inGroup {
                     activeFilteredSignals.append(sig)
                 } else if selectedMarketGroup != nil {
@@ -1038,6 +1086,7 @@ final class SignalsViewModel: ObservableObject {
             .reject: rejectCount,
             .all: allCount
         ]
+        cachedTrendlineCount = trendlineCount
         cachedOtherMarketMatchesCount = otherGroupSignalsCount
     }
 
@@ -1200,7 +1249,7 @@ final class SignalsViewModel: ObservableObject {
 
     private func fetchWithRetry(_ request: URLRequest, retries: Int = 2) async throws -> (Data, HTTPURLResponse) {
         var lastError: Error = URLError(.cannotConnectToHost)
-        let delaysMs = [600, 1400]
+        let delaysMs = [500, 1200]
         for attempt in 0...retries {
             if attempt > 0 {
                 let delay = delaysMs[min(attempt - 1, delaysMs.count - 1)]
@@ -1214,6 +1263,7 @@ final class SignalsViewModel: ObservableObject {
                     throw URLError(.badServerResponse)
                 }
                 if (502...504).contains(http.statusCode), attempt < retries {
+                    AppNetwork.resetConnections()
                     lastError = URLError(.badServerResponse)
                     continue
                 }
@@ -1226,8 +1276,10 @@ final class SignalsViewModel: ObservableObject {
                 urlError.code == .networkConnectionLost ||
                 urlError.code == .cannotConnectToHost ||
                 urlError.code == .cannotFindHost ||
-                urlError.code == .dnsLookupFailed
+                urlError.code == .dnsLookupFailed ||
+                urlError.code == .timedOut
             ) {
+                AppNetwork.resetConnections()
                 lastError = urlError
                 continue
             } catch {
@@ -1237,10 +1289,10 @@ final class SignalsViewModel: ObservableObject {
         throw lastError
     }
 
-    func fetchSignals(forceScan: Bool = false, manual: Bool = false) async {
+    func fetchSignals(forceScan: Bool = false, manual: Bool = false, bypassInFlight: Bool = false) async {
         // Never restart an active manual refresh when the other refresh control is tapped.
         if (manual || forceScan) && isManualRefreshing { return }
-        if isFetchInFlight && !manual && !forceScan {
+        if isFetchInFlight && !manual && !forceScan && !bypassInFlight {
             // A tab switch cancels the previous poll before its deferred cleanup runs.
             await Task.yield()
             guard !Task.isCancelled, !isFetchInFlight else { return }
@@ -1359,6 +1411,9 @@ final class SignalsViewModel: ObservableObject {
                     return
                 }
             } else if http.statusCode != 404 && http.statusCode != 405 {
+                if http.statusCode == 403 || http.statusCode >= 500 {
+                    AppNetwork.resetConnections()
+                }
                 consecutiveFetchErrors += 1
                 errorMessage = "خطای سرور (کد \(http.statusCode)) — مطمئن شوید آدرس سرور در دسترس است."
                 return
@@ -1370,6 +1425,7 @@ final class SignalsViewModel: ObservableObject {
             return
         } catch {
             if Task.isCancelled || fetchGeneration != myGeneration { return }
+            AppNetwork.resetConnections()
             consecutiveFetchErrors += 1
             errorMessage = "خطای ارتباط با سرور: \(error.localizedDescription)"
             return
@@ -1393,6 +1449,10 @@ final class SignalsViewModel: ObservableObject {
             let (data, http) = try await fetchWithRetry(request, retries: 1)
             if Task.isCancelled || fetchGeneration != myGeneration { return }
             guard (200...299).contains(http.statusCode) else {
+                if http.statusCode == 403 || http.statusCode >= 500 {
+                    AppNetwork.resetConnections()
+                }
+                consecutiveFetchErrors += 1
                 errorMessage = "خطای سرور (کد \(http.statusCode)) — مطمئن شوید آدرس سرور در دسترس است."
                 return
             }
@@ -1427,7 +1487,9 @@ final class SignalsViewModel: ObservableObject {
         } catch let urlError as URLError where urlError.code == .cancelled {
             return
         } catch {
-            if Task.isCancelled { return }
+            if Task.isCancelled || fetchGeneration != myGeneration { return }
+            AppNetwork.resetConnections()
+            consecutiveFetchErrors += 1
             errorMessage = "خطای ارتباط با سرور: \(error.localizedDescription)"
         }
     }
@@ -1804,6 +1866,32 @@ struct SignalsListView: View {
                     pairFilter("همهٔ بازارها", group: nil)
                     pairFilter("دلاری", group: .dollarPairs)
                     pairFilter("بیت‌کوینی", group: .altBitcoin)
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.15)) {
+                            vm.onlyTrendlineBreaks.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text("خط روند")
+                                .font(.caption.weight(vm.onlyTrendlineBreaks ? .bold : .semibold))
+                            Text("\(vm.cachedTrendlineCount)")
+                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(
+                                    (vm.onlyTrendlineBreaks ? Color.white : Color(red: 0.008, green: 0.518, blue: 0.780)).opacity(0.18),
+                                    in: Capsule()
+                                )
+                        }
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 36)
+                        .background(
+                            vm.onlyTrendlineBreaks ? Color(red: 0.008, green: 0.518, blue: 0.780) : Color(red: 0.878, green: 0.949, blue: 0.996),
+                            in: Capsule()
+                        )
+                        .foregroundStyle(vm.onlyTrendlineBreaks ? Color.white : Color(red: 0.008, green: 0.518, blue: 0.780))
+                    }
+                    .buttonStyle(.plain)
                 }
                 .padding(.horizontal)
                 .padding(.vertical, 5)
@@ -1998,6 +2086,7 @@ struct SignalsListView: View {
                                 isGoldenStar: vm.isGoldenPairSignal(sig),
                                 pairedLiveSignal: vm.pairedLiveSignal(for: sig),
                                 pairedStatusTag: vm.pairedStatusBadge(for: sig),
+                                resolvedTrendline: vm.effectiveTrendlineBreak(for: sig),
                                 onOpenPairedSignal: pairedFeed.map { paired in { selectedSignal = paired } }
                             )
                                 .id(sig.id)
@@ -2089,6 +2178,9 @@ struct ContentView: View {
     @AppStorage("forward_cloud_credential_revision") private var journalCredentialRevision = 0
     @Environment(\.scenePhase) private var scenePhase
     @State private var selectedTab = 0
+    @State private var wasBackgroundedOrInactive = false
+    @State private var lastBackgroundAt: Date?
+    @State private var handledReconnectRevision = 0
 
     var body: some View {
         TabView(selection: $selectedTab) {
@@ -2119,7 +2211,13 @@ struct ContentView: View {
                 selectedTab = 2
             }
         }
-        .task(id: "\(scenePhase == .active)|\(journalCredentialRevision)") {
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase != .active {
+                wasBackgroundedOrInactive = true
+                lastBackgroundAt = Date()
+            }
+        }
+        .task(id: "\(scenePhase == .active)|\(journalCredentialRevision)|\(vm.networkReconnectRevision)") {
             guard scenePhase == .active else { return }
             if selectedTab != 3 {
                 // Let the initial frame render and Watchlist socket start before monitoring Forward Journal.
@@ -2128,21 +2226,36 @@ struct ContentView: View {
             }
             await vm.tradeStore.monitor()
         }
-        .task(id: "\(scenePhase == .active)|\(selectedTab)") {
+        .task(id: "\(scenePhase == .active)|\(selectedTab)|\(vm.networkReconnectRevision)") {
             guard scenePhase == .active else { return }
+            let didReturnFromBackground = wasBackgroundedOrInactive
+            if didReturnFromBackground {
+                wasBackgroundedOrInactive = false
+            }
+            let awaySeconds = lastBackgroundAt.map { Date().timeIntervalSince($0) } ?? 0
+            let reconnectTriggered = vm.networkReconnectRevision != handledReconnectRevision
+            handledReconnectRevision = vm.networkReconnectRevision
+
             await vm.waitForInitialCache()
             guard !Task.isCancelled else { return }
+
+            if didReturnFromBackground && (vm.errorMessage != nil || vm.tradeStore.serverSyncError != nil || awaySeconds >= 2) {
+                vm.tradeStore.handleNetworkReconnect()
+                MarketDataService.shared.refreshOnForegroundIfNeeded()
+            }
+
             let isSignalsForeground = (selectedTab == 0 || selectedTab == 1)
             let interval = isSignalsForeground
                 ? SignalsViewModel.syncIntervalSeconds
                 : SignalsViewModel.backgroundTabSyncIntervalSeconds
             let isStale = vm.lastUpdated.map { Date().timeIntervalSince($0) >= TimeInterval(interval) } ?? true
-            if selectedTab == 0 && (isStale || vm.signals.isEmpty) {
+            let needsImmediateRecovery = reconnectTriggered || vm.errorMessage != nil || vm.signals.isEmpty || (didReturnFromBackground && awaySeconds >= 2)
+            if selectedTab == 0 && (isStale || vm.signals.isEmpty) && !reconnectTriggered {
                 await Task.yield()
                 guard !Task.isCancelled else { return }
             }
-            if selectedTab == 1 || isStale {
-                await vm.fetchSignals(forceScan: false)
+            if selectedTab == 1 || isStale || needsImmediateRecovery {
+                await vm.fetchSignals(forceScan: false, bypassInFlight: reconnectTriggered || didReturnFromBackground)
             }
             while !Task.isCancelled {
                 let nextDelay = vm.nextSyncDelaySeconds(baseInterval: interval, signalsVisible: selectedTab == 1)
@@ -2289,7 +2402,7 @@ nonisolated struct SignalEvidenceSummary {
     let leadersText: String?
     let leadersAligned: Bool
 
-    var scoreText: String { "\(alignedCount)/\(totalCount)" }
+    var scoreText: String { "تأییدیه \(alignedCount)/\(totalCount)" }
 
     private static func shortPairLabel(pairSymbol: String?, pairTicker: String?) -> String {
         let sym = (pairSymbol ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
@@ -2394,7 +2507,7 @@ nonisolated struct SignalEvidenceSummary {
         let alignedCount = items.reduce(0) { $0 + ($1.state == .aligned ? 1 : 0) }
         let totalLeaders = signal.confluence?.totalLeaders ?? 0
         let alignedLeaders = signal.confluence?.alignedLeaders ?? 0
-        let leadersText = (totalLeaders > 0 && alignedLeaders > 0) ? "بازار \(alignedLeaders)/\(totalLeaders)" : nil
+        let leadersText = (totalLeaders > 0 && alignedLeaders > 0) ? "شاخص بازار \(alignedLeaders)/\(totalLeaders)" : nil
 
         return SignalEvidenceSummary(
             items: items,
@@ -2507,13 +2620,12 @@ private struct SignalEvidenceStrip: View {
         HStack(spacing: 4) {
             if summary.totalCount >= 2 {
                 Text(summary.scoreText)
-                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                    .font(.system(size: 10, weight: .bold))
                     .foregroundStyle(scoreColor)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 2)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2.5)
                     .background(scoreBg, in: Capsule())
                     .overlay(Capsule().stroke(scoreBorder, lineWidth: 0.6))
-                    .environment(\.layoutDirection, .leftToRight)
             }
 
             HStack(spacing: 4) {
@@ -2563,6 +2675,7 @@ struct SignalCardRow: View {
     var isGoldenStar: Bool = false
     var pairedLiveSignal: OteSignal? = nil
     var pairedStatusTag: String? = nil
+    var resolvedTrendline: AnalysisTrendlineBreak? = nil
     var onOpenPairedSignal: (() -> Void)? = nil
 
     private var strategyTitle: String {
@@ -2597,35 +2710,36 @@ struct SignalCardRow: View {
                 .padding(.vertical, 2)
 
             VStack(alignment: .leading, spacing: 7) {
-                // Row 1: Primary scan line — Ticker, TF, Direction on leading; Price prominently on trailing
+                // Row 1: Primary scan line — Ticker, Larger TF badge, Direction on leading; Price + Time on trailing
                 HStack(alignment: .center, spacing: 6) {
                     if isGoldenStar {
                         GoldenStarIcon(size: 15)
                     }
 
                     Text(signal.ticker)
-                        .font(signal.isIranStock ? .headline.bold() : .system(size: 16.5, weight: .bold, design: .monospaced))
+                        .font(signal.isIranStock ? .headline.bold() : .system(size: 17, weight: .bold, design: .monospaced))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                         .minimumScaleFactor(0.85)
                         .environment(\.layoutDirection, signal.isIranStock ? .rightToLeft : .leftToRight)
 
                     Text(signal.tfLabel)
-                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(SignalPalette.blueBg, in: RoundedRectangle(cornerRadius: 5.5))
+                        .font(.system(size: 13.5, weight: .heavy, design: .monospaced))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(SignalPalette.blueBg, in: RoundedRectangle(cornerRadius: 6.5))
+                        .overlay(RoundedRectangle(cornerRadius: 6.5).stroke(SignalPalette.blueBorder, lineWidth: 0.7))
                         .foregroundStyle(SignalPalette.blue)
                         .environment(\.layoutDirection, .leftToRight)
 
                     HStack(spacing: 2.5) {
                         Image(systemName: signal.isBuy ? "arrow.up.right" : "arrow.down.right")
-                            .font(.system(size: 9, weight: .bold))
+                            .font(.system(size: 9.5, weight: .bold))
                         Text(signal.isBuy ? "لانگ" : "شورت")
-                            .font(.system(size: 10.5, weight: .bold))
+                            .font(.system(size: 11, weight: .bold))
                     }
-                    .padding(.horizontal, 6.5)
-                    .padding(.vertical, 2.5)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
                     .background(dirBg, in: Capsule())
                     .foregroundStyle(dirColor)
 
@@ -2642,9 +2756,34 @@ struct SignalCardRow: View {
                     }
                 }
 
-                // Row 2: Strategy, retracement %, dual-pair tag on leading; Decision or arrival age on trailing
+                // Row 2: Prominent Bold Strategy, retracement %, trendline break & arrival age cleanly elevated
                 HStack(alignment: .center, spacing: 6) {
                     HStack(spacing: 5) {
+                        Text(strategyTitle)
+                            .font(.system(size: 12.5, weight: .bold))
+                            .foregroundStyle(dirColor)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background(dirBg.opacity(0.65), in: RoundedRectangle(cornerRadius: 6))
+                            .lineLimit(1)
+
+                        if let pct = signal.retracementPct {
+                            Text("\(Int(pct.rounded()))%")
+                                .font(.system(size: 12, weight: .bold, design: .monospaced))
+                                .foregroundStyle(.primary)
+                                .environment(\.layoutDirection, .leftToRight)
+                        }
+
+                        if let tl = resolvedTrendline ?? signal.trendlineBreak {
+                            Text("✓ خط روند \(tl.direction == "bearish" ? "↘" : "↗")")
+                                .font(.system(size: 10.5, weight: .bold))
+                                .foregroundStyle(Color(red: 0.008, green: 0.518, blue: 0.780))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2.5)
+                                .background(Color(red: 0.878, green: 0.949, blue: 0.996), in: Capsule())
+                                .lineLimit(1)
+                        }
+
                         if isDualPair {
                             let badgeColor: Color = isGoldenStar ? SignalPalette.amber : SignalPalette.teal
                             let badgeBg: Color = isGoldenStar ? SignalPalette.amberBg : SignalPalette.tealBg
@@ -2663,18 +2802,6 @@ struct SignalCardRow: View {
                             .overlay(Capsule().stroke(badgeBorder, lineWidth: 0.7))
                             .environment(\.layoutDirection, .leftToRight)
                         }
-
-                        Text(strategyTitle)
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-
-                        if let pct = signal.retracementPct {
-                            Text("· \(Int(pct.rounded()))%")
-                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                                .environment(\.layoutDirection, .leftToRight)
-                        }
                     }
 
                     Spacer(minLength: 6)
@@ -2682,10 +2809,14 @@ struct SignalCardRow: View {
                     if decision != "pending" {
                         DecisionBadge(decision: decision)
                     } else if let ago = signal.relativeArrivalText {
-                        Text(ago)
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                        HStack(spacing: 3) {
+                            Image(systemName: "clock")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text(ago)
+                                .font(.system(size: 12, weight: .bold))
+                        }
+                        .foregroundStyle(.primary.opacity(0.82))
+                        .lineLimit(1)
                     }
                 }
 
@@ -2857,6 +2988,14 @@ struct TelegramAlertCardRow: View {
                 .foregroundStyle(.secondary)
 
             HStack(spacing: 8) {
+                if let tl = signal.trendlineBreak {
+                    Text("✓ خط روند \(tl.direction == "bearish" ? "↘" : "↗")")
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color(red: 0.878, green: 0.949, blue: 0.996), in: Capsule())
+                        .foregroundStyle(Color(red: 0.008, green: 0.518, blue: 0.780))
+                }
                 if let grade = signal.grade {
                     Text("رتبه \(grade)")
                         .font(.caption2.bold())
@@ -3462,8 +3601,13 @@ struct SignalDetailSheet: View {
     @State private var showChartComparison = false
     @State private var comparisonVisibleBars = 180.0
     @State private var isChartInteracting = false
+    private enum CompareFocusMode {
+        case auto, primary, pair
+    }
+    @State private var compareFocus: CompareFocusMode = .auto
     @State private var pairedAnalysis: AnalysisWitness?
     @State private var loadedAnalysis: AnalysisGeometry?
+    @State private var resolvedTrendline: AnalysisTrendlineBreak?
     @State private var isAnalysisLoaded = false
     @State private var isAnalysisFailed = false
     @State private var isPreparingTrade = false
@@ -3492,18 +3636,34 @@ struct SignalDetailSheet: View {
                     let levels = registeredTrade.map { TradePositionLevels(trade: $0) }
                         ?? (try? preview.get()).map { TradePositionLevels(plan: $0) }
 
+                    let prioritizePair: Bool = {
+                        guard showChartComparison else { return false }
+                        switch compareFocus {
+                        case .pair: return true
+                        case .primary: return false
+                        case .auto:
+                            let mainDirNorm = signal.isBuy ? "bullish" : "bearish"
+                            if let w = pairedAnalysis,
+                               w.status == "in_ote" || w.status == "ambiguous_ote"
+                                || (w.actualDirection == mainDirNorm && (w.geometry != nil || w.pendingOte != nil)) {
+                                return true
+                            }
+                            return signal.confluence?.status == "strong_ote" || signal.confluence?.pairHunt == true
+                        }
+                    }()
+
                     if showChartComparison, let pair = pairedSymbol {
-                        comparisonHeaderBar(pair: pair)
+                        comparisonHeaderBar(pair: pair, prioritizePair: prioritizePair)
                     }
 
-                    SignalPositionChart(
+                    let primaryChartView = SignalPositionChart(
                         signal: signal,
                         baseURL: vm.cleanedBaseURL,
                         levels: levels,
                         trade: registeredTrade,
                         witness: $pairedAnalysis,
+                        chartHeight: showChartComparison ? (prioritizePair ? 275 : 340) : 340,
                         isComparing: showChartComparison,
-                        synchronizedVisibleBars: showChartComparison ? $comparisonVisibleBars : nil,
                         onChartInteractionChange: { active in
                             if isChartInteracting != active { isChartInteracting = active }
                         },
@@ -3547,25 +3707,21 @@ struct SignalDetailSheet: View {
                             isAnalysisFailed = failed
                         },
                         onAnalysisLoaded: { loadedAnalysis = $0 },
+                        onTrendlineResolved: { tl in
+                            resolvedTrendline = tl
+                            vm.recordTrendlineBreak(tl, for: signal.id)
+                        },
                         onWitnessLoaded: { loadedWitness in
                             vm.recordWitnessPower(for: signal.id, signalDirection: signal.direction, witness: loadedWitness)
+                        },
+                        onExpiredOnServer: {
+                            Task { await vm.fetchSignals(bypassInFlight: true) }
                         }
                     )
                     .id(signal.id)
 
                     if showChartComparison, let pair = pairedSymbol {
-                        HStack(spacing: 6) {
-                            Image(systemName: "arrow.up.arrow.down.circle.fill")
-                                .foregroundStyle(Color.accentColor)
-                            Text("چارت هم‌زمان جفت کوین: \(ChartSymbolCatalog.displayTicker(for: pair))")
-                                .font(.caption.bold())
-                            Spacer()
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
-
-                        PairedSignalChartSheet(
+                        let pairedChartView = PairedSignalChartSheet(
                             baseURL: vm.cleanedBaseURL,
                             pair: pair,
                             timeframe: signal.timeframe,
@@ -3576,8 +3732,42 @@ struct SignalDetailSheet: View {
                             signals: vm.signals,
                             decisionForSignal: { vm.effectiveDecision(for: $0) },
                             compact: true,
-                            synchronizedVisibleBars: $comparisonVisibleBars,
+                            chartHeight: prioritizePair ? 340 : 275,
                             onOpenLiveSignal: onSelectSignal
+                        )
+                        if prioritizePair {
+                            pairedChartView
+                            primaryChartView
+                        } else {
+                            primaryChartView
+                            pairedChartView
+                        }
+                    } else {
+                        primaryChartView
+                    }
+
+                    if let tl = resolvedTrendline ?? loadedAnalysis?.trendlineBreak ?? vm.effectiveTrendlineBreak(for: signal) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "chart.line.uptrend.xyaxis")
+                                .font(.caption.bold())
+                                .foregroundStyle(Color(red: 0.008, green: 0.518, blue: 0.780))
+                            Text(tl.badgeTextFa ?? "گواه شکست خط روند اصلاحی (\(tl.touches ?? 2) برخورد)")
+                                .font(.caption.bold())
+                                .foregroundStyle(Color(red: 0.012, green: 0.412, blue: 0.631))
+                            Spacer(minLength: 0)
+                            Text(tl.label ?? (tl.direction == "bearish" ? "TL ↘" : "TL ↗"))
+                                .font(.caption2.bold().monospaced())
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(Color(red: 0.008, green: 0.518, blue: 0.780), in: Capsule())
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(Color(red: 0.878, green: 0.949, blue: 0.996), in: RoundedRectangle(cornerRadius: 10))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10)
+                                .stroke(Color(red: 0.008, green: 0.518, blue: 0.780).opacity(0.35), lineWidth: 0.8)
                         )
                     }
 
@@ -3615,6 +3805,8 @@ struct SignalDetailSheet: View {
             .task(id: signal.id) {
                 customRRRatio = nil
                 customStopPrice = nil
+                compareFocus = .auto
+                resolvedTrendline = signal.trendlineBreak ?? vm.effectiveTrendlineBreak(for: signal)
                 let baseURL = vm.cleanedBaseURL
                 let pairToPrefetch = pairedSymbol
                 let tf = signal.timeframe
@@ -3700,18 +3892,18 @@ struct SignalDetailSheet: View {
         let accentBorder: Color = signal.isBuy ? SignalPalette.greenBorder : SignalPalette.redBorder
         let strategyName: String = signal.strategyDisplayTitle
 
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 7) {
             HStack(alignment: .center, spacing: 8) {
                 Text(signal.ticker)
                     .font(signal.isIranStock ? .title2.bold() : .system(.title2, design: .monospaced).bold())
                     .environment(\.layoutDirection, signal.isIranStock ? .rightToLeft : .leftToRight)
 
                 Text(signal.tfLabel)
-                    .font(.system(.subheadline, design: .monospaced).bold())
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 3)
-                    .background(SignalPalette.blueBg, in: RoundedRectangle(cornerRadius: 7))
-                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(SignalPalette.blueBorder, lineWidth: 0.7))
+                    .font(.system(size: 16, weight: .heavy, design: .monospaced))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(SignalPalette.blueBg, in: RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(SignalPalette.blueBorder, lineWidth: 0.8))
                     .foregroundStyle(SignalPalette.blue)
                     .environment(\.layoutDirection, .leftToRight)
 
@@ -3731,23 +3923,35 @@ struct SignalDetailSheet: View {
                 DecisionBadge(decision: vm.effectiveDecision(for: signal))
             }
 
-            OriginHuntLabel(signal: signal, detailed: true, pairedLiveSignal: vm.pairedLiveSignal(for: signal))
-
-            HStack(spacing: 6) {
+            HStack(spacing: 8) {
                 Text(strategyName)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(Color.accentColor)
-                let metaParts = [
-                    signal.faName,
-                    signal.relativeArrivalText ?? signal.arrivalDateText
-                ].compactMap { $0 }.filter { !$0.isEmpty }
-                if !metaParts.isEmpty {
-                    Text("· \(metaParts.joined(separator: " · "))")
-                        .font(.caption2)
+                    .font(.subheadline.bold())
+                    .foregroundStyle(accent)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(accentBg, in: RoundedRectangle(cornerRadius: 6.5))
+
+                if let timeLabel = signal.relativeArrivalText ?? signal.arrivalDateText, !timeLabel.isEmpty {
+                    HStack(spacing: 3) {
+                        Image(systemName: "clock")
+                            .font(.caption.bold())
+                        Text(timeLabel)
+                            .font(.subheadline.bold())
+                    }
+                    .foregroundStyle(.primary.opacity(0.85))
+                }
+
+                if let fa = signal.faName, !fa.isEmpty {
+                    Text("· \(fa)")
+                        .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
+
+                Spacer(minLength: 0)
             }
+
+            OriginHuntLabel(signal: signal, detailed: true, pairedLiveSignal: vm.pairedLiveSignal(for: signal))
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -3766,24 +3970,50 @@ struct SignalDetailSheet: View {
     }
 
     @ViewBuilder
-    private func comparisonHeaderBar(pair: String) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: "rectangle.split.1x2.fill")
-                .foregroundStyle(Color.accentColor)
-            Text("مقایسه هم‌زمان: \(signal.ticker) ↔ \(ChartSymbolCatalog.displayTicker(for: pair))")
-                .font(.caption.bold())
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
+    private func comparisonHeaderBar(pair: String, prioritizePair: Bool) -> some View {
+        let pairTicker = ChartSymbolCatalog.displayTicker(for: pair)
+        HStack(spacing: 6) {
+            Text("بزرگ‌نمایی:")
+                .font(.caption2.bold())
+                .foregroundStyle(.secondary)
+
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) { compareFocus = .primary }
+            } label: {
+                Text(signal.ticker)
+                    .font(.caption2.bold().monospaced())
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 4)
+                    .background(!prioritizePair ? Color.accentColor : Color.secondary.opacity(0.14), in: Capsule())
+                    .foregroundStyle(!prioritizePair ? .white : .primary)
+                    .environment(\.layoutDirection, .leftToRight)
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) { compareFocus = .pair }
+            } label: {
+                Text(pairTicker)
+                    .font(.caption2.bold().monospaced())
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 4)
+                    .background(prioritizePair ? Color.accentColor : Color.secondary.opacity(0.14), in: Capsule())
+                    .foregroundStyle(prioritizePair ? .white : .primary)
+                    .environment(\.layoutDirection, .leftToRight)
+            }
+            .buttonStyle(.plain)
+
             Spacer()
+
             Button {
                 withAnimation(.easeInOut(duration: 0.2)) {
                     showChartComparison = false
                 }
             } label: {
-                Label("بستن مقایسه", systemImage: "xmark.circle.fill")
+                Label("بستن", systemImage: "xmark.circle.fill")
                     .font(.caption.bold())
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
                     .background(Color.red.opacity(0.14), in: Capsule())
                     .foregroundStyle(.red)
             }
@@ -3801,21 +4031,16 @@ struct SignalDetailSheet: View {
     @ViewBuilder
     private func signalSpecsCard(levels: TradePositionLevels?, isLocked: Bool) -> some View {
         if levels != nil {
-            if !isLocked {
-                HStack(spacing: 6) {
-                    Text("خطوط ⇅ TP و ⇅ SL روی چارت با کشیدن بالا/پایین قابل تنظیم‌اند.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+            if !isLocked && showChartComparison && (customRRRatio != nil || customStopPrice != nil) {
+                HStack {
                     Spacer(minLength: 4)
-                    if showChartComparison, customRRRatio != nil || customStopPrice != nil {
-                        Button("بازنشانی") {
-                            customRRRatio = nil
-                            customStopPrice = nil
-                        }
-                        .font(.caption2.bold())
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
+                    Button("بازنشانی TP/SL") {
+                        customRRRatio = nil
+                        customStopPrice = nil
                     }
+                    .font(.caption2.bold())
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
                 }
                 .padding(.horizontal, 2)
             }
@@ -3877,8 +4102,7 @@ struct SignalDetailSheet: View {
                     let pairTicker = ChartSymbolCatalog.displayTicker(for: pair)
                     Button {
                         withAnimation(.easeInOut(duration: 0.2)) {
-                            if !showChartComparison { comparisonVisibleBars = 180 }
-                            showChartComparison.toggle()
+                                                        showChartComparison.toggle()
                         }
                     } label: {
                         HStack(spacing: 5) {
@@ -4291,6 +4515,7 @@ private struct SignalPositionChart: View {
     let levels: TradePositionLevels?
     let trade: ConfirmedTrade?
     @Binding var witness: AnalysisWitness?
+    var chartHeight: CGFloat? = nil
     var isComparing = false
     var synchronizedVisibleBars: Binding<Double>? = nil
     var onChartInteractionChange: ((Bool) -> Void)? = nil
@@ -4299,12 +4524,15 @@ private struct SignalPositionChart: View {
     var onResetLevels: (() -> Void)? = nil
     var onAnalysisState: ((_ ready: Bool, _ failed: Bool) -> Void)? = nil
     var onAnalysisLoaded: ((AnalysisGeometry?) -> Void)? = nil
+    var onTrendlineResolved: ((AnalysisTrendlineBreak?) -> Void)? = nil
     var onWitnessLoaded: ((AnalysisWitness?) -> Void)? = nil
+    var onExpiredOnServer: (() -> Void)? = nil
 
     @Environment(\.scenePhase) private var scenePhase
     @State private var analysis: AnalysisGeometry?
     @State private var analysisError: String?
     @State private var isExpiredOnServer = false
+    @State private var allowLocalStructureFallback = false
 
     private var fallbackOverlay: ChartOverlay? {
         let low = signal.zoneLow ?? [signal.fib618, signal.fib786].compactMap { $0 }.min()
@@ -4320,22 +4548,25 @@ private struct SignalPositionChart: View {
             }
             LiveChartPanel(
                 baseURL: baseURL, symbol: signal.symbol, interval: signal.timeframe,
-                overlay: fallbackOverlay, fixedHeight: isComparing ? 240 : 270, analysis: analysis,
+                overlay: fallbackOverlay, fixedHeight: chartHeight ?? 340, analysis: analysis,
                 signal: signal, tradeLevels: levels, registeredTrade: trade,
-                comparisonVisibleBars: isComparing ? 180 : nil,
-                synchronizedVisibleBars: synchronizedVisibleBars,
+                allowLocalStructureFallback: allowLocalStructureFallback,
+                comparisonVisibleBars: nil,
+                synchronizedVisibleBars: nil,
                 onChartInteractionChange: onChartInteractionChange,
                 onTargetPriceDrag: onTargetPriceDrag,
-                onStopPriceDrag: onStopPriceDrag
+                onStopPriceDrag: onStopPriceDrag,
+                onTrendlineResolved: onTrendlineResolved
             )
-            if let analysisError {
-                Text(isExpiredOnServer ? analysisError : "\(analysisError) محدودهٔ OTE ثبت‌شده به‌صورت زنده روی چارت نمایش داده می‌شود.")
-                    .font(.caption)
+            if let analysisError, !isExpiredOnServer && analysis == nil {
+                Text(analysisError)
+                    .font(.caption2)
                     .foregroundStyle(.secondary)
             }
         }
         .task(id: "\(baseURL)|\(signal.id)|\(scenePhase == .active)") {
             guard scenePhase == .active else { return }
+            allowLocalStructureFallback = false
             if let cached = await SignalAnalysisService.cachedLive(baseURL: baseURL, signalID: signal.id, wide: false) {
                 analysis = cached.signal.geometry
                 witness = cached.witness
@@ -4363,6 +4594,7 @@ private struct SignalPositionChart: View {
                     witness = response.witness
                     analysisError = nil
                     isExpiredOnServer = false
+                    allowLocalStructureFallback = false
                     onAnalysisState?(true, false)
                     onAnalysisLoaded?(response.signal.geometry)
                     onWitnessLoaded?(response.witness)
@@ -4376,18 +4608,33 @@ private struct SignalPositionChart: View {
                         onAnalysisLoaded?(known.signal.geometry)
                         onWitnessLoaded?(known.witness)
                     }
+                    if analysis == nil {
+                        if let fallbackStruct = await SignalAnalysisService.loadSymbolStructure(
+                            baseURL: baseURL, symbol: signal.symbol, timeframe: signal.timeframe,
+                            allowActiveOte: false, bypassCache: false
+                        ) {
+                            guard !Task.isCancelled else { return }
+                            analysis = fallbackStruct
+                            allowLocalStructureFallback = false
+                        } else {
+                            allowLocalStructureFallback = true
+                        }
+                    }
                     onAnalysisState?(false, true)
                     let typedError = error as? SignalAnalysisService.AnalysisError
                     isExpiredOnServer = (typedError == .expiredOnServer)
-                    if isExpiredOnServer && analysis != nil {
-                        analysisError = "این سیگنال هم‌اکنون از لیست فعال OTE سرور خارج شده است؛ آخرین ساختار تحلیل سرور روی کندل‌های زنده نمایش داده می‌شود."
+                    if isExpiredOnServer && (analysis != nil || allowLocalStructureFallback) {
+                        analysisError = "این سیگنال هم‌اکنون از لیست فعال OTE سرور خارج شده است؛ ساختار زنده بازار و محدودهٔ OTE ثبت‌شده روی چارت نمایش داده می‌شود."
                     } else {
                         analysisError = typedError?.errorDescription
                             ?? "ارتباط با سرویس تحلیل برقرار نشد."
                     }
-                    if isExpiredOnServer { return }
+                    if isExpiredOnServer {
+                        onExpiredOnServer?()
+                        return
+                    }
                 }
-                do { try await Task.sleep(for: .seconds(analysisError == nil ? 10 : 12)) }
+                do { try await Task.sleep(for: .seconds(analysisError == nil ? 10 : 4)) }
                 catch { return }
             }
         }
@@ -4408,6 +4655,7 @@ private struct PairedSignalChartSheet: View {
     var signals: [OteSignal] = []
     var decisionForSignal: (OteSignal) -> String = { $0.decision }
     var compact = false
+    var chartHeight: CGFloat? = nil
     var synchronizedVisibleBars: Binding<Double>? = nil
     var onOpenLiveSignal: ((OteSignal) -> Void)? = nil
     var onOpenInChartsTab: ((String, String, String?) -> Void)? = nil
@@ -4437,6 +4685,7 @@ private struct PairedSignalChartSheet: View {
         signals: [OteSignal] = [],
         decisionForSignal: @escaping (OteSignal) -> String = { $0.decision },
         compact: Bool = false,
+        chartHeight: CGFloat? = nil,
         synchronizedVisibleBars: Binding<Double>? = nil,
         onOpenLiveSignal: ((OteSignal) -> Void)? = nil,
         onOpenInChartsTab: ((String, String, String?) -> Void)? = nil
@@ -4451,6 +4700,7 @@ private struct PairedSignalChartSheet: View {
         self.signals = signals
         self.decisionForSignal = decisionForSignal
         self.compact = compact
+        self.chartHeight = chartHeight
         self.synchronizedVisibleBars = synchronizedVisibleBars
         self.onOpenLiveSignal = onOpenLiveSignal
         self.onOpenInChartsTab = onOpenInChartsTab
@@ -4685,7 +4935,7 @@ private struct PairedSignalChartSheet: View {
 
             LiveChartPanel(
                 baseURL: baseURL, symbol: pair, interval: activeInterval,
-                overlay: activeOverlay, fixedHeight: compact ? 240 : 350, analysis: geometry,
+                overlay: activeOverlay, fixedHeight: chartHeight ?? (compact ? 290 : 350), analysis: geometry,
                 originHunt: matchedSignal?.originHunt,
                 signal: matchedSignal,
                 customServerHeader: ServerTradeChartHeader(
@@ -4695,8 +4945,8 @@ private struct PairedSignalChartSheet: View {
                     direction: headerDirection,
                     analysis: geometry
                 ),
-                comparisonVisibleBars: compact ? 180 : nil,
-                synchronizedVisibleBars: synchronizedVisibleBars
+                comparisonVisibleBars: nil,
+                synchronizedVisibleBars: nil
             )
             .id("\(pair)|\(activeInterval)")
 
@@ -4817,11 +5067,6 @@ private struct PairedSignalChartSheet: View {
                     }
                 }
             } else {
-                if geometry != nil {
-                    Text("گواه زنده روی چارت فعال است — کارت جداگانه‌ای برای این جفت در لیست سیگنال‌ها ثبت نشده.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
                 if !compact, let onOpenInChartsTab {
                     Button {
                         onOpenInChartsTab(pair, activeInterval, nil)

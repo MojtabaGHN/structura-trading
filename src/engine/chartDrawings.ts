@@ -10,6 +10,7 @@ import {
   WaveLegPower,
 } from '../types/market';
 import { ChartAnchor, ChartDrawing, DrawingHitResult } from '../types/drawings';
+import type { AnalysisTrendlineBreak } from './signalAnalysis';
 import { formatPrice } from './marketStructure';
 
 export interface PixelPoint {
@@ -297,7 +298,8 @@ export function renderStructureOverlay(
   timeScale: ITimeScaleApi<Time>,
   series: ISeriesApi<'Candlestick'>,
   darkMode: boolean,
-  showOteMidline = false
+  showOteMidline = false,
+  trendlineBreak: AnalysisTrendlineBreak | null = null
 ) {
   const placedLabels: LabelRect[] = [];
 
@@ -1258,6 +1260,101 @@ export function renderStructureOverlay(
         ctx.fillText(label, chosen.bx + padLeft + arrowSize + arrowGap, acy + 0.4);
       }
       ctx.restore();
+    }
+  }
+
+  // 3c. Auto-Detected Pullback Counter-Trendline Break (گواه شکست خط روند اصلاحی)
+  if (trendlineBreak && candles.length > 0) {
+    const startIdx = candles.findIndex((c) => c.time >= trendlineBreak.startTime);
+    const touchIdx = candles.findIndex((c) => c.time >= trendlineBreak.touchTime);
+    const endIdx = candles.findIndex((c) => c.time >= trendlineBreak.endTime);
+    const brkIdx = candles.findIndex((c) => c.time >= trendlineBreak.breakTime);
+    if (startIdx >= 0 && touchIdx > startIdx) {
+      const x1 = logicalToX(timeScale, startIdx);
+      const y1 = series.priceToCoordinate(trendlineBreak.startPrice);
+      const x2 = logicalToX(timeScale, touchIdx);
+      const y2 = series.priceToCoordinate(trendlineBreak.touchPrice);
+      const ex = endIdx > touchIdx ? logicalToX(timeScale, endIdx) : null;
+      const ey = endIdx > touchIdx ? series.priceToCoordinate(trendlineBreak.endPrice) : null;
+      const bx = brkIdx >= 0 ? logicalToX(timeScale, brkIdx) : null;
+      const by = brkIdx >= 0 ? series.priceToCoordinate(trendlineBreak.breakPrice) : null;
+      if (
+        x1 !== null &&
+        y1 !== null &&
+        x2 !== null &&
+        y2 !== null &&
+        Number.isFinite(x1) &&
+        Number.isFinite(y1) &&
+        Number.isFinite(x2) &&
+        Number.isFinite(y2)
+      ) {
+        const tlColor = trendlineBreak.colorHex || '#0284C7';
+        ctx.save();
+        ctx.strokeStyle = tlColor;
+        ctx.lineWidth = 2.0;
+        ctx.lineCap = 'round';
+        ctx.setLineDash([]);
+        ctx.beginPath();
+        ctx.moveTo(Number(x1), Number(y1));
+        ctx.lineTo(Number(x2), Number(y2));
+        ctx.stroke();
+
+        // Dashed breakout extension through breakout candle
+        if (ex !== null && ey !== null && Number.isFinite(ex) && Number.isFinite(ey)) {
+          ctx.setLineDash([4, 3]);
+          ctx.globalAlpha = 0.85;
+          ctx.beginPath();
+          ctx.moveTo(Number(x2), Number(y2));
+          ctx.lineTo(Number(ex), Number(ey));
+          ctx.stroke();
+          ctx.setLineDash([]);
+        } else if (
+          bx !== null &&
+          brkIdx > touchIdx &&
+          Number.isFinite(bx) &&
+          Math.abs(Number(x2) - Number(x1)) > 1e-4
+        ) {
+          const slope = (Number(y2) - Number(y1)) / (Number(x2) - Number(x1));
+          const extY = Number(y2) + slope * (Number(bx) - Number(x2));
+          ctx.setLineDash([4, 3]);
+          ctx.globalAlpha = 0.85;
+          ctx.beginPath();
+          ctx.moveTo(Number(x2), Number(y2));
+          ctx.lineTo(Number(bx), extY);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+
+        if (bx !== null && by !== null && Number.isFinite(bx) && Number.isFinite(by)) {
+          ctx.globalAlpha = 1;
+          ctx.fillStyle = tlColor;
+          ctx.beginPath();
+          ctx.arc(Number(bx), Number(by), 3.6, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.strokeStyle = darkMode ? '#131722' : '#FFFFFF';
+          ctx.lineWidth = 1.2;
+          ctx.stroke();
+
+          const labelTxt = trendlineBreak.label || (trendlineBreak.direction === 'bearish' ? 'TL ↘' : 'TL ↗');
+          ctx.font = '700 9px "JetBrains Mono", monospace';
+          const tw = ctx.measureText(labelTxt).width;
+          const pw = tw + 10;
+          const ph = 15;
+          const isBear = trendlineBreak.direction === 'bearish';
+          const px = Math.max(4, Math.min(width - pw - 4, Number(bx) - pw / 2));
+          const py = Math.max(4, Math.min(height - ph - 4, isBear ? Number(by) + 7 : Number(by) - ph - 7));
+          ctx.fillStyle = darkMode ? 'rgba(14, 116, 144, 0.92)' : tlColor;
+          ctx.beginPath();
+          ctx.roundRect(px, py, pw, ph, 4);
+          ctx.fill();
+          ctx.fillStyle = '#FFFFFF';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(labelTxt, px + pw / 2, py + ph / 2 + 0.3);
+          placedLabels.push({ x1: px, y1: py, x2: px + pw, y2: py + ph });
+        }
+        ctx.restore();
+      }
     }
   }
 

@@ -269,29 +269,31 @@ export function computeSmartSnapshotWindow(
   const requiredEarliestIdx =
     mandatoryCandidates.length > 0 ? Math.min(...mandatoryCandidates) : Math.max(0, lastIdx - 129);
 
-  // Optional enrichment: if viewing a nested sub-zone, include its nearby parent major zone when close
+  const signalSpan = Math.max(12, lastIdx - requiredEarliestIdx);
+
+  // Optional enrichment: if viewing a nested sub-zone, include its nearby parent major zone only when close
   let causeIdx = requiredEarliestIdx;
   const majorZone = analysis.oteZones.find((z) => z.scope === 'major') ?? null;
+  const nestedBudget = Math.min(95, Math.max(24, Math.round(signalSpan * 1.15)));
   if (
     majorZone &&
     majorZone !== zone &&
     majorZone.direction === zone.direction &&
     majorZone.startIndex >= 0 &&
     requiredEarliestIdx - majorZone.startIndex > 0 &&
-    requiredEarliestIdx - majorZone.startIndex <= 180
+    requiredEarliestIdx - majorZone.startIndex <= nestedBudget
   ) {
     const majorBreak = analysis.breaks.find((b) => b.id === majorZone.breakId) ?? null;
     const majorAnchor =
       majorBreak &&
       majorBreak.pivotIndex >= 0 &&
-      requiredEarliestIdx - majorBreak.pivotIndex <= 220
+      requiredEarliestIdx - majorBreak.pivotIndex <= nestedBudget
         ? Math.min(majorZone.startIndex, majorBreak.pivotIndex)
         : majorZone.startIndex;
     if (majorAnchor < causeIdx) causeIdx = majorAnchor;
   }
 
-  const signalSpan = Math.max(12, lastIdx - requiredEarliestIdx);
-  const autoLeftPad = Math.max(8, Math.min(48, Math.round(signalSpan * 0.08)));
+  const autoLeftPad = Math.max(5, Math.min(28, Math.round(signalSpan * 0.08)));
   const wideLeftPad = Math.max(16, Math.min(80, Math.round(signalSpan * 0.14)));
   const leftPad = zoom === 'out' ? wideLeftPad : autoLeftPad;
 
@@ -309,27 +311,21 @@ export function computeSmartSnapshotWindow(
     return null;
   };
 
-  // Auto mode: include at least 2 prior structural legs when reasonably near the signal cause,
-  // scaling context budget smoothly with signalSpan (no hard 320/520 truncation!)
-  const autoContextBudget = Math.max(180, Math.round(signalSpan * 0.75));
-  let autoContextIdx = pickLegsBack(majorPivotsBefore, 2);
-
-  if (autoContextIdx === null || causeIdx - autoContextIdx > autoContextBudget) {
-    const allTwoBack = pickLegsBack(allPivotsBefore, 2);
-    const oneMajorBack = pickLegsBack(majorPivotsBefore, 1);
-    if (allTwoBack !== null && causeIdx - allTwoBack <= autoContextBudget) {
-      autoContextIdx = allTwoBack;
-    } else if (
-      oneMajorBack !== null &&
-      causeIdx - oneMajorBack <= Math.round(autoContextBudget * 1.15)
-    ) {
-      autoContextIdx = oneMajorBack;
-    } else {
-      autoContextIdx = causeIdx - Math.min(90, Math.max(18, Math.round(signalSpan * 0.22)));
-    }
+  // Auto mode: frame tightly around the active wave, break, and OTE zone (plus just 1 nearby
+  // prior pivot when close) so candles fill 65-85% of the screen without squeezing into the right corner.
+  const autoContextBudget = Math.max(20, Math.min(140, Math.round(signalSpan * 0.45)));
+  const oneMajorBack = pickLegsBack(majorPivotsBefore, 1);
+  const oneAnyBack = pickLegsBack(allPivotsBefore, 1);
+  let autoContextIdx: number;
+  if (oneMajorBack !== null && causeIdx - oneMajorBack <= autoContextBudget) {
+    autoContextIdx = oneMajorBack;
+  } else if (oneAnyBack !== null && causeIdx - oneAnyBack <= autoContextBudget) {
+    autoContextIdx = oneAnyBack;
+  } else {
+    autoContextIdx = causeIdx - Math.min(34, Math.max(8, Math.round(signalSpan * 0.18)));
   }
 
-  const minReadableSpan = 65;
+  const minReadableSpan = 48;
   let desiredStartIdx = Math.min(autoContextIdx - autoLeftPad, requiredEarliestIdx - autoLeftPad);
   if (lastIdx - desiredStartIdx < minReadableSpan) {
     desiredStartIdx = lastIdx - minReadableSpan;
@@ -663,6 +659,23 @@ export interface AnalysisPowerCallout {
   textHex: string;
 }
 
+export interface AnalysisTrendlineBreak {
+  direction: 'bullish' | 'bearish';
+  startTime: number; // Unix seconds (anchor 1)
+  startPrice: number;
+  touchTime: number; // Unix seconds (anchor 2)
+  touchPrice: number;
+  breakTime: number; // Unix seconds (first body-confirmed breakout bar)
+  breakPrice: number;
+  endTime: number; // Unix seconds (short visual projection past breakout)
+  endPrice: number;
+  touches: number;
+  bodyConfirmed: boolean;
+  label: string;
+  badgeTextFa: string;
+  colorHex: string;
+}
+
 export interface AnalysisRenderRules {
   timestampUnit: typeof TIMESTAMP_UNIT;
   yPaddingRatio: number;
@@ -692,6 +705,7 @@ export interface ChartAnalysisGeometry {
   triggerBreak: AnalysisBreakLine | null;
   breaks: AnalysisBreakLine[];
   pendingTargets?: AnalysisPendingTarget[];
+  trendlineBreak?: AnalysisTrendlineBreak | null;
   pivots: AnalysisPivotMarker[];
   waveLegs: AnalysisWaveLegOverlay[];
   powerComparison: OtePowerComparison | null;
@@ -700,6 +714,11 @@ export interface ChartAnalysisGeometry {
     pullback: AnalysisPowerCallout | null;
   };
   renderRules: AnalysisRenderRules;
+}
+
+export interface SymbolStructureGeometry extends Omit<ChartAnalysisGeometry, 'oteZone' | 'wave'> {
+  wave: ChartAnalysisGeometry['wave'] | null;
+  oteZone: AnalysisOteZoneGeometry | null;
 }
 
 export interface WitnessCandidateZoneSummary {
@@ -810,6 +829,221 @@ export interface SignalAnalysisResponse {
     geometry: ChartAnalysisGeometry | null;
   };
   witness: WitnessPairAnalysis;
+}
+
+/**
+ * Detects a genuine diagonal pullback counter-trendline breakout ("گواه شکست خط روند"):
+ * - Bullish setup: connects the pullback peak (or early lower-high) across >= 1 subsequent lower-high
+ *   peaks without intermediate candle closes cutting through, confirmed by a decisive upward close break.
+ * - Bearish setup: symmetric mirror connecting rising pullback higher-low troughs, broken downward.
+ * Returns null if no clean diagonal trendline break occurred (never draws noisy horizontal lines).
+ */
+export function detectPullbackTrendlineBreak(params: {
+  candles: Candle[];
+  direction: 'bullish' | 'bearish';
+  originIndex: number;
+  extremeIndex: number;
+  originPrice: number;
+  extremePrice: number;
+}): AnalysisTrendlineBreak | null {
+  const { candles, direction, originIndex, extremeIndex, originPrice, extremePrice } = params;
+  const n = candles.length;
+  const latestIdx = n - 1;
+  if (n < 10 || extremeIndex < 0 || latestIdx - extremeIndex < 4) return null;
+
+  const isBull = direction === 'bullish';
+  const waveSpanPrice = Math.abs(extremePrice - originPrice);
+  if (!(waveSpanPrice > 0)) return null;
+
+  // Compute local median true candle range as noise tolerance scale
+  const sampleStart = Math.max(0, latestIdx - 120);
+  const ranges: number[] = [];
+  for (let i = sampleStart; i <= latestIdx; i++) {
+    const r = candles[i].high - candles[i].low;
+    if (Number.isFinite(r) && r > 0) ranges.push(r);
+  }
+  ranges.sort((a, b) => a - b);
+  const localAtr = Math.max(
+    ranges.length > 0 ? ranges[Math.floor(ranges.length / 2)] : waveSpanPrice * 0.04,
+    waveSpanPrice * 0.015
+  );
+
+  // Pullback candidate anchors start near wave extreme (extremeIndex..+2 if flat double top) or early pullback pivot
+  const pullbackLen = latestIdx - extremeIndex;
+  const startCandidates: number[] = [extremeIndex];
+  const earlyLimit = Math.min(latestIdx - 4, extremeIndex + Math.max(2, Math.floor(pullbackLen * 0.35)));
+  for (let i = extremeIndex + 1; i <= earlyLimit; i++) {
+    if (isBull) {
+      if (candles[i].high >= candles[i - 1].high && candles[i].high >= candles[i + 1].high &&
+          candles[i].high <= candles[extremeIndex].high + localAtr * 0.25) {
+        startCandidates.push(i);
+      }
+    } else {
+      if (candles[i].low <= candles[i - 1].low && candles[i].low <= candles[i + 1].low &&
+          candles[i].low >= candles[extremeIndex].low - localAtr * 0.25) {
+        startCandidates.push(i);
+      }
+    }
+  }
+
+  let best: { score: number; result: AnalysisTrendlineBreak } | null = null;
+  const closeTol = localAtr * 0.16;
+  const wickTol = localAtr * 0.42;
+  const touchBand = localAtr * 0.34;
+
+  for (const a of startCandidates) {
+    const pA = isBull ? candles[a].high : candles[a].low;
+    if (!Number.isFinite(pA) || pA <= 0) continue;
+
+    // Candidate 2nd anchors: counter swing highs (bull) / lows (bear) inside [a + 2 .. latestIdx - 1]
+    const anchor2Candidates: number[] = [];
+    for (let j = a + 2; j <= latestIdx - 1; j++) {
+      const bar = candles[j];
+      if (isBull) {
+        const isPeak = bar.high >= candles[j - 1].high && bar.high >= candles[j + 1].high;
+        if (bar.high < pA && (isPeak || j - a >= 3)) {
+          anchor2Candidates.push(j);
+        }
+      } else {
+        const isTrough = bar.low <= candles[j - 1].low && bar.low <= candles[j + 1].low;
+        if (bar.low > pA && (isTrough || j - a >= 3)) {
+          anchor2Candidates.push(j);
+        }
+      }
+    }
+
+    for (const j of anchor2Candidates) {
+      const pJ = isBull ? candles[j].high : candles[j].low;
+      if (!Number.isFinite(pJ) || pJ <= 0) continue;
+      const slope = (pJ - pA) / (j - a);
+      if (isBull ? slope >= 0 : slope <= 0) continue;
+
+      // Require clear visible diagonal tilt across the span up to j
+      const dropOverAnchors = Math.abs(pJ - pA);
+      if (dropOverAnchors < Math.max(waveSpanPrice * 0.10, localAtr * 0.45)) continue;
+
+      // Check intermediate bars strictly between a and j respect the trendline
+      let validBeforeJ = true;
+      for (let k = a + 1; k < j; k++) {
+        const lineK = pA + slope * (k - a);
+        const c = candles[k];
+        if (isBull) {
+          if (c.close > lineK + closeTol || c.high > lineK + wickTol) {
+            validBeforeJ = false;
+            break;
+          }
+        } else {
+          if (c.close < lineK - closeTol || c.low < lineK - wickTol) {
+            validBeforeJ = false;
+            break;
+          }
+        }
+      }
+      if (!validBeforeJ) continue;
+
+      // Walk forward after j to find the first clean body breakout
+      let breakIdx = -1;
+      for (let t = j + 1; t <= latestIdx; t++) {
+        const lineT = pA + slope * (t - a);
+        if (!Number.isFinite(lineT) || lineT <= 0) break;
+        const c = candles[t];
+        const breakoutMargin = Math.max(c.close * 0.0003, localAtr * 0.06);
+        const broke = isBull
+          ? c.close > lineT + breakoutMargin && (c.close > c.open || c.close > lineT + localAtr * 0.18)
+          : c.close < lineT - breakoutMargin && (c.close < c.open || c.close < lineT - localAtr * 0.18);
+        if (broke) {
+          breakIdx = t;
+          break;
+        }
+        // Before breakout fires, bars must continue respecting the trendline
+        if (isBull) {
+          if (c.close > lineT + closeTol || c.high > lineT + wickTol) {
+            breakIdx = -1;
+            break;
+          }
+        } else {
+          if (c.close < lineT - closeTol || c.low < lineT - wickTol) {
+            breakIdx = -1;
+            break;
+          }
+        }
+      }
+      if (breakIdx < 0) continue;
+
+      // Ensure breakout hasn't already occurred way above/before origin invalidation
+      // and ensure total trendline slope drop from a to breakIdx is meaningful
+      const lineAtBreak = pA + slope * (breakIdx - a);
+      if (!Number.isFinite(lineAtBreak) || lineAtBreak <= 0) continue;
+      if (Math.abs(lineAtBreak - pA) < Math.max(waveSpanPrice * 0.14, localAtr * 0.6)) continue;
+
+      // Check pullback didn't close beyond wave origin before breakIdx
+      let negatedOrigin = false;
+      for (let k = Math.max(originIndex + 1, a); k <= breakIdx; k++) {
+        if (isBull ? candles[k].close < originPrice : candles[k].close > originPrice) {
+          negatedOrigin = true;
+          break;
+        }
+      }
+      if (negatedOrigin) continue;
+
+      // Count distinct well-spaced touches along [a .. breakIdx - 1]
+      const touchIndices: number[] = [a];
+      let lastTouch = a;
+      for (let k = a + 1; k < breakIdx; k++) {
+        const lineK = pA + slope * (k - a);
+        const edge = isBull ? candles[k].high : candles[k].low;
+        const nearLine = Math.abs(edge - lineK) <= touchBand;
+        if (nearLine && k - lastTouch >= 2) {
+          touchIndices.push(k);
+          lastTouch = k;
+        }
+      }
+      if (!touchIndices.includes(j) && j - touchIndices[touchIndices.length - 1] >= 1) {
+        touchIndices.push(j);
+      }
+      if (touchIndices.length < 2) continue;
+
+      const secondTouchIdx = touchIndices[1] ?? j;
+      const secondTouchPrice = pA + slope * (secondTouchIdx - a);
+      const endIdx = Math.min(latestIdx, breakIdx + 3);
+      const endPrice = Math.max(1e-12, pA + slope * (endIdx - a));
+
+      const recencyBonus = Math.max(0, 12 - (latestIdx - breakIdx)) * 0.8;
+      const extremeAnchorBonus = a === extremeIndex ? 6 : 0;
+      const spanBonus = Math.min(6, (breakIdx - a) * 0.35);
+      const touchScore = touchIndices.length * 14;
+      const isSecondRealPivot = isBull
+        ? candles[j].high >= candles[j - 1].high && candles[j].high >= candles[j + 1].high
+        : candles[j].low <= candles[j - 1].low && candles[j].low <= candles[j + 1].low;
+      const pivotBonus = isSecondRealPivot ? 6 : 0;
+      const score = touchScore + extremeAnchorBonus + recencyBonus + spanBonus + pivotBonus;
+
+      if (!best || score > best.score) {
+        const touches = touchIndices.length;
+        best = {
+          score,
+          result: {
+            direction,
+            startTime: candles[a].time,
+            startPrice: pA,
+            touchTime: candles[secondTouchIdx].time,
+            touchPrice: secondTouchPrice,
+            breakTime: candles[breakIdx].time,
+            breakPrice: lineAtBreak,
+            endTime: candles[endIdx].time,
+            endPrice,
+            touches,
+            bodyConfirmed: true,
+            label: isBull ? 'TL ↗' : 'TL ↘',
+            badgeTextFa: `شکست خط روند اصلاحی (${touches} برخورد)`,
+            colorHex: '#0284C7',
+          },
+        };
+      }
+    }
+  }
+
+  return best?.result ?? null;
 }
 
 function getBreakShortLabel(type: BreakType): 'BOS' | 'CH M' | 'CH m' {
@@ -1230,6 +1464,14 @@ export function buildChartAnalysisGeometry(params: {
     })(),
     triggerBreak: triggerBreakOverlay,
     breaks: visibleBreaks,
+    trendlineBreak: detectPullbackTrendlineBreak({
+      candles,
+      direction: zone.direction,
+      originIndex: zone.startIndex,
+      extremeIndex: zone.endIndex,
+      originPrice: zone.startPrice,
+      extremePrice: zone.endPrice,
+    }),
     pendingTargets: [
       analysis.pendingMajorChoch,
       analysis.pendingMinorChoch,
@@ -1270,6 +1512,280 @@ export function buildChartAnalysisGeometry(params: {
     pivots: visiblePivots,
     waveLegs: visibleWaveLegs,
     powerComparison,
+    powerCallouts: {
+      impulse: impulseCallout,
+      pullback: pullbackCallout,
+    },
+    renderRules: {
+      timestampUnit: TIMESTAMP_UNIT,
+      yPaddingRatio,
+      showMidLevel705: true,
+      majorZoneBorder: 'solid',
+      subZoneBorder: 'dashed',
+      oteBoxHorizontalRule:
+        'Start horizontally at wave.extreme.time; extend right to liveCandle.time + extendRightBars',
+      triggerBreakHighlight: true,
+      originMarkerHighlight: true,
+      liveCandleHighlightColorHex: '#F59E0B',
+      hideWaveLegPowerWhenCalloutPresent: true,
+      palette: pal,
+    },
+  };
+}
+
+/**
+ * Builds a complete chart structure overlay (BOS / CHoCH breaks, swing pivots,
+ * Protected levels, and Wave Power callouts) for ANY symbol + timeframe, even when
+ * no OTE zone is currently active or a previous signal has expired.
+ * When `includeZone` is false, `oteZone` and `wave` remain `null` so an expired
+ * signal card preserves its own recorded purple OTE box without guessing another wave.
+ */
+export function buildSymbolStructureGeometry(params: {
+  candles: Candle[];
+  analysis: StructureAnalysisResult;
+  symDef: SymbolDefinition;
+  timeframe: TimeframeId;
+  zone?: OteZone | null;
+  includeZone?: boolean;
+  framing?: ChartFramingOptions;
+}): SymbolStructureGeometry | null {
+  const { candles, analysis, symDef, timeframe } = params;
+  if (!candles.length) return null;
+
+  if (params.includeZone !== false && params.zone) {
+    const full = buildChartAnalysisGeometry({
+      candles,
+      analysis,
+      zone: params.zone,
+      symDef,
+      timeframe,
+      framing: params.framing,
+    });
+    if (full) return full;
+  }
+
+  const latestIdx = candles.length - 1;
+  const latest = candles[latestIdx];
+  const zoom: ChartZoomMode = params.framing?.zoom === 'out' ? 'out' : 'auto';
+  const defaultBars =
+    typeof params.framing?.minBars === 'number' && Number.isFinite(params.framing.minBars)
+      ? Math.max(48, Math.min(2500, Math.round(params.framing.minBars)))
+      : zoom === 'out'
+        ? 360
+        : 130;
+
+  let startIdx = Math.max(0, candles.length - defaultBars);
+  const completedOrLiveLegs = analysis.waveLegs ?? [];
+  const lastTwoLegs = completedOrLiveLegs.slice(-2);
+  if (lastTwoLegs.length > 0) {
+    const earliestLegIdx = Math.max(0, lastTwoLegs[0].startIndex - 12);
+    if (earliestLegIdx < startIdx && latestIdx - earliestLegIdx <= 220) {
+      startIdx = earliestLegIdx;
+    }
+  }
+
+  const visibleBars = candles.slice(startIdx);
+  if (!visibleBars.length) return null;
+
+  let minPrice = Infinity;
+  let maxPrice = -Infinity;
+  for (const c of visibleBars) {
+    if (c.low < minPrice) minPrice = c.low;
+    if (c.high > maxPrice) maxPrice = c.high;
+  }
+  if (!Number.isFinite(minPrice) || !Number.isFinite(maxPrice) || maxPrice <= minPrice) {
+    return null;
+  }
+
+  const yPaddingRatio = zoom === 'out' ? 0.14 : 0.11;
+  const priceRange = maxPrice - minPrice;
+  const yPad = priceRange * yPaddingRatio;
+  const paddedMinPrice = minPrice - yPad;
+  const paddedMaxPrice = maxPrice + yPad;
+
+  const candidateBreaks = analysis.breaks.filter(
+    (brk) =>
+      !brk.isLowerTfOverlay &&
+      (brk.bodyConfirmed || brk.sweptLevel) &&
+      brk.breakIndex >= startIdx &&
+      brk.pivotIndex <= latestIdx &&
+      brk.pivotTime > 0 &&
+      brk.breakTime > 0
+  );
+  const confirmedInView = candidateBreaks.filter((b) => b.bodyConfirmed);
+  const latestBreakId =
+    (confirmedInView.length > 0
+      ? confirmedInView[confirmedInView.length - 1]
+      : candidateBreaks[candidateBreaks.length - 1]
+    )?.id ?? null;
+
+  const visibleBreaks: AnalysisBreakLine[] = candidateBreaks.map((brk) =>
+    toBreakLine(brk, symDef.id, latestBreakId !== null && brk.id === latestBreakId)
+  );
+
+  const visiblePivots: AnalysisPivotMarker[] = [];
+  for (const piv of analysis.pivots) {
+    if (piv.index < startIdx || piv.index > latestIdx || !piv.time) continue;
+    visiblePivots.push({
+      id: piv.id,
+      time: piv.time,
+      price: piv.price,
+      type: piv.type,
+      label: piv.label,
+      tier: piv.tier ?? 'major',
+      isProtected: piv.isProtected,
+      isOriginPivot: false,
+      isWaveExtreme: false,
+      colorHex: piv.type === 'high' ? '#F23645' : '#089981',
+    });
+  }
+
+  const impulseLeg =
+    completedOrLiveLegs.length >= 2
+      ? completedOrLiveLegs[completedOrLiveLegs.length - 2]
+      : (completedOrLiveLegs[0] ?? null);
+  const pullbackLeg =
+    completedOrLiveLegs.length >= 2 ? completedOrLiveLegs[completedOrLiveLegs.length - 1] : null;
+
+  const visibleWaveLegs: AnalysisWaveLegOverlay[] = [];
+  for (const leg of completedOrLiveLegs) {
+    if (leg.endIndex < startIdx || leg.startIndex > latestIdx) continue;
+    if (!leg.startTime || !leg.endTime) continue;
+    visibleWaveLegs.push({
+      id: leg.id,
+      startTime: leg.startTime,
+      endTime: leg.endTime,
+      startPrice: leg.startPrice,
+      endPrice: leg.endPrice,
+      direction: leg.direction,
+      power: Number(leg.power.toFixed(2)),
+      bars: leg.bars,
+      distancePct: Number(leg.distancePct.toFixed(2)),
+      isSignalImpulse: Boolean(impulseLeg && leg.id === impulseLeg.id),
+      isSignalPullback: Boolean(pullbackLeg && leg.id === pullbackLeg.id),
+      colorHex: leg.direction === 'bullish' ? '#047857' : '#DC2626',
+    });
+  }
+
+  const impulseCallout: AnalysisPowerCallout | null = impulseLeg
+    ? {
+        label: `IMP ${impulseLeg.power.toFixed(1)}`,
+        value: Number(impulseLeg.power.toFixed(2)),
+        startTime: impulseLeg.startTime,
+        endTime: impulseLeg.endTime,
+        startPrice: impulseLeg.startPrice,
+        endPrice: impulseLeg.endPrice,
+        bgHex: '#ECFDF5',
+        borderHex: '#059669',
+        textHex: '#065F46',
+      }
+    : null;
+  const pullbackCallout: AnalysisPowerCallout | null = pullbackLeg
+    ? {
+        label: `PB ${pullbackLeg.power.toFixed(1)}`,
+        value: Number(pullbackLeg.power.toFixed(2)),
+        startTime: pullbackLeg.startTime,
+        endTime: pullbackLeg.endTime,
+        startPrice: pullbackLeg.startPrice,
+        endPrice: pullbackLeg.endPrice,
+        bgHex: '#FFF7ED',
+        borderHex: '#EA580C',
+        textHex: '#9A3412',
+      }
+    : null;
+
+  const pal = getOteColors(
+    'BOS',
+    analysis.trend === 'bearish' ? 'bearish' : 'bullish'
+  );
+
+  return {
+    viewport: {
+      fromTime: visibleBars[0].time,
+      toTime: latest.time,
+      visibleBarCount: visibleBars.length,
+      totalAvailableBars: candles.length,
+      rightPadBars: zoom === 'out' ? 20 : 14,
+      zoom,
+      allAnchorsInFrame: true,
+      historyStatus: 'complete',
+      priorContextTruncated: false,
+      missingAnchors: [],
+      historyNotice: null,
+      minPrice,
+      maxPrice,
+      paddedMinPrice,
+      paddedMaxPrice,
+      yPaddingRatio,
+    },
+    liveCandle: {
+      time: latest.time,
+      open: latest.open,
+      high: latest.high,
+      low: latest.low,
+      close: latest.close,
+      isBullish: latest.close >= latest.open,
+      retracementPct: null,
+      touchLevel: null,
+      touchLevelCode: null,
+      touchType: null,
+    },
+    wave: null,
+    oteZone: null,
+    triggerBreak: visibleBreaks.find((b) => b.isTrigger) ?? null,
+    breaks: visibleBreaks,
+    trendlineBreak: impulseLeg
+      ? detectPullbackTrendlineBreak({
+          candles,
+          direction: impulseLeg.direction,
+          originIndex: impulseLeg.startIndex,
+          extremeIndex: impulseLeg.endIndex,
+          originPrice: impulseLeg.startPrice,
+          extremePrice: impulseLeg.endPrice,
+        })
+      : null,
+    pendingTargets: [
+      analysis.pendingMajorChoch,
+      analysis.pendingMinorChoch,
+      analysis.pendingMajorBos,
+      analysis.pendingMinorBos,
+    ]
+      .filter((t): t is NonNullable<typeof t> =>
+        Boolean(t && t.pivotTime > 0 && Number.isFinite(t.level))
+      )
+      .map((t): AnalysisPendingTarget => {
+        const validBosNum =
+          (t.kind === 'BOS' || t.kind === 'BOS m') &&
+          typeof t.bosNumber === 'number' &&
+          Number.isInteger(t.bosNumber) &&
+          t.bosNumber >= 1
+            ? t.bosNumber
+            : undefined;
+        const shortLabel =
+          t.kind === 'CHoCH M'
+            ? 'CH M'
+            : t.kind === 'CHoCH m'
+              ? 'CH m'
+              : validBosNum !== undefined
+                ? `${t.kind} ${validBosNum}`
+                : t.kind;
+        return {
+          kind: t.kind,
+          shortLabel,
+          badgeText: shortLabel,
+          ...(validBosNum !== undefined ? { bosNumber: validBosNum } : {}),
+          direction: t.direction,
+          level: t.level,
+          levelFormatted: formatPrice(t.level, symDef.id),
+          startTime: t.pivotTime,
+          pivotId: t.pivotId,
+          lineStyle: 'dashed',
+          colorHex: t.direction === 'bullish' ? '#059669' : '#DC2626',
+        };
+      }),
+    pivots: visiblePivots,
+    waveLegs: visibleWaveLegs,
+    powerComparison: null,
     powerCallouts: {
       impulse: impulseCallout,
       pullback: pullbackCallout,

@@ -237,14 +237,18 @@ private nonisolated struct ForwardAnalysisResponse: Decodable {
 }
 
 enum ForwardServerClient {
-    private static let session: URLSession = {
+    nonisolated private static let session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 20
+        config.timeoutIntervalForRequest = 15
         config.timeoutIntervalForResource = 30
-        config.waitsForConnectivity = true
+        config.waitsForConnectivity = false
         config.httpMaximumConnectionsPerHost = 6
         return URLSession(configuration: config)
     }()
+
+    nonisolated static func resetConnections() {
+        session.reset {}
+    }
 
     static func validateBaseURL(_ baseURL: String) throws {
         guard let components = URLComponents(string: baseURL),

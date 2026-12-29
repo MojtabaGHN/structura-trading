@@ -645,7 +645,9 @@ nonisolated final class BinanceWebSocketProvider: NSObject, @unchecked Sendable 
             return true
         }
         guard shouldConnect else { return }
-        connect()
+        session.reset { [weak self] in
+            self?.connect()
+        }
     }
 
     private func disconnect() {
@@ -871,7 +873,9 @@ nonisolated final class BinanceKlineWebSocket: NSObject, @unchecked Sendable {
             return true
         }
         guard shouldConnect else { return }
-        connect()
+        session.reset { [weak self] in
+            self?.connect()
+        }
     }
 
     private func disconnect() {
@@ -1091,6 +1095,7 @@ final class MarketDataService: ObservableObject {
     private let pathMonitor = NWPathMonitor()
     private let pathMonitorQueue = DispatchQueue(label: "market.network.monitor")
     private var lastPathSignature = ""
+    private var lastPathSatisfied: Bool?
     private var reconnectRetryTask: Task<Void, Never>?
 
     nonisolated private static let utcCalendar: Calendar = {
@@ -1130,19 +1135,23 @@ final class MarketDataService: ObservableObject {
     private func startNetworkMonitor() {
         pathMonitor.pathUpdateHandler = { [weak self] path in
             let interfaces = path.availableInterfaces.map { "\($0.name):\($0.type)" }.sorted().joined(separator: ",")
-            let signature = "\(path.status)|\(path.isExpensive)|\(path.isConstrained)|\(interfaces)"
+            let gateways = path.gateways.map { "\($0)" }.sorted().joined(separator: ",")
+            let usesOther = path.usesInterfaceType(.other)
+            let signature = "\(path.status)|\(path.isExpensive)|\(path.isConstrained)|\(usesOther)|\(interfaces)|\(gateways)"
             let satisfied = path.status == .satisfied
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let changed = self.lastPathSignature != signature
                 let hadPrevious = !self.lastPathSignature.isEmpty
+                let wasSatisfied = self.lastPathSatisfied
                 self.lastPathSignature = signature
+                self.lastPathSatisfied = satisfied
                 guard satisfied else {
                     self.reconnectRetryTask?.cancel()
                     self.reconnectRetryTask = nil
                     return
                 }
-                if changed && hadPrevious {
+                if (changed && hadPrevious) || (wasSatisfied == false) {
                     self.triggerNetworkReconnect()
                 }
                 self.ensureReconnectRetryLoop()
@@ -1151,11 +1160,31 @@ final class MarketDataService: ObservableObject {
         pathMonitor.start(queue: pathMonitorQueue)
     }
 
-    /// Immediately reconnects WebSockets and re-hydrates Watchlist quotes (e.g. after VPN connects).
+    /// Cancels any stalled in-flight quote hydrations so new requests start cleanly after VPN/interface changes.
+    private func cancelPendingHydrations(clearTTL: Bool) {
+        for task in hydrationBatchTasks.values {
+            task.cancel()
+        }
+        hydrationBatchTasks.removeAll()
+        hydratingSymbols.removeAll()
+        if clearTTL {
+            lastQuoteHydrationAt.removeAll()
+        }
+    }
+
+    /// Immediately resets pooled connections, reconnects WebSockets, notifies all tabs, and re-hydrates Watchlist quotes (e.g. after VPN connects).
     func triggerNetworkReconnect() {
+        refreshOnForegroundIfNeeded()
+        NotificationCenter.default.post(name: .marketNetworkDidReconnect, object: nil)
+    }
+
+    /// Resets pooled sockets, reconnects WebSockets, and refreshes active Watchlist quotes on foreground resume
+    /// without re-broadcasting `.marketNetworkDidReconnect`.
+    func refreshOnForegroundIfNeeded() {
+        AppNetwork.resetConnections(force: true)
+        cancelPendingHydrations(clearTTL: true)
         wsProvider.reconnectNow()
         auxWSProvider.reconnectNow()
-        NotificationCenter.default.post(name: .marketNetworkDidReconnect, object: nil)
         if isPollingActive && !subscribedSymbols.isEmpty {
             restartTickStream()
             hydrateQuotes(symbols: Array(subscribedSymbols))
@@ -1168,10 +1197,11 @@ final class MarketDataService: ObservableObject {
         reconnectRetryTask = Task { [weak self] in
             defer { Task { @MainActor [weak self] in self?.reconnectRetryTask = nil } }
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(6))
+                try? await Task.sleep(for: .seconds(4))
                 guard !Task.isCancelled, let self else { return }
                 guard self.isPollingActive, !self.subscribedSymbols.isEmpty else { continue }
                 if !self.connection.isWebSocketLive {
+                    AppNetwork.resetConnections()
                     self.wsProvider.reconnectNow()
                     self.hydrateQuotes(symbols: Array(self.subscribedSymbols))
                 }
@@ -1198,8 +1228,10 @@ final class MarketDataService: ObservableObject {
         guard isPollingActive != active else { return }
         isPollingActive = active
         if active {
+            cancelPendingHydrations(clearTTL: false)
             restartTickStream()
         } else {
+            cancelPendingHydrations(clearTTL: false)
             tickTask?.cancel()
             tickTask = nil
             wsTask?.cancel()

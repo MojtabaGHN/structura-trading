@@ -507,6 +507,14 @@ final class TradeStore: ObservableObject {
         return firstError ?? signalResetWarning
     }
 
+    func handleNetworkReconnect() {
+        ForwardServerClient.resetConnections()
+        if serverSyncError != nil {
+            inFlightRefreshTask?.cancel()
+            inFlightRefreshTask = nil
+        }
+    }
+
     func monitor() async {
         if (try? ForwardCredentials.read(for: ForwardServerAddress.cloud)) == nil {
             serverSyncError = ForwardCredentials.ConnectionError.missingToken.localizedDescription
@@ -514,7 +522,8 @@ final class TradeStore: ObservableObject {
         }
         while !Task.isCancelled {
             await refresh()
-            do { try await Task.sleep(for: .seconds(30)) }
+            let delaySeconds = serverSyncError == nil ? 30 : 5
+            do { try await Task.sleep(for: .seconds(delaySeconds)) }
             catch { return }
         }
     }

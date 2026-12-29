@@ -152,6 +152,17 @@ export const OteChartReviewBar: React.FC<OteChartReviewBarProps> = ({
               {currentHit.retracementPct.toFixed(0)}%
             </span>
           </span>
+          {currentHit.trendlineBreak && (
+            <span
+              title={currentHit.trendlineBreak.badgeTextFa}
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-sky-300 dark:border-sky-700 bg-sky-50 dark:bg-sky-950/60 text-sky-800 dark:text-sky-200 text-[10px] font-bold whitespace-nowrap"
+            >
+              <span>✓ خط روند</span>
+              <span dir="ltr" className="font-mono">
+                {currentHit.trendlineBreak.direction === 'bearish' ? '↘' : '↗'}
+              </span>
+            </span>
+          )}
           {currentHit.comparison && (
             <span
               title={`ایمپالس ${currentHit.comparison.impulsePower.toFixed(1)} در برابر اصلاح ${currentHit.comparison.pullbackPower.toFixed(1)} (${currentHit.comparison.powerRatio.toFixed(1)}×)`}

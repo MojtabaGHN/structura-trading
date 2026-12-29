@@ -399,17 +399,21 @@ enum LBankFuturesAPI {
     private static let category = "linear"
     private static let clientType = "API"
 
-    private static let session: URLSession = {
+    nonisolated private static let session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 15
         config.timeoutIntervalForResource = 25
-        config.waitsForConnectivity = true
+        config.waitsForConnectivity = false
         config.httpAdditionalHeaders = [
             "Accept": "application/json",
             "User-Agent": "StructuraTrading/1.0 iOS"
         ]
         return URLSession(configuration: config)
     }()
+
+    nonisolated static func resetConnections() {
+        session.reset {}
+    }
 
     private static var instrumentCache: [String: (fetchedAt: Date, spec: LBankInstrumentSpec)] = [:]
     private static let cacheLock = NSLock()

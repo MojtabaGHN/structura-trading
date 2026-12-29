@@ -10,6 +10,7 @@ import type {
 } from '../types/market.ts';
 import { formatPrice } from './marketStructure.ts';
 import {
+  type AnalysisTrendlineBreak,
   buildStableZoneId,
   METADATA_TIMESTAMP_UNIT,
   parseStableZoneId,
@@ -89,6 +90,7 @@ export interface FeedSignalItem {
   returnHunt?: boolean;
   originHunt?: OteScanHit['originHunt'];
   originSweepPrice?: number;
+  trendlineBreak?: AnalysisTrendlineBreak | null;
   strategy: SignalStrategyInfo;
   signalReason: SignalReasonInfo;
   direction: 'bullish' | 'bearish';
@@ -789,6 +791,7 @@ export class SignalFeedStore {
         returnHunt: hit.returnHunt,
         originHunt: hit.originHunt,
         ...(validOriginSweepPrice !== undefined ? { originSweepPrice: validOriginSweepPrice } : {}),
+        ...(hit.trendlineBreak ? { trendlineBreak: hit.trendlineBreak } : {}),
         strategy,
         signalReason,
         direction: hit.direction,

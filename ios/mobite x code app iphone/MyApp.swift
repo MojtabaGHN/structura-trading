@@ -33,15 +33,33 @@ enum AppMainCoders {
 /// across tabs instead of opening separate connection pools per service.
 /// WebSocket providers and ephemeral auth clients keep their own isolated sessions.
 nonisolated enum AppNetwork {
+    private static let lastResetLock = OSAllocatedUnfairLock(initialState: Date.distantPast)
+
     static let session: URLSession = {
         let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 25
-        config.timeoutIntervalForResource = 50
-        config.waitsForConnectivity = true
+        config.timeoutIntervalForRequest = 14
+        config.timeoutIntervalForResource = 100
+        config.waitsForConnectivity = false
         config.httpMaximumConnectionsPerHost = 8
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         return URLSession(configuration: config)
     }()
+
+    /// Tears down stale/half-open pooled sockets (e.g. after VPN toggles) so subsequent requests
+    /// immediately establish fresh connections on the active network interface.
+    static func resetConnections(force: Bool = false) {
+        let shouldReset = lastResetLock.withLock { last -> Bool in
+            let now = Date()
+            guard force || now.timeIntervalSince(last) >= 0.6 else { return false }
+            last = now
+            return true
+        }
+        guard shouldReset else { return }
+        session.reset {}
+        MarketHTTPSession.tickSession.reset {}
+        ForwardServerClient.resetConnections()
+        LBankFuturesAPI.resetConnections()
+    }
 }
 
 final class AppNotificationDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {

@@ -33,7 +33,7 @@ import { SYMBOL_CATALOG, SYMBOL_CATEGORIES, type SymbolCategory } from '../engin
 
 const ALL_TIMEFRAMES: TimeframeId[] = ['1d', '4h', '30m', '15m', '5m'];
 
-export type OteFilterMode = 'all' | 'top' | 'buy' | 'sell' | 'bos' | 'choch';
+export type OteFilterMode = 'all' | 'top' | 'trendline' | 'buy' | 'sell' | 'bos' | 'choch';
 
 interface OteScannerViewProps {
   config: TelegramScannerConfig;
@@ -363,6 +363,7 @@ export const OteScannerView: React.FC<OteScannerViewProps> = ({
         if (filterMode === 'sell' && hit.direction !== 'bearish') return false;
         if (filterMode === 'bos' && hit.kind !== 'BOS') return false;
         if (filterMode === 'choch' && hit.kind !== 'CHoCH') return false;
+        if (filterMode === 'trendline' && !hit.trendlineBreak) return false;
         if (filterTf !== 'all' && hit.timeframe !== filterTf) return false;
         if (filterCategory !== 'all' && hit.category !== filterCategory) return false;
         if (q) {
@@ -400,6 +401,7 @@ export const OteScannerView: React.FC<OteScannerViewProps> = ({
   );
   const unseenCount = Math.max(0, hits.length - seenCount);
 
+  const trendlineCount = useMemo(() => hits.filter((h) => Boolean(h.trendlineBreak)).length, [hits]);
   const buyCount = useMemo(() => hits.filter((h) => h.direction === 'bullish').length, [hits]);
   const sellCount = useMemo(() => hits.filter((h) => h.direction === 'bearish').length, [hits]);
 
@@ -779,6 +781,7 @@ export const OteScannerView: React.FC<OteScannerViewProps> = ({
               [
                 { id: 'all', label: `همه (${hits.length})` },
                 { id: 'top', label: `رتبه A+ و A (${topGradeCount})` },
+                { id: 'trendline', label: `✓ خط روند (${trendlineCount})` },
                 { id: 'buy', label: `خرید ↗ (${buyCount})` },
                 { id: 'sell', label: `فروش ↘ (${sellCount})` },
                 { id: 'bos', label: 'OTE BOS' },
@@ -976,6 +979,17 @@ export const OteScannerView: React.FC<OteScannerViewProps> = ({
 
                           <div className="flex items-center gap-1.5 flex-wrap">
                             <OriginHuntBadge hit={hit} />
+                            {hit.trendlineBreak && (
+                              <span
+                                title={hit.trendlineBreak.badgeTextFa}
+                                className="mt-1 inline-flex items-center gap-0.5 text-[9.5px] font-bold px-1.5 py-0.5 rounded-full border border-sky-300 dark:border-sky-700 bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300"
+                              >
+                                <span>✓ خط روند</span>
+                                <span dir="ltr" className="font-mono">
+                                  {hit.trendlineBreak.direction === 'bearish' ? '↘' : '↗'}
+                                </span>
+                              </span>
+                            )}
                             {hit.confluence && onJumpToPair && (
                               <button
                                 type="button"

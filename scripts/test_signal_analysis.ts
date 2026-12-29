@@ -12,12 +12,14 @@ import {
   buildChartAnalysisGeometry,
   buildStableZoneId,
   buildWitnessPairAnalysis,
+  computeSmartSnapshotWindow,
+  detectPullbackTrendlineBreak,
   findTriggerBreak,
   matchOteZoneStrictly,
   parseStableZoneId,
   TIMESTAMP_UNIT,
 } from '../src/engine/signalAnalysis.ts';
-import { renderOteChartPng } from '../src/engine/chartSnapshot.ts';
+import { renderOteChartPng, renderOteChartSnapshot } from '../src/engine/chartSnapshot.ts';
 
 function makeSyntheticCandles(count: number, startSec = 1_750_000_000, stepSec = 900): Candle[] {
   const out: Candle[] = [];
@@ -562,6 +564,268 @@ function runTests() {
     assert.equal(snapshotCopy.liveCandle.close, 1.3);
     assert.equal(snapshotCopy.oteZone.fib618, 1.382);
     assert.equal(snapshotCopy.wave.origin.price, 1.0);
+  });
+
+  // 6. Tight signal-focused auto-framing on compact signals (never squeezes wave into right 15%)
+  test('computeSmartSnapshotWindow frames compact waves tightly instead of dragging 180+ old bars left', () => {
+    const longHistory: Candle[] = [];
+    const baseSec = 1796500000;
+    for (let i = 0; i < 420; i++) {
+      const p = 10 + Math.sin(i / 18) * 0.4;
+      longHistory.push({
+        time: baseSec + i * 300,
+        open: p,
+        high: p + 0.08,
+        low: p - 0.08,
+        close: p + 0.02,
+        volume: 1000,
+      });
+    }
+    const originIdx = 382;
+    const extremeIdx = 402;
+    const breakPivotIdx = 388;
+    const breakConfirmIdx = 398;
+    const zone: OteZone = {
+      id: 'ote-tight-1',
+      breakId: 'brk-tight-1',
+      kind: 'CHoCH',
+      scope: 'major',
+      label: 'OTE CH M',
+      direction: 'bullish',
+      startIndex: originIdx,
+      endIndex: extremeIdx,
+      startTime: longHistory[originIdx].time,
+      endTime: longHistory[extremeIdx].time,
+      startPrice: 9.6,
+      endPrice: 10.6,
+      fib618: 9.982,
+      fib786: 9.814,
+    };
+    const triggerBreak: StructureBreak = {
+      id: 'brk-tight-1',
+      type: 'CHoCH M',
+      direction: 'bullish',
+      level: 10.1,
+      pivotIndex: breakPivotIdx,
+      pivotTime: longHistory[breakPivotIdx].time,
+      breakIndex: breakConfirmIdx,
+      breakTime: longHistory[breakConfirmIdx].time,
+      pivotId: 'p-brk',
+      breakClose: 10.2,
+      breakWick: 10.25,
+      bodyConfirmed: true,
+      note: 'CHoCH M',
+    };
+    const analysis: StructureAnalysisResult = {
+      candles: longHistory,
+      pivots: [
+        {
+          id: 'old-major-1',
+          index: 120,
+          time: longHistory[120].time,
+          price: 9.5,
+          type: 'low',
+          label: 'LL',
+          regime: 'bearish',
+          tier: 'major',
+          isProtected: false,
+          displacementPct: 3,
+          displacementAtr: 3,
+        },
+        {
+          id: 'recent-major-2',
+          index: 368,
+          time: longHistory[368].time,
+          price: 9.4,
+          type: 'low',
+          label: 'HL',
+          regime: 'bullish',
+          tier: 'major',
+          isProtected: true,
+          displacementPct: 3,
+          displacementAtr: 3,
+        },
+      ],
+      breaks: [triggerBreak],
+      cycles: [],
+      oteZones: [zone],
+      waveLegs: [],
+      trend: 'bullish',
+      wavePhase: 'OTE',
+      protectedHigh: null,
+      protectedLow: null,
+      pendingMajorChoch: null,
+      pendingMinorChoch: null,
+      pendingMajorBos: null,
+      pendingMinorBos: null,
+      lastBreak: triggerBreak,
+      filteredNoiseCount: 0,
+      atrCurrent: 0.12,
+    };
+    const win = computeSmartSnapshotWindow(longHistory, analysis, zone, triggerBreak, { zoom: 'auto' });
+    assert.equal(win.allAnchorsInFrame, true);
+    assert.ok(win.startIdx < originIdx, 'Must include origin pivot with left breathing room');
+    assert.ok(
+      win.visibleBarCount <= 85,
+      `Compact signal auto-frame should be <= 85 bars (got ${win.visibleBarCount})`
+    );
+  });
+
+  // 7. Automatic Pullback Trendline Break detection (bullish + bearish + anti-false-positive + PNG)
+  test('detectPullbackTrendlineBreak detects clean bullish/bearish pullback trendlines and rejects noisy flat lines', () => {
+    const startSec = 1796600000;
+    const mkBar = (i: number, open: number, high: number, low: number, close: number): Candle => ({
+      time: startSec + i * 300,
+      open,
+      high,
+      low,
+      close,
+      volume: 1500,
+    });
+
+    const bullBars: Candle[] = [
+      mkBar(0, 102, 103, 100, 101),
+      mkBar(1, 101, 102, 99.8, 100.5),
+      mkBar(2, 100.2, 102, 100, 101.8), // origin (100)
+      mkBar(3, 102, 106, 101.5, 105.5),
+      mkBar(4, 105.5, 110, 105, 109.5),
+      mkBar(5, 109.5, 114, 109, 113.5),
+      mkBar(6, 113.5, 117, 113, 116.5),
+      mkBar(7, 116.5, 119.5, 116, 119),
+      mkBar(8, 119, 120.0, 118, 118.4), // extreme (120.0)
+      mkBar(9, 118.4, 118.8, 115, 115.6),
+      mkBar(10, 115.6, 116.2, 113.5, 114.2),
+      mkBar(11, 114.2, 115.0, 112.5, 113.5),
+      mkBar(12, 113.5, 114.0, 111.5, 112.0), // exact touch peak
+      mkBar(13, 112.0, 112.2, 109.5, 110.2),
+      mkBar(14, 110.2, 110.5, 108.0, 108.8),
+      mkBar(15, 108.8, 109.4, 106.8, 107.6), // exact touch peak
+      mkBar(16, 107.6, 108.0, 105.5, 106.2),
+      mkBar(17, 106.2, 106.6, 105.0, 105.8),
+      mkBar(18, 105.8, 108.5, 105.5, 108.2), // breakout close
+      mkBar(19, 108.2, 110.0, 107.8, 109.5),
+    ];
+
+    const tlBull = detectPullbackTrendlineBreak({
+      candles: bullBars,
+      direction: 'bullish',
+      originIndex: 2,
+      extremeIndex: 8,
+      originPrice: 100,
+      extremePrice: 120,
+    });
+    assert.ok(tlBull, 'Must detect clean bullish descending pullback trendline break');
+    assert.equal(tlBull.direction, 'bullish');
+    assert.equal(tlBull.label, 'TL ↗');
+    assert.ok(tlBull.touches >= 2, `Expected >= 2 touches, got ${tlBull.touches}`);
+    assert.ok(tlBull.startPrice > tlBull.touchPrice, 'Bullish pullback trendline slopes downward');
+    assert.equal(tlBull.breakTime, bullBars[18].time);
+    assert.equal(tlBull.bodyConfirmed, true);
+
+    const bearBars = bullBars.map((b) => ({
+      time: b.time,
+      open: Number((220 - b.open).toFixed(2)),
+      high: Number((220 - b.low).toFixed(2)),
+      low: Number((220 - b.high).toFixed(2)),
+      close: Number((220 - b.close).toFixed(2)),
+      volume: b.volume,
+    }));
+    const tlBear = detectPullbackTrendlineBreak({
+      candles: bearBars,
+      direction: 'bearish',
+      originIndex: 2,
+      extremeIndex: 8,
+      originPrice: 120,
+      extremePrice: 100,
+    });
+    assert.ok(tlBear, 'Must detect clean bearish ascending pullback trendline break');
+    assert.equal(tlBear.direction, 'bearish');
+    assert.equal(tlBear.label, 'TL ↘');
+    assert.ok(tlBear.startPrice < tlBear.touchPrice, 'Bearish pullback trendline slopes upward');
+    assert.equal(tlBear.breakTime, bearBars[18].time);
+
+    const flatBars: Candle[] = Array.from({ length: 16 }, (_, i) =>
+      mkBar(i, 100, 100.3, 99.7, 100 + (i % 2 === 0 ? 0.1 : -0.1))
+    );
+    const tlFlat = detectPullbackTrendlineBreak({
+      candles: flatBars,
+      direction: 'bullish',
+      originIndex: 0,
+      extremeIndex: 4,
+      originPrice: 99.5,
+      extremePrice: 100.5,
+    });
+    assert.equal(tlFlat, null, 'Must return null for flat/choppy bars with no diagonal break');
+
+    const symDef = SYMBOL_MAP.XRPUSDT;
+    const zone: OteZone = {
+      id: 'ote-tl-1',
+      breakId: 'brk-tl-1',
+      kind: 'CHoCH',
+      scope: 'major',
+      label: 'OTE CH M',
+      direction: 'bullish',
+      startIndex: 2,
+      endIndex: 8,
+      startTime: bullBars[2].time,
+      endTime: bullBars[8].time,
+      startPrice: 100,
+      endPrice: 120,
+      fib618: 107.64,
+      fib786: 104.28,
+    };
+    const brk: StructureBreak = {
+      id: 'brk-tl-1',
+      type: 'CHoCH M',
+      direction: 'bullish',
+      level: 112,
+      pivotIndex: 0,
+      pivotTime: bullBars[0].time,
+      breakIndex: 5,
+      breakTime: bullBars[5].time,
+      pivotId: 'p0',
+      breakClose: 113.5,
+      breakWick: 114,
+      bodyConfirmed: true,
+      note: 'CHoCH M',
+    };
+    const analysis: StructureAnalysisResult = {
+      candles: bullBars,
+      pivots: [],
+      breaks: [brk],
+      cycles: [],
+      oteZones: [zone],
+      waveLegs: [],
+      trend: 'bullish',
+      wavePhase: 'OTE',
+      protectedHigh: null,
+      protectedLow: null,
+      pendingMajorChoch: null,
+      pendingMinorChoch: null,
+      pendingMajorBos: null,
+      pendingMinorBos: null,
+      lastBreak: brk,
+      filteredNoiseCount: 0,
+      atrCurrent: 2.0,
+    };
+    const geom = buildChartAnalysisGeometry({
+      candles: bullBars,
+      analysis,
+      zone,
+      symDef,
+      timeframe: '5m',
+    });
+    assert.ok(geom?.trendlineBreak, 'buildChartAnalysisGeometry must attach trendlineBreak');
+    const pngRes = renderOteChartSnapshot({
+      candles: bullBars,
+      analysis,
+      zone,
+      symDef,
+      timeframe: '5m',
+      touchLevel: 2,
+      retracementPct: 70.0,
+    });
+    assert.equal(pngRes.png.subarray(0, 4).toString('hex'), '89504e47');
   });
 
   console.log(`\nAll ${passed} signal analysis tests passed!`);

@@ -32,7 +32,7 @@ export function OriginHuntBadge({ hit }: { hit: WitnessInput }) {
           title={`تعداد گواه‌های هم‌سو: ${summary.alignedCount} از ${summary.totalCount}`}
           className={`inline-flex items-center px-1.5 py-0.5 rounded-full border font-mono text-[9px] font-bold tabular-nums ${scoreTone}`}
         >
-          {summary.alignedCount}/{summary.totalCount}
+          تأییدیه {summary.alignedCount}/{summary.totalCount}
         </span>
       )}
 
@@ -59,7 +59,7 @@ export function OriginHuntBadge({ hit }: { hit: WitnessInput }) {
           title={marketTitle ?? `همسویی شاخص‌های بازار: ${summary.leadersAligned} از ${summary.leadersTotal}`}
           className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full border border-teal-300/80 dark:border-teal-700/80 bg-teal-50/80 dark:bg-teal-950/40 text-teal-700 dark:text-teal-300 whitespace-nowrap"
         >
-          <span>بازار</span>
+          <span>شاخص بازار</span>
           <span dir="ltr" className="font-mono font-bold tabular-nums">
             {summary.leadersAligned}/{summary.leadersTotal}
           </span>

@@ -22,6 +22,8 @@ import {
 import { renderOteChartPng, renderOteChartSnapshot } from './src/engine/chartSnapshot.ts';
 import {
   buildChartAnalysisGeometry,
+  buildSymbolStructureGeometry,
+  detectPullbackTrendlineBreak,
   buildWitnessPairAnalysis,
   computeSmartSnapshotWindow,
   findTriggerBreak,
@@ -3158,6 +3160,7 @@ function formatSingleHitTelegramHtml(hit: OteScanHit): string {
     ...(compLine ? [compLine] : []),
     ...(confluenceLine ? [confluenceLine] : []),
     ...(marketLine ? [marketLine] : []),
+    ...(hit.trendlineBreak ? [`📐 <b>گواه شکست خط روند اصلاحی:</b> <code>${escapeHtml(hit.trendlineBreak.label)}</code> (${hit.trendlineBreak.touches} برخورد)`] : []),
     `<b>قیمت فعلی:</b> <code>${escapeHtml(priceStr)}</code>`,
     levelsLine,
     `<b>عمق اصلاح فیبوناچی:</b> <code>${hit.retracementPct.toFixed(1)}%</code>`,
@@ -3515,6 +3518,14 @@ async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
               const dedupeKey = `${symDef.id}:${tf}:${zone.scope}:${zone.kind}:${zone.direction}:${zone.startTime}:${zone.endTime}`;
               const prevNotifiedLevel = notifiedOteLevelMap.get(visitNotificationKey(dedupeKey, zone.returnTime)) ?? 0;
 
+              const hitTrendlineBreak = detectPullbackTrendlineBreak({
+                candles,
+                direction: zone.direction,
+                originIndex: zone.startIndex,
+                extremeIndex: zone.endIndex,
+                originPrice: zone.startPrice,
+                extremePrice: zone.endPrice,
+              });
               const hit: OteScanHit = {
                 id: buildCanonicalSignalId(
                   symDef.id,
@@ -3565,6 +3576,7 @@ async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
                 detectedAt: entryTimeMs,
                 notifiedTelegram: prevNotifiedLevel >= liveLevel,
                 comparison: zone.comparison,
+                ...(hitTrendlineBreak ? { trendlineBreak: hitTrendlineBreak } : {}),
               };
 
               foundContexts.push({
@@ -5532,6 +5544,123 @@ app.get(
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to build signal analysis';
+      res.status(500).json({ ok: false, error: msg });
+    }
+  }
+);
+
+// GET /api/v1/chart/structure (plus /api/chart/structure & /chart/structure aliases)
+// Returns live market structure geometry (BOS/CHoCH breaks, pivots, Protected levels, Wave Power)
+// for ANY symbol+timeframe, even when an OTE signal just expired or no OTE is currently active.
+const chartStructureCache = new Map<string, { at: number; payload: Record<string, unknown> }>();
+const CHART_STRUCTURE_CACHE_TTL_MS = 18_000;
+
+app.get(
+  ['/api/v1/chart/structure', '/api/chart/structure', '/chart/structure'],
+  async (req, res) => {
+    try {
+      const rawSymbol = String(req.query.symbol ?? '').trim();
+      const normSymbol = normalizeSymbolId(rawSymbol);
+      const symDef = SYMBOL_MAP[normSymbol] ?? SYMBOL_MAP[rawSymbol.toUpperCase()] ?? null;
+      if (!symDef) {
+        res.status(404).json({ ok: false, error: 'Symbol not found.' });
+        return;
+      }
+
+      const rawInterval = String(req.query.interval ?? req.query.timeframe ?? '15m').trim() as TimeframeId;
+      const tf: TimeframeId = ALL_SCAN_TIMEFRAMES.includes(rawInterval) ? rawInterval : '15m';
+      const includeZone =
+        req.query.includeZone !== '0' &&
+        req.query.includeZone !== 'false' &&
+        req.query.expiredSignal !== '1';
+
+      const parsedFraming = parseChartQueryParams(req.query as Record<string, unknown>);
+      if (!parsedFraming.ok) {
+        res.status(400).json({ ok: false, error: parsedFraming.error });
+        return;
+      }
+      const framingOpts: ChartFramingOptions | undefined =
+        parsedFraming.zoom !== 'auto' || parsedFraming.bars !== undefined
+          ? { zoom: parsedFraming.zoom, minBars: parsedFraming.bars }
+          : undefined;
+
+      const cacheKey = `${symDef.id}|${tf}|${includeZone ? 1 : 0}|${parsedFraming.zoom}|${parsedFraming.bars ?? 'auto'}`;
+      const now = Date.now();
+      const cached = chartStructureCache.get(cacheKey);
+      if (cached && now - cached.at < CHART_STRUCTURE_CACHE_TTL_MS) {
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+        res.json(cached.payload);
+        return;
+      }
+
+      const candles = await fetchScannerCandles(symDef, tf);
+      if (candles.length < 40) {
+        res.status(422).json({ ok: false, error: 'Insufficient historical candle data.' });
+        return;
+      }
+
+      const analysis = analyzeMarketStructure(candles, tf, telegramState.sensitivity);
+      let selectedZone = null;
+      if (includeZone) {
+        const { activeOtes, pendingOtes, witnessZones } = evaluateWitnessOte(candles, analysis);
+        const target = activeOtes[0] ?? pendingOtes[0] ?? null;
+        if (target) {
+          selectedZone =
+            witnessZones.find(
+              (z) =>
+                z.direction === target.direction &&
+                z.startIndex === target.startIndex &&
+                z.endIndex === target.endIndex &&
+                z.kind === target.kind &&
+                z.scope === target.scope
+            ) ??
+            witnessZones.find(
+              (z) =>
+                z.direction === target.direction &&
+                z.startIndex === target.startIndex &&
+                z.endIndex === target.endIndex
+            ) ??
+            null;
+        }
+      }
+
+      const geometry = buildSymbolStructureGeometry({
+        candles,
+        analysis,
+        symDef,
+        timeframe: tf,
+        zone: selectedZone,
+        includeZone,
+        framing: framingOpts,
+      });
+
+      if (!geometry) {
+        res.status(422).json({ ok: false, error: 'Could not build structure geometry.' });
+        return;
+      }
+
+      const payload = {
+        ok: true,
+        schemaVersion: SIGNAL_ANALYSIS_SCHEMA_VERSION,
+        timestampUnit: TIMESTAMP_UNIT,
+        symbol: symDef.id,
+        timeframe: tf,
+        trend: analysis.trend,
+        includeZone: Boolean(includeZone && geometry.oteZone),
+        analyzedAtMs: Date.now(),
+        geometry,
+      };
+
+      if (chartStructureCache.size > 160) {
+        const firstKey = chartStructureCache.keys().next().value;
+        if (firstKey) chartStructureCache.delete(firstKey);
+      }
+      chartStructureCache.set(cacheKey, { at: now, payload });
+
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+      res.json(payload);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to build chart structure';
       res.status(500).json({ ok: false, error: msg });
     }
   }

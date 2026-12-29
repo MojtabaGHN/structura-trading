@@ -54,6 +54,7 @@ import {
 } from '../engine/chartDrawings';
 import { DrawingToolbar } from './DrawingToolbar';
 import { CHOCH_TF_LABELS, formatPrice } from '../engine/marketStructure';
+import { AnalysisTrendlineBreak, detectPullbackTrendlineBreak } from '../engine/signalAnalysis';
 import { getSymbolInfo } from '../engine/symbolCatalog';
 
 interface CandlestickChartProps {
@@ -149,44 +150,39 @@ function computeSmartVisibleRange(analysis: StructureAnalysisResult): {
     };
   }
 
-  // 2. Step back 2 prior structural legs before `causeIdx` (for full context before the signal)
+  // 2. Keep tight context (1 prior structural leg within budget) so signal candles stay large and clear
+  const signalSpan = Math.max(12, lastIdx - causeIdx);
+  const autoContextBudget = Math.max(22, Math.min(140, Math.round(signalSpan * 0.45)));
+  const maxWindowFromCause = signalSpan + autoContextBudget;
+
   const majorPivotsBefore = analysis.pivots.filter(
     (p) => (p.tier ?? 'major') === 'major' && p.index < causeIdx! - 1
   );
   const allPivotsBefore = analysis.pivots.filter((p) => p.index < causeIdx! - 1);
 
-  const pickTwoLegsBack = (pivs: typeof analysis.pivots): number | null => {
-    if (pivs.length >= 2) return pivs[pivs.length - 2].index;
-    if (pivs.length === 1) return pivs[0].index;
-    return null;
-  };
-
-  let contextIdx = pickTwoLegsBack(majorPivotsBefore);
-
-  // If 2 major legs back stretches too far (> 320 bars), prefer 2 all-tier pivots or 1 major leg
-  // so candles stay crisp and readable while still showing the full cause + prior swing structure.
-  if (contextIdx === null || lastIdx - contextIdx > 320) {
-    const allTwoBack = pickTwoLegsBack(allPivotsBefore);
-    const oneMajorBack =
-      majorPivotsBefore.length >= 1
-        ? majorPivotsBefore[majorPivotsBefore.length - 1].index
+  const oneMajorBack =
+    majorPivotsBefore.length >= 1 ? majorPivotsBefore[majorPivotsBefore.length - 1].index : null;
+  const twoAllBack =
+    allPivotsBefore.length >= 2
+      ? allPivotsBefore[allPivotsBefore.length - 2].index
+      : allPivotsBefore.length === 1
+        ? allPivotsBefore[0].index
         : null;
 
-    if (allTwoBack !== null && lastIdx - allTwoBack <= 320) {
-      contextIdx = allTwoBack;
-    } else if (oneMajorBack !== null && lastIdx - oneMajorBack <= 340) {
-      contextIdx = oneMajorBack;
-    } else {
-      // At minimum, always frame causeIdx itself + ~35% extra history to the left
-      const causeSpan = Math.max(25, lastIdx - causeIdx);
-      contextIdx = Math.max(0, causeIdx - Math.min(60, Math.round(causeSpan * 0.35)));
-    }
+  let contextIdx: number | null = null;
+  if (oneMajorBack !== null && lastIdx - oneMajorBack <= maxWindowFromCause) {
+    contextIdx = oneMajorBack;
+  } else if (twoAllBack !== null && lastIdx - twoAllBack <= maxWindowFromCause) {
+    contextIdx = twoAllBack;
+  }
+  if (contextIdx === null) {
+    contextIdx = Math.max(0, causeIdx - Math.min(48, Math.max(10, Math.round(signalSpan * 0.30))));
   }
 
   // 3. Add crisp left & right breathing space and enforce readable min/max zoom bounds
   const rawSpan = Math.max(12, lastIdx - contextIdx);
-  const minReadableSpan = 65;
-  const maxReadableSpan = Math.max(360, Math.min(520, lastIdx - causeIdx + 36));
+  const minReadableSpan = 48;
+  const maxReadableSpan = Math.max(180, Math.min(420, lastIdx - causeIdx + 36));
   const clampedSpan = Math.max(minReadableSpan, Math.min(maxReadableSpan, rawSpan));
 
   const leftPad = Math.max(6, Math.min(22, Math.round(clampedSpan * 0.08)));
@@ -287,6 +283,52 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   const overlayPivotsRef = useRef<ProjectedPivotOverlay[]>(overlayPivots);
   const waveLegsRef = useRef<WaveLegPower[]>(analysis.waveLegs);
   const oteZonesRef = useRef<OteZone[]>(analysis.oteZones);
+  const activeTrendlineBreak = React.useMemo<AnalysisTrendlineBreak | null>(() => {
+    if (candles.length < 12) return null;
+    const latest = candles[candles.length - 1];
+    const zones = analysis.oteZones;
+    const targetZone =
+      zones.find((z) => {
+        const lo = Math.min(z.fib618, z.fib786);
+        const hi = Math.max(z.fib618, z.fib786);
+        return latest.low <= hi && latest.high >= lo;
+      }) ?? zones[0];
+    if (targetZone) {
+      return detectPullbackTrendlineBreak({
+        candles,
+        direction: targetZone.direction,
+        originIndex: targetZone.startIndex,
+        extremeIndex: targetZone.endIndex,
+        originPrice: targetZone.startPrice,
+        extremePrice: targetZone.endPrice,
+      });
+    }
+    const confirmed = analysis.breaks.filter((b) => b.bodyConfirmed && !b.isLowerTfOverlay);
+    const lastBrk = confirmed.length > 0 ? confirmed[confirmed.length - 1] : null;
+    if (!lastBrk) return null;
+    const isBull = lastBrk.direction === 'bullish';
+    const startIdx = Math.max(0, lastBrk.pivotIndex - 12);
+    let bestExtIdx = lastBrk.breakIndex;
+    let bestExtPrice = isBull ? candles[bestExtIdx].high : candles[bestExtIdx].low;
+    for (let i = lastBrk.breakIndex; i < candles.length - 3; i++) {
+      if (isBull && candles[i].high > bestExtPrice) {
+        bestExtPrice = candles[i].high;
+        bestExtIdx = i;
+      } else if (!isBull && candles[i].low < bestExtPrice) {
+        bestExtPrice = candles[i].low;
+        bestExtIdx = i;
+      }
+    }
+    return detectPullbackTrendlineBreak({
+      candles,
+      direction: lastBrk.direction,
+      originIndex: startIdx,
+      extremeIndex: bestExtIdx,
+      originPrice: isBull ? candles[startIdx].low : candles[startIdx].high,
+      extremePrice: bestExtPrice,
+    });
+  }, [candles, analysis.oteZones, analysis.breaks]);
+  const trendlineBreakRef = useRef<AnalysisTrendlineBreak | null>(activeTrendlineBreak);
   const lastCandleIdxRef = useRef<number>(candles.length - 1);
   const showBreaksRef = useRef<boolean>(overlays.breaks);
   const showSwingsRef = useRef<boolean>(overlays.swings);
@@ -323,6 +365,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   overlayPivotsRef.current = overlayPivots;
   waveLegsRef.current = analysis.waveLegs;
   oteZonesRef.current = analysis.oteZones;
+  trendlineBreakRef.current = activeTrendlineBreak;
   lastCandleIdxRef.current = candles.length - 1;
   showBreaksRef.current = overlays.breaks;
   showSwingsRef.current = overlays.swings;
@@ -412,7 +455,8 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       chart.timeScale(),
       series,
       darkModeRef.current,
-      timeframeRef.current === '4h' || timeframeRef.current === '1d'
+      timeframeRef.current === '4h' || timeframeRef.current === '1d',
+      trendlineBreakRef.current
     );
 
     renderDrawingsOverlay(
@@ -1574,6 +1618,17 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
                 ? 'Bearish'
                 : 'Transition'}
           </span>
+          {activeTrendlineBreak && (
+            <span
+              title={activeTrendlineBreak.badgeTextFa}
+              className="hidden sm:inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-sky-100 dark:bg-sky-950/60 border border-sky-300/80 dark:border-sky-700/80 text-sky-800 dark:text-sky-200 text-[10px] font-semibold whitespace-nowrap shrink-0"
+            >
+              <span>✓ خط روند</span>
+              <span dir="ltr" className="font-mono font-bold">
+                {activeTrendlineBreak.direction === 'bearish' ? '↘' : '↗'}
+              </span>
+            </span>
+          )}
         </div>
 
         {/* Right: Chart Viewport, Refresh & Focus Mode Controls */}

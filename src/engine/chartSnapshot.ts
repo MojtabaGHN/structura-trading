@@ -12,6 +12,7 @@ import type {
 import { formatPrice, TIMEFRAME_LABELS } from './marketStructure.ts';
 import {
   computeSmartSnapshotWindow,
+  detectPullbackTrendlineBreak,
   findTriggerBreak,
   getOteColors,
   type ChartZoomMode,
@@ -702,6 +703,54 @@ export function renderOteChartSnapshot(opts: ChartSnapshotOptions): ChartSnapsho
     arrowSvg(pillX + 12, pillY + 11, isBull, pal.text),
     `<text x="${(pillX + 22 + (pillW - 22) / 2).toFixed(1)}" y="${(pillY + 15).toFixed(1)}" text-anchor="middle" font-family="${SANS_FONT}" font-size="11.5" font-weight="700" fill="${pal.text}">${esc(zoneDisplayLabel)}</text>`
   );
+
+  // 8b. Auto-detected Pullback Trendline Break ("شکست خط روند اصلاحی")
+  const tlBreak = detectPullbackTrendlineBreak({
+    candles,
+    direction: zone.direction,
+    originIndex: zone.startIndex,
+    extremeIndex: zone.endIndex,
+    originPrice: zone.startPrice,
+    extremePrice: zone.endPrice,
+  });
+  if (tlBreak) {
+    const timeToX = (ts: number): number | null => {
+      let best = -1;
+      let diff = Infinity;
+      for (let i = startIdx; i <= latestIdx; i++) {
+        const d = Math.abs(candles[i].time - ts);
+        if (d < diff) { diff = d; best = i; }
+      }
+      return best >= 0 ? idxToX(best) : null;
+    };
+    const sx = timeToX(tlBreak.startTime);
+    const tx = timeToX(tlBreak.touchTime);
+    const bx = timeToX(tlBreak.breakTime);
+    const ex = timeToX(tlBreak.endTime);
+    const sy = priceToY(tlBreak.startPrice);
+    const ty = priceToY(tlBreak.touchPrice);
+    const by = priceToY(tlBreak.breakPrice);
+    const ey = priceToY(tlBreak.endPrice);
+    if (sx != null && bx != null && ex != null) {
+      svg.push(
+        `<line x1="${sx.toFixed(1)}" y1="${sy.toFixed(1)}" x2="${bx.toFixed(1)}" y2="${by.toFixed(1)}" stroke="${tlBreak.colorHex}" stroke-width="2.2"/>`,
+        ex > bx ? `<line x1="${bx.toFixed(1)}" y1="${by.toFixed(1)}" x2="${ex.toFixed(1)}" y2="${ey.toFixed(1)}" stroke="${tlBreak.colorHex}" stroke-width="1.6" stroke-dasharray="4 3" stroke-opacity="0.75"/>` : '',
+        `<circle cx="${sx.toFixed(1)}" cy="${sy.toFixed(1)}" r="3.4" fill="#FFFFFF" stroke="${tlBreak.colorHex}" stroke-width="1.8"/>`,
+        tx != null ? `<circle cx="${tx.toFixed(1)}" cy="${ty.toFixed(1)}" r="3.4" fill="#FFFFFF" stroke="${tlBreak.colorHex}" stroke-width="1.8"/>` : '',
+        `<circle cx="${bx.toFixed(1)}" cy="${by.toFixed(1)}" r="7.0" fill="${tlBreak.colorHex}" fill-opacity="0.18"/>`,
+        `<circle cx="${bx.toFixed(1)}" cy="${by.toFixed(1)}" r="4.0" fill="${tlBreak.colorHex}" stroke="#FFFFFF" stroke-width="1.6"/>`
+      );
+      const tlLbl = tlBreak.label;
+      const bw = Math.max(46, tlLbl.length * 7.2 + 12);
+      const bh = 18;
+      const lblX = Math.max(plotX + 4, Math.min(plotX + plotW - bw - 4, bx - bw / 2));
+      const lblY = isBull ? Math.max(plotY + 4, by - bh - 8) : Math.min(plotY + plotH - bh - 4, by + 8);
+      svg.push(
+        `<rect x="${lblX.toFixed(1)}" y="${lblY.toFixed(1)}" width="${bw}" height="${bh}" rx="4" fill="#E0F2FE" stroke="${tlBreak.colorHex}" stroke-width="1.1"/>`,
+        `<text x="${(lblX + bw / 2).toFixed(1)}" y="${(lblY + 12.6).toFixed(1)}" text-anchor="middle" font-family="${SANS_FONT}" font-size="10.2" font-weight="700" fill="#0369A1">${esc(tlLbl)}</text>`
+      );
+    }
+  }
 
   // 9. Live candle highlight ring + dotted price line
   const liveColor = latest.close >= latest.open ? '#089981' : '#F23645';
