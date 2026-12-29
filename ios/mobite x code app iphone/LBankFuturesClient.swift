@@ -2,6 +2,7 @@ import CryptoKit
 import Foundation
 import Security
 import SwiftUI
+import UIKit
 import Combine
 
 // MARK: - Secure Keychain Storage (LBank Futures API)
@@ -172,6 +173,9 @@ final class LBankExecutionStore: ObservableObject {
     @Published private(set) var lastLatencyMs: Int?
     @Published private(set) var lastConnectionError: String?
     @Published private(set) var isTestingConnection = false
+    @Published private(set) var detectedEgressIP: String?
+    @Published private(set) var detectedEgressCountry: String?
+    @Published private(set) var isCheckingEgressIP = false
 
     private static let storageKey = "lbank_execution_records_v1"
 
@@ -223,14 +227,29 @@ final class LBankExecutionStore: ObservableObject {
         recordsBySignalID.values.filter { $0.status == "submitted" }.count
     }
 
+    func refreshEgressIP() async {
+        guard !isCheckingEgressIP else { return }
+        isCheckingEgressIP = true
+        defer { isCheckingEgressIP = false }
+        if let trace = await LBankFuturesAPI.fetchEgressIPSeenByLBank() {
+            detectedEgressIP = trace.ip
+            detectedEgressCountry = trace.country
+        }
+    }
+
     func testConnection() async -> Bool {
         guard !isTestingConnection else { return isConnected ?? false }
         refreshConfiguredStatus()
         isTestingConnection = true
         defer { isTestingConnection = false }
 
+        async let traceTask = LBankFuturesAPI.fetchEgressIPSeenByLBank()
         do {
             let status = try await LBankFuturesAPI.testConnection()
+            if let trace = await traceTask {
+                detectedEgressIP = trace.ip
+                detectedEgressCountry = trace.country
+            }
             isConnected = true
             availableUSDT = status.availableUSDT
             lastLatencyMs = status.latencyMs
@@ -238,6 +257,10 @@ final class LBankExecutionStore: ObservableObject {
             lastConnectionCheck = Date()
             return true
         } catch {
+            if let trace = await traceTask {
+                detectedEgressIP = trace.ip
+                detectedEgressCountry = trace.country
+            }
             isConnected = false
             availableUSDT = nil
             lastLatencyMs = nil
@@ -741,6 +764,32 @@ enum LBankFuturesAPI {
         }
     }
 
+    static func fetchEgressIPSeenByLBank() async -> (ip: String, country: String?)? {
+        guard let url = URL(string: "\(baseURL)/cdn-cgi/trace") else { return nil }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 8
+        guard let (data, response) = try? await session.data(for: req),
+              let http = response as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              let text = String(data: data, encoding: .utf8) else {
+            return nil
+        }
+        var foundIP: String?
+        var foundLoc: String?
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.hasPrefix("ip=") {
+                let value = String(line.dropFirst(3)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !value.isEmpty { foundIP = value }
+            } else if line.hasPrefix("loc=") {
+                let value = String(line.dropFirst(4)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !value.isEmpty { foundLoc = value }
+            }
+        }
+        guard let ip = foundIP else { return nil }
+        return (ip, foundLoc)
+    }
+
     static func testConnection() async throws -> LBankConnectionResult {
         guard let creds = LBankCredentials.read() else { throw LBankError.notConfigured }
         let start = Date()
@@ -758,6 +807,12 @@ enum LBankFuturesAPI {
                 serverOffsetMs: offsetMs
             )
         } catch let statusErr as V3APIStatusError {
+            if statusErr.code == 1710016 {
+                if let trace = await fetchEgressIPSeenByLBank() {
+                    let loc = trace.country.map { " (\($0))" } ?? ""
+                    throw LBankError.apiError("\(statusErr.formatted)\n\u{200F}آی‌پی ارسالی گوشی به \u{2066}LBank\u{2069}: \u{2066}\(trace.ip)\(loc)\u{2069} — این آی‌پی را در پنل API صرافی اضافه کنید.")
+                }
+            }
             if statusErr.code == 1710004 || statusErr.code == 1710015 {
                 let spotWallet = await probeV3ReadEndpoint(
                     label: "spot",
@@ -946,6 +1001,50 @@ struct LBankSettingsView: View {
                         .environment(\.layoutDirection, .leftToRight)
                 }
 
+                LabeledContent("IP ارسالی گوشی به LBank") {
+                    if store.isCheckingEgressIP && store.detectedEgressIP == nil {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else if let ip = store.detectedEgressIP {
+                        HStack(spacing: 6) {
+                            Text(store.detectedEgressCountry.map { "\(ip) · \($0)" } ?? ip)
+                                .font(.caption.bold().monospaced())
+                                .foregroundStyle(.primary)
+                                .textSelection(.enabled)
+                                .environment(\.layoutDirection, .leftToRight)
+                            Button {
+                                UIPasteboard.general.string = ip
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                isError = false
+                                feedbackMessage = "آی‌پی \(ip) کپی شد."
+                            } label: {
+                                Image(systemName: "doc.on.doc")
+                                    .font(.caption2.bold())
+                                    .padding(5)
+                                    .background(Color.accentColor.opacity(0.14), in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    } else {
+                        Text("نامشخص")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Button {
+                    Task { await store.refreshEgressIP() }
+                } label: {
+                    HStack {
+                        if store.isCheckingEgressIP {
+                            ProgressView()
+                                .padding(.trailing, 4)
+                        }
+                        Label("تشخیص IP فعلی گوشی (با VPN)", systemImage: "network")
+                    }
+                }
+                .disabled(store.isCheckingEgressIP)
+
                 Button {
                     Task {
                         let ok = await store.testConnection()
@@ -1018,7 +1117,7 @@ struct LBankSettingsView: View {
             }
 
             Section("نکات امنیتی مهم") {
-                Label("فقط دسترسی Futures را روی کلید API روشن کنید؛ Withdraw و Transfer را خاموش نگه دارید.", systemImage: "shield.lefthalf.filled")
+                Label("دسترسی Futures و Query Futures Orders را روی کلید API روشن کنید؛ Withdraw و Transfer را خاموش نگه دارید.", systemImage: "shield.lefthalf.filled")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Label("در LBank کلیدهای بدون IP ثابت بعد از ۳۰ روز منقضی می‌شوند.", systemImage: "clock.badge.exclamationmark")
@@ -1029,6 +1128,9 @@ struct LBankSettingsView: View {
         .navigationTitle("اتصال LBank (فیوچرز)")
         .navigationBarTitleDisplayMode(.inline)
         .environment(\.layoutDirection, .rightToLeft)
+        .task {
+            await store.refreshEgressIP()
+        }
     }
 }
 
