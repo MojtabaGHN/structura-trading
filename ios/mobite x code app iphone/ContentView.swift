@@ -3584,6 +3584,249 @@ final class SignalChartCache {
     }
 }
 
+private struct SignalHeroPrimaryRow: View {
+    let signal: OteSignal
+    let decision: String
+
+    private var accent: Color { signal.isBuy ? SignalPalette.green : SignalPalette.red }
+    private var accentBg: Color { signal.isBuy ? SignalPalette.greenBg : SignalPalette.redBg }
+    private var accentBorder: Color { signal.isBuy ? SignalPalette.greenBorder : SignalPalette.redBorder }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 8) {
+            Text(signal.ticker)
+                .font(signal.isIranStock ? .title2.bold() : .system(.title2, design: .monospaced).bold())
+                .environment(\.layoutDirection, signal.isIranStock ? .rightToLeft : .leftToRight)
+
+            Text(signal.tfLabel)
+                .font(.system(size: 16, weight: .heavy, design: .monospaced))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(SignalPalette.blueBg, in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(SignalPalette.blueBorder, lineWidth: 0.8))
+                .foregroundStyle(SignalPalette.blue)
+                .environment(\.layoutDirection, .leftToRight)
+
+            Label(
+                signal.isBuy ? "لانگ" : "شورت",
+                systemImage: signal.isBuy ? "arrow.up.right" : "arrow.down.right"
+            )
+            .font(.caption.bold())
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3.5)
+            .background(accentBg, in: Capsule())
+            .overlay(Capsule().stroke(accentBorder, lineWidth: 0.7))
+            .foregroundStyle(accent)
+
+            Spacer(minLength: 4)
+
+            DecisionBadge(decision: decision)
+        }
+    }
+}
+
+private struct SignalHeroStrategyRow: View {
+    let signal: OteSignal
+
+    private var accent: Color { signal.isBuy ? SignalPalette.green : SignalPalette.red }
+    private var accentBg: Color { signal.isBuy ? SignalPalette.greenBg : SignalPalette.redBg }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(signal.strategyDisplayTitle)
+                .font(.subheadline.bold())
+                .foregroundStyle(accent)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(accentBg, in: RoundedRectangle(cornerRadius: 6.5))
+
+            if let timeLabel = signal.relativeArrivalText ?? signal.arrivalDateText, !timeLabel.isEmpty {
+                HStack(spacing: 3) {
+                    Image(systemName: "clock")
+                        .font(.caption.bold())
+                    Text(timeLabel)
+                        .font(.subheadline.bold())
+                }
+                .foregroundStyle(.primary.opacity(0.85))
+            }
+
+            if let fa = signal.faName, !fa.isEmpty {
+                Text("· \(fa)")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 0)
+        }
+    }
+}
+
+private struct SignalDetailHeroHeaderCard: View {
+    let signal: OteSignal
+    let decision: String
+    let pairedLiveSignal: OteSignal?
+
+    private var accent: Color { signal.isBuy ? SignalPalette.green : SignalPalette.red }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            SignalHeroPrimaryRow(signal: signal, decision: decision)
+            SignalHeroStrategyRow(signal: signal)
+            OriginHuntLabel(signal: signal, detailed: true, pairedLiveSignal: pairedLiveSignal)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            LinearGradient(
+                colors: [accent.opacity(0.09), Color.secondary.opacity(0.05)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            ),
+            in: RoundedRectangle(cornerRadius: 13)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 13)
+                .stroke(accent.opacity(0.20), lineWidth: 1)
+        )
+    }
+}
+
+private struct SignalTrendlineBanner: View {
+    let trendline: AnalysisTrendlineBreak
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "chart.line.uptrend.xyaxis")
+                .font(.caption.bold())
+                .foregroundStyle(Color(red: 0.008, green: 0.518, blue: 0.780))
+            Text(trendline.badgeTextFa ?? "گواه شکست خط روند اصلاحی (\(trendline.touches ?? 2) برخورد)")
+                .font(.caption.bold())
+                .foregroundStyle(Color(red: 0.012, green: 0.412, blue: 0.631))
+            Spacer(minLength: 0)
+            Text(trendline.label ?? (trendline.direction == "bearish" ? "TL ↘" : "TL ↗"))
+                .font(.caption2.bold().monospaced())
+                .foregroundStyle(.white)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(Color(red: 0.008, green: 0.518, blue: 0.780), in: Capsule())
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(Color(red: 0.878, green: 0.949, blue: 0.996), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(Color(red: 0.008, green: 0.518, blue: 0.780).opacity(0.35), lineWidth: 0.8)
+        )
+    }
+}
+
+private struct SignalDetailActionButtonsRow: View {
+    let signal: OteSignal
+    let pairedSymbol: String?
+    @Binding var showChartComparison: Bool
+    @Binding var showFullscreenChart: Bool
+    let pairedLive: OteSignal?
+    let pairedDecision: String?
+    let onOpenChartTab: () -> Void
+    let onSelectSignal: ((OteSignal) -> Void)?
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                if let pair = pairedSymbol {
+                    let pairTicker = ChartSymbolCatalog.displayTicker(for: pair)
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            showChartComparison.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: showChartComparison ? "xmark.rectangle" : "rectangle.split.1x2")
+                            if showChartComparison {
+                                Text("بستن مقایسه")
+                            } else {
+                                Text("مقایسه با")
+                                Text(verbatim: pairTicker)
+                                    .environment(\.layoutDirection, .leftToRight)
+                            }
+                        }
+                        .font(.caption.bold())
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 8)
+                        .background(
+                            showChartComparison ? SignalPalette.redBg : SignalPalette.blueBg,
+                            in: RoundedRectangle(cornerRadius: 10)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10)
+                                .stroke(showChartComparison ? SignalPalette.redBorder : SignalPalette.blueBorder, lineWidth: 0.7)
+                        )
+                        .foregroundStyle(showChartComparison ? SignalPalette.red : SignalPalette.blue)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Button {
+                    showFullscreenChart = true
+                } label: {
+                    Label("تصویر سرور", systemImage: "photo")
+                        .font(.caption.bold())
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 8)
+                        .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                        .foregroundStyle(.primary)
+                }
+                .buttonStyle(.plain)
+
+                Button(action: onOpenChartTab) {
+                    Label("تب چارت", systemImage: "chart.xyaxis.line")
+                        .font(.caption.bold())
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 8)
+                        .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                        .foregroundStyle(.primary)
+                }
+                .buttonStyle(.plain)
+
+                if let pairedLive, let onSelectSignal {
+                    let isConfirmedPair = pairedDecision == "confirm"
+                    Button {
+                        onSelectSignal(pairedLive)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: isConfirmedPair ? "checkmark.circle.fill" : "arrow.left.arrow.right.circle.fill")
+                            Text(isConfirmedPair ? "تأیید شده" : "سیگنال")
+                            Text(verbatim: pairedLive.ticker)
+                                .environment(\.layoutDirection, .leftToRight)
+                            Text(pairedLive.tfLabel)
+                                .font(.caption2.bold().monospaced())
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(SignalPalette.green.opacity(0.18), in: Capsule())
+                        }
+                        .font(.caption.bold())
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 8)
+                        .background(SignalPalette.greenBg, in: RoundedRectangle(cornerRadius: 10))
+                        .overlay(RoundedRectangle(cornerRadius: 10).stroke(SignalPalette.greenBorder, lineWidth: 0.7))
+                        .foregroundStyle(SignalPalette.green)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+}
+
 struct SignalDetailSheet: View {
     let signal: OteSignal
     @ObservedObject var vm: SignalsViewModel
@@ -3626,10 +3869,26 @@ struct SignalDetailSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
                     // Hero Header Card
-                    heroHeaderCard
+                    SignalDetailHeroHeaderCard(
+                        signal: signal,
+                        decision: vm.effectiveDecision(for: signal),
+                        pairedLiveSignal: vm.pairedLiveSignal(for: signal)
+                    )
 
                     // Quick Schematic Toolbar (Anchored above charts so Compare toggle stays easy to reach)
-                    actionButtonsRow
+                    SignalDetailActionButtonsRow(
+                        signal: signal,
+                        pairedSymbol: pairedSymbol,
+                        showChartComparison: $showChartComparison,
+                        showFullscreenChart: $showFullscreenChart,
+                        pairedLive: vm.pairedAnyLiveSignal(for: signal),
+                        pairedDecision: vm.pairedAnyLiveSignal(for: signal).map { vm.effectiveDecision(for: $0) },
+                        onOpenChartTab: {
+                            vm.openChart(symbol: signal.symbol, timeframe: signal.timeframe, signalID: signal.id)
+                            dismiss()
+                        },
+                        onSelectSignal: onSelectSignal
+                    )
 
                     let registeredTrade = tradeStore.trades.first { $0.signalId == signal.id }
                     let preview = plan(for: signal.price)
@@ -3747,28 +4006,7 @@ struct SignalDetailSheet: View {
                     }
 
                     if let tl = resolvedTrendline ?? loadedAnalysis?.trendlineBreak ?? vm.effectiveTrendlineBreak(for: signal) {
-                        HStack(spacing: 8) {
-                            Image(systemName: "chart.line.uptrend.xyaxis")
-                                .font(.caption.bold())
-                                .foregroundStyle(Color(red: 0.008, green: 0.518, blue: 0.780))
-                            Text(tl.badgeTextFa ?? "گواه شکست خط روند اصلاحی (\(tl.touches ?? 2) برخورد)")
-                                .font(.caption.bold())
-                                .foregroundStyle(Color(red: 0.012, green: 0.412, blue: 0.631))
-                            Spacer(minLength: 0)
-                            Text(tl.label ?? (tl.direction == "bearish" ? "TL ↘" : "TL ↗"))
-                                .font(.caption2.bold().monospaced())
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 3)
-                                .background(Color(red: 0.008, green: 0.518, blue: 0.780), in: Capsule())
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(Color(red: 0.878, green: 0.949, blue: 0.996), in: RoundedRectangle(cornerRadius: 10))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 10)
-                                .stroke(Color(red: 0.008, green: 0.518, blue: 0.780).opacity(0.35), lineWidth: 0.8)
-                        )
+                        SignalTrendlineBanner(trendline: tl)
                     }
 
                     signalSpecsCard(levels: levels, isLocked: registeredTrade != nil)
@@ -3883,90 +4121,6 @@ struct SignalDetailSheet: View {
             }
         }
         .environment(\.layoutDirection, .rightToLeft)
-    }
-
-    @ViewBuilder
-    private var heroHeaderCard: some View {
-        let accent: Color = signal.isBuy ? SignalPalette.green : SignalPalette.red
-        let accentBg: Color = signal.isBuy ? SignalPalette.greenBg : SignalPalette.redBg
-        let accentBorder: Color = signal.isBuy ? SignalPalette.greenBorder : SignalPalette.redBorder
-        let strategyName: String = signal.strategyDisplayTitle
-
-        VStack(alignment: .leading, spacing: 7) {
-            HStack(alignment: .center, spacing: 8) {
-                Text(signal.ticker)
-                    .font(signal.isIranStock ? .title2.bold() : .system(.title2, design: .monospaced).bold())
-                    .environment(\.layoutDirection, signal.isIranStock ? .rightToLeft : .leftToRight)
-
-                Text(signal.tfLabel)
-                    .font(.system(size: 16, weight: .heavy, design: .monospaced))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background(SignalPalette.blueBg, in: RoundedRectangle(cornerRadius: 8))
-                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(SignalPalette.blueBorder, lineWidth: 0.8))
-                    .foregroundStyle(SignalPalette.blue)
-                    .environment(\.layoutDirection, .leftToRight)
-
-                Label(
-                    signal.isBuy ? "لانگ" : "شورت",
-                    systemImage: signal.isBuy ? "arrow.up.right" : "arrow.down.right"
-                )
-                .font(.caption.bold())
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3.5)
-                .background(accentBg, in: Capsule())
-                .overlay(Capsule().stroke(accentBorder, lineWidth: 0.7))
-                .foregroundStyle(accent)
-
-                Spacer(minLength: 4)
-
-                DecisionBadge(decision: vm.effectiveDecision(for: signal))
-            }
-
-            HStack(spacing: 8) {
-                Text(strategyName)
-                    .font(.subheadline.bold())
-                    .foregroundStyle(accent)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(accentBg, in: RoundedRectangle(cornerRadius: 6.5))
-
-                if let timeLabel = signal.relativeArrivalText ?? signal.arrivalDateText, !timeLabel.isEmpty {
-                    HStack(spacing: 3) {
-                        Image(systemName: "clock")
-                            .font(.caption.bold())
-                        Text(timeLabel)
-                            .font(.subheadline.bold())
-                    }
-                    .foregroundStyle(.primary.opacity(0.85))
-                }
-
-                if let fa = signal.faName, !fa.isEmpty {
-                    Text("· \(fa)")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-
-                Spacer(minLength: 0)
-            }
-
-            OriginHuntLabel(signal: signal, detailed: true, pairedLiveSignal: vm.pairedLiveSignal(for: signal))
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            LinearGradient(
-                colors: [accent.opacity(0.09), Color.secondary.opacity(0.05)],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            ),
-            in: RoundedRectangle(cornerRadius: 13)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 13)
-                .stroke(accent.opacity(0.20), lineWidth: 1)
-        )
     }
 
     @ViewBuilder
@@ -4092,106 +4246,6 @@ struct SignalDetailSheet: View {
         .padding(.vertical, 7)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color(.systemBackground).opacity(0.65), in: RoundedRectangle(cornerRadius: 9))
-    }
-
-    @ViewBuilder
-    private var actionButtonsRow: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                if let pair = pairedSymbol {
-                    let pairTicker = ChartSymbolCatalog.displayTicker(for: pair)
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                                                        showChartComparison.toggle()
-                        }
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: showChartComparison ? "xmark.rectangle" : "rectangle.split.1x2")
-                            if showChartComparison {
-                                Text("بستن مقایسه")
-                            } else {
-                                Text("مقایسه با")
-                                Text(verbatim: pairTicker)
-                                    .environment(\.layoutDirection, .leftToRight)
-                            }
-                        }
-                        .font(.caption.bold())
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 8)
-                        .background(
-                            showChartComparison ? SignalPalette.redBg : SignalPalette.blueBg,
-                            in: RoundedRectangle(cornerRadius: 10)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 10)
-                                .stroke(showChartComparison ? SignalPalette.redBorder : SignalPalette.blueBorder, lineWidth: 0.7)
-                        )
-                        .foregroundStyle(showChartComparison ? SignalPalette.red : SignalPalette.blue)
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                Button {
-                    showFullscreenChart = true
-                } label: {
-                    Label("تصویر سرور", systemImage: "photo")
-                        .font(.caption.bold())
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 8)
-                        .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
-                        .foregroundStyle(.primary)
-                }
-                .buttonStyle(.plain)
-
-                Button {
-                    vm.openChart(symbol: signal.symbol, timeframe: signal.timeframe, signalID: signal.id)
-                    dismiss()
-                } label: {
-                    Label("تب چارت", systemImage: "chart.xyaxis.line")
-                        .font(.caption.bold())
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 8)
-                        .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
-                        .foregroundStyle(.primary)
-                }
-                .buttonStyle(.plain)
-
-                if let pairedLive = vm.pairedAnyLiveSignal(for: signal), let onSelectSignal {
-                    let pairedDecision = vm.effectiveDecision(for: pairedLive)
-                    let isConfirmedPair = pairedDecision == "confirm"
-                    Button {
-                        onSelectSignal(pairedLive)
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: isConfirmedPair ? "checkmark.circle.fill" : "arrow.left.arrow.right.circle.fill")
-                            Text(isConfirmedPair ? "تأیید شده" : "سیگنال")
-                            Text(verbatim: pairedLive.ticker)
-                                .environment(\.layoutDirection, .leftToRight)
-                            Text(pairedLive.tfLabel)
-                                .font(.caption2.bold().monospaced())
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
-                                .background(SignalPalette.green.opacity(0.18), in: Capsule())
-                        }
-                        .font(.caption.bold())
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 8)
-                        .background(SignalPalette.greenBg, in: RoundedRectangle(cornerRadius: 10))
-                        .overlay(RoundedRectangle(cornerRadius: 10).stroke(SignalPalette.greenBorder, lineWidth: 0.7))
-                        .foregroundStyle(SignalPalette.green)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-        }
     }
 
     @ViewBuilder
