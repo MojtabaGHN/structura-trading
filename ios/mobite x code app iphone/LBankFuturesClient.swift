@@ -26,19 +26,36 @@ enum LBankCredentials {
         ]
     }
 
+    static func sanitize(_ raw: String) -> String {
+        let forbiddenScalars = CharacterSet.whitespacesAndNewlines
+            .union(.controlCharacters)
+            .union(.illegalCharacters)
+        let filtered = raw.unicodeScalars.filter { scalar in
+            if forbiddenScalars.contains(scalar) { return false }
+            let v = scalar.value
+            if (0x200B...0x200F).contains(v) || (0x202A...0x202E).contains(v) || (0x2060...0x206F).contains(v) || v == 0xFEFF {
+                return false
+            }
+            return true
+        }
+        return String(String.UnicodeScalarView(filtered))
+    }
+
     private static func readString(account: String) -> String? {
         var req = query(account: account)
         req[kSecReturnData as String] = true
         req[kSecMatchLimit as String] = kSecMatchLimitOne
         var item: CFTypeRef?
         let status = SecItemCopyMatching(req as CFDictionary, &item)
-        guard status == errSecSuccess, let data = item as? Data else { return nil }
-        let str = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return (str?.isEmpty == false) ? str : nil
+        guard status == errSecSuccess,
+              let data = item as? Data,
+              let raw = String(data: data, encoding: .utf8) else { return nil }
+        let str = sanitize(raw)
+        return str.isEmpty ? nil : str
     }
 
     private static func saveString(_ value: String, account: String) throws {
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = sanitize(value)
         let data = Data(trimmed.utf8)
         let baseQuery = query(account: account)
         let updateStatus = SecItemUpdate(baseQuery as CFDictionary, [kSecValueData as String: data] as CFDictionary)
@@ -66,9 +83,15 @@ enum LBankCredentials {
         read() != nil
     }
 
+    static func maskedApiKeyPreview() -> String? {
+        guard let key = readString(account: apiKeyAccount) else { return nil }
+        guard key.count >= 8 else { return "••••" }
+        return "\(key.prefix(4))••••\(key.suffix(4))"
+    }
+
     static func save(apiKey: String, secretKey: String) throws {
-        let cleanKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanSecret = secretKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanKey = sanitize(apiKey)
+        let cleanSecret = sanitize(secretKey)
         guard cleanKey.count >= 12, cleanSecret.count >= 12 else {
             throw LBankError.invalidCredentials
         }
@@ -93,6 +116,7 @@ enum LBankError: LocalizedError {
     case invalidRiskAmount
     case invalidPriceLevels
     case quantityTooSmall
+    case notionalTooSmall(Double)
     case httpError(Int, String)
     case apiError(String)
     case invalidResponse
@@ -115,6 +139,8 @@ enum LBankError: LocalizedError {
             "سطوح ورود یا حد ضرر برای محاسبه حجم معتبر نیستند."
         case .quantityTooSmall:
             "با این مبلغ ضرر، حجم معامله از حداقل مجاز قرارداد LBank کمتر می‌شود."
+        case .notionalTooSmall(let minUsd):
+            "ارزش کل این سفارش از حداقل مجاز قرارداد ($\(String(format: "%.2g", minUsd))) کمتر است؛ مبلغ ریسک را کمی افزایش دهید."
         case .httpError(let code, let detail):
             "خطای ارتباط با LBank (کد \(code))\(detail.isEmpty ? "" : ": \(detail)")"
         case .apiError(let msg):
@@ -167,6 +193,7 @@ final class LBankExecutionStore: ObservableObject {
 
     @Published private(set) var recordsBySignalID: [String: LBankExecutionRecord] = [:]
     @Published private(set) var hasConfiguredKeys: Bool
+    @Published private(set) var maskedKeyPreview: String?
     @Published private(set) var lastConnectionCheck: Date?
     @Published private(set) var isConnected: Bool?
     @Published private(set) var availableUSDT: Double?
@@ -181,13 +208,18 @@ final class LBankExecutionStore: ObservableObject {
 
     private init() {
         hasConfiguredKeys = LBankCredentials.isConfigured
+        maskedKeyPreview = LBankCredentials.maskedApiKeyPreview()
         load()
     }
 
     func refreshConfiguredStatus() {
         let configured = LBankCredentials.isConfigured
+        let preview = LBankCredentials.maskedApiKeyPreview()
         if hasConfiguredKeys != configured {
             hasConfiguredKeys = configured
+        }
+        if maskedKeyPreview != preview {
+            maskedKeyPreview = preview
         }
     }
 
@@ -286,6 +318,7 @@ struct LBankInstrumentSpec: Equatable, Sendable {
     let volumeStep: Double
     let minVolume: Double
     let priceTick: Double
+    let minNotionalUsd: Double
     let maxLeverage: Int
 }
 
@@ -322,11 +355,26 @@ enum LBankRiskCalculator {
         return upper
     }
 
+    private static func cleanDecimal(_ value: Double, step: Double) -> Double {
+        guard value.isFinite, step > 0, step < 1000 else { return value }
+        let rawDecimals = Int(ceil(-log10(step) - 1e-9))
+        let decimals = max(0, min(10, rawDecimals))
+        let factor = pow(10.0, Double(decimals))
+        return (value * factor).rounded() / factor
+    }
+
     private static func floorToStep(_ value: Double, step: Double) -> Double {
         guard step > 0, value.isFinite else { return value }
         let units = floor((value / step) + 1e-12)
-        let rounded = units * step
+        let rounded = cleanDecimal(units * step, step: step)
         return rounded > 0 ? rounded : 0
+    }
+
+    private static func snapToTick(_ value: Double, tick: Double) -> Double {
+        guard tick > 0, value.isFinite else { return value }
+        let units = (value / tick).rounded()
+        let snapped = cleanDecimal(units * tick, step: tick)
+        return snapped > 0 ? snapped : value
     }
 
     static func calculate(
@@ -349,17 +397,41 @@ enum LBankRiskCalculator {
             throw LBankError.invalidPriceLevels
         }
         let safeRatio = max(0.25, rrRatio.isFinite ? rrRatio : 1.0)
-        let riskDistance = abs(entryPrice - stopLoss)
-        guard riskDistance > 0 else {
-            throw LBankError.invalidPriceLevels
-        }
         if isLong && stopLoss >= entryPrice { throw LBankError.invalidPriceLevels }
         if !isLong && stopLoss <= entryPrice { throw LBankError.invalidPriceLevels }
 
+        let snappedSL: Double
+        if let tick = spec?.priceTick, tick > 0 {
+            let candidate = snapToTick(stopLoss, tick: tick)
+            if (isLong && candidate < entryPrice) || (!isLong && candidate > entryPrice) {
+                snappedSL = candidate
+            } else {
+                snappedSL = stopLoss
+            }
+        } else {
+            snappedSL = stopLoss
+        }
+
+        let riskDistance = abs(entryPrice - snappedSL)
+        guard riskDistance > 0 else {
+            throw LBankError.invalidPriceLevels
+        }
+
         let safeLeverage = max(1, min(spec?.maxLeverage ?? 125, leverage))
-        let takeProfit = isLong
+        let rawTP = isLong
             ? entryPrice + (riskDistance * safeRatio)
             : entryPrice - (riskDistance * safeRatio)
+        let takeProfit: Double
+        if let tick = spec?.priceTick, tick > 0 {
+            let candidate = snapToTick(rawTP, tick: tick)
+            if (isLong && candidate > entryPrice) || (!isLong && candidate < entryPrice) {
+                takeProfit = candidate
+            } else {
+                takeProfit = rawTP
+            }
+        } else {
+            takeProfit = rawTP
+        }
 
         let rawQty = riskUsd / riskDistance
         let defaultStep = rawQty >= 100 ? 1.0 : (rawQty >= 1 ? 0.01 : (rawQty >= 0.01 ? 0.001 : 0.0001))
@@ -374,6 +446,9 @@ enum LBankRiskCalculator {
         let actualRiskUsd = qty * riskDistance
         let expectedProfitUsd = qty * abs(takeProfit - entryPrice)
         let notionalUsd = qty * entryPrice
+        if let minNotional = spec?.minNotionalUsd, minNotional > 0, notionalUsd + 1e-9 < minNotional {
+            throw LBankError.notionalTooSmall(minNotional)
+        }
         let marginUsd = notionalUsd / Double(safeLeverage)
 
         // Conservative maintenance margin estimate (~0.5%) for safety alert
@@ -381,13 +456,13 @@ enum LBankRiskCalculator {
         let estLiq = isLong
             ? max(0, entryPrice * (1.0 - (1.0 / Double(safeLeverage)) + maintenanceRate))
             : entryPrice * (1.0 + (1.0 / Double(safeLeverage)) - maintenanceRate)
-        let liqTooClose = isLong ? (estLiq >= stopLoss) : (estLiq <= stopLoss)
+        let liqTooClose = isLong ? (estLiq >= snappedSL) : (estLiq <= snappedSL)
 
         return LBankRiskPlan(
             symbol: normalized,
             isLong: isLong,
             entryPrice: entryPrice,
-            stopLoss: stopLoss,
+            stopLoss: snappedSL,
             takeProfit: takeProfit,
             rrRatio: safeRatio,
             requestedRiskUsd: riskUsd,
@@ -561,11 +636,19 @@ enum LBankFuturesAPI {
         case 1710019:
             return "\u{200F}نوع دسترسی کلید با بخش فیوچرز هم‌خوانی ندارد (کد \u{2066}1710019\u{2069})."
         case 1710003:
-            return "\u{200F}کلید \u{2066}API\u{2069} نامعتبر است (کد \u{2066}1710003\u{2069})."
+            return "\u{200F}کلید \u{2066}API\u{2069} نامعتبر است (کد \u{2066}1710003\u{2069}). در تنظیمات ← اتصال \u{2066}LBank\u{2069} بررسی کنید که کلید جدید ذخیره شده و «تست اتصال» سبز باشد."
         case 1710005, 1710006, 1710007:
             return "\u{200F}اختلاف ساعت گوشی با سرور \u{2066}LBank\u{2069} یا خطای زمان (کد \u{2066}\(code)\u{2069}): \(message)"
         case 1710008, 1710022:
             return "\u{200F}امضای درخواست (\u{2066}Signature\u{2069}) نامعتبر است (کد \u{2066}\(code)\u{2069}). \u{2066}Secret Key\u{2069} را دوباره بررسی کنید."
+        case 2021008, 2021032, 2021038, 2021044, 2021049:
+            return "\u{200F}موجودی آزاد \u{2066}USDT\u{2069} برای مارجین این سفارش کافی نیست (کد \u{2066}\(code)\u{2069})."
+        case 2021003, 2021004:
+            return "\u{200F}حجم سفارش خارج از محدوده مجاز قرارداد \u{2066}LBank\u{2069} است (کد \u{2066}\(code)\u{2069})."
+        case 2021043:
+            return "\u{200F}حالت پوزیشن (تک‌طرفه / هج) با تنظیمات حساب \u{2066}LBank\u{2069} مطابقت ندارد (کد \u{2066}2021043\u{2069})."
+        case 2021068:
+            return "\u{200F}این نماد از حالت دوطرفه (\u{2066}Hedge\u{2069}) پشتیبانی نمی‌کند (کد \u{2066}2021068\u{2069})."
         default:
             return message.isEmpty ? "کد خطا \(code)" : "\(message) (کد \(code))"
         }
@@ -723,6 +806,7 @@ enum LBankFuturesAPI {
                 let volumeStep = parseDouble(item["quantityPrecision"] ?? item["volumeStep"] ?? item["lotSize"]) ?? 0.001
                 let minVolume = parseDouble(item["minOrderQty"] ?? item["minOrderVolume"]) ?? volumeStep
                 let priceTick = parseDouble(item["pricePrecision"] ?? item["priceTick"] ?? item["tickSize"]) ?? 0.0001
+                let minNotional = parseDouble(item["minOrderAmount"] ?? item["minAmount"]) ?? 1.0
                 let maxLev = Int(parseDouble(item["maxLeverage"] ?? item["leverage"]) ?? 50)
                 instrumentCache[key] = (
                     now,
@@ -731,6 +815,7 @@ enum LBankFuturesAPI {
                         volumeStep: max(0.000001, volumeStep),
                         minVolume: max(0.000001, minVolume),
                         priceTick: max(0.00000001, priceTick),
+                        minNotionalUsd: max(0, minNotional),
                         maxLeverage: max(1, maxLev)
                     )
                 )
@@ -856,13 +941,54 @@ enum LBankFuturesAPI {
 
     // MARK: Place Futures Market Order with SL / TP (POST /api/v3/order/create)
 
+    private static func fetchPositionIdx(
+        symbol: String,
+        isLong: Bool,
+        credentials: LBankAPICredentials,
+        serverOffsetMs: Int64
+    ) async -> Int? {
+        guard let json = try? await performSignedRequestRaw(
+            method: "GET",
+            path: "/api/v3/position/list",
+            queryItems: [
+                ("category", category),
+                ("symbol", symbol)
+            ],
+            credentials: credentials,
+            serverOffsetMs: serverOffsetMs
+        ),
+        let dataObj = json["data"] as? [String: Any],
+        let list = dataObj["list"] as? [[String: Any]] else {
+            return nil
+        }
+
+        for item in list {
+            if let mode = (item["positionMode"] as? NSNumber)?.intValue
+                ?? Int((item["positionMode"] as? String) ?? "") {
+                if mode == 3 {
+                    return isLong ? 1 : 2
+                } else if mode == 0 {
+                    return 0
+                }
+            }
+        }
+
+        if list.count >= 2 || list.contains(where: {
+            let idx = ($0["positionIdx"] as? NSNumber)?.intValue ?? Int(($0["positionIdx"] as? String) ?? "")
+            return idx == 1 || idx == 2
+        }) {
+            return isLong ? 1 : 2
+        }
+        return 0
+    }
+
     static func placeFuturesOrder(plan: LBankRiskPlan) async throws -> LBankOrderResult {
         guard let creds = LBankCredentials.read() else { throw LBankError.notConfigured }
         let (_, offsetMs) = try await fetchServerTimeOffsetMs()
 
         // Best-effort leverage alignment (may return error if already set to requested value).
         let levStr = String(plan.leverage)
-        _ = try? await performSignedRequest(
+        _ = try? await performSignedRequestRaw(
             method: "POST",
             path: "/api/v3/position/set-leverage",
             bodyObject: [
@@ -875,27 +1001,56 @@ enum LBankFuturesAPI {
             serverOffsetMs: offsetMs
         )
 
-        let body: [String: Any] = [
-            "category": category,
-            "symbol": plan.symbol,
-            "side": plan.isLong ? "BUY" : "SELL",
-            "orderType": "Market",
-            "qty": formatPlainNumber(plan.quantity),
-            "positionIdx": 0,
-            "orderLinkId": UUID().uuidString.lowercased(),
-            "takeProfit": formatPlainNumber(plan.takeProfit),
-            "stopLoss": formatPlainNumber(plan.stopLoss),
-            "tpTriggerBy": "MarkPrice",
-            "slTriggerBy": "MarkPrice"
-        ]
-
-        let json = try await performSignedRequest(
-            method: "POST",
-            path: "/api/v3/order/create",
-            bodyObject: body,
+        let primaryIdx = await fetchPositionIdx(
+            symbol: plan.symbol,
+            isLong: plan.isLong,
             credentials: creds,
             serverOffsetMs: offsetMs
-        )
+        ) ?? 0
+
+        func makeOrderBody(positionIdx: Int) -> [String: Any] {
+            [
+                "category": category,
+                "symbol": plan.symbol,
+                "side": plan.isLong ? "BUY" : "SELL",
+                "orderType": "Market",
+                "qty": formatPlainNumber(plan.quantity),
+                "positionIdx": positionIdx,
+                "orderLinkId": UUID().uuidString.lowercased(),
+                "takeProfit": formatPlainNumber(plan.takeProfit),
+                "stopLoss": formatPlainNumber(plan.stopLoss),
+                "tpTriggerBy": "MarkPrice",
+                "slTriggerBy": "MarkPrice"
+            ]
+        }
+
+        let json: [String: Any]
+        do {
+            json = try await performSignedRequestRaw(
+                method: "POST",
+                path: "/api/v3/order/create",
+                bodyObject: makeOrderBody(positionIdx: primaryIdx),
+                credentials: creds,
+                serverOffsetMs: offsetMs
+            )
+        } catch let statusErr as V3APIStatusError {
+            if statusErr.code == 2021043 {
+                let alternateIdx = (primaryIdx == 0) ? (plan.isLong ? 1 : 2) : 0
+                do {
+                    json = try await performSignedRequestRaw(
+                        method: "POST",
+                        path: "/api/v3/order/create",
+                        bodyObject: makeOrderBody(positionIdx: alternateIdx),
+                        credentials: creds,
+                        serverOffsetMs: offsetMs
+                    )
+                } catch let retryErr as V3APIStatusError {
+                    throw LBankError.apiError(retryErr.formatted)
+                }
+            } else {
+                throw LBankError.apiError(statusErr.formatted)
+            }
+        }
 
         var orderId = "–"
         if let dataObj = json["data"] as? [String: Any] {
@@ -944,9 +1099,16 @@ struct LBankSettingsView: View {
                 HStack {
                     Text("وضعیت کلیدها")
                     Spacer()
-                    Text(store.hasConfiguredKeys ? "ذخیره‌شده در Keychain" : "تنظیم نشده")
-                        .font(.caption.bold())
-                        .foregroundStyle(store.hasConfiguredKeys ? .green : .secondary)
+                    if let preview = store.maskedKeyPreview {
+                        Text("\(preview) · Keychain")
+                            .font(.caption.bold().monospaced())
+                            .foregroundStyle(.green)
+                            .environment(\.layoutDirection, .leftToRight)
+                    } else {
+                        Text("تنظیم نشده")
+                            .font(.caption.bold())
+                            .foregroundStyle(.secondary)
+                    }
                 }
 
                 SecureField("API Key", text: $apiKey)
@@ -964,9 +1126,17 @@ struct LBankSettingsView: View {
                         try LBankCredentials.save(apiKey: apiKey, secretKey: secretKey)
                         apiKey = ""
                         secretKey = ""
+                        store.clearConnectionState()
                         store.refreshConfiguredStatus()
                         isError = false
-                        feedbackMessage = "کلیدها با امنیت داخل Keychain ذخیره شدند."
+                        feedbackMessage = "کلیدها در Keychain ذخیره شدند؛ در حال تست اتصال…"
+                        Task {
+                            let ok = await store.testConnection()
+                            isError = !ok
+                            feedbackMessage = ok
+                                ? "کلیدها ذخیره شدند و اتصال به LBank Futures V3 برقرار است."
+                                : (store.lastConnectionError ?? "کلید ذخیره شد اما تست اتصال ناموفق بود.")
+                        }
                     } catch {
                         isError = true
                         feedbackMessage = error.localizedDescription
@@ -1228,6 +1398,7 @@ struct LBankTradeCard: View {
                     .font(.caption2)
                     .foregroundStyle(.red)
                     .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
             }
 
             if let existing = existingExecution {
@@ -1399,6 +1570,7 @@ struct LBankTradeCard: View {
                     Text(orderMessage)
                         .font(.caption)
                         .foregroundStyle(orderIsError ? .red : .green)
+                        .textSelection(.enabled)
                 }
             }
         }
