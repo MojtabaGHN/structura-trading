@@ -29,7 +29,7 @@ test('account, risk, spread and position checks',t=>{
     s.poll(snapshot)
     for(const bad of [{risk:51},{risk:0},{symbol:'ADAUSD'},{sl:49000},{tp:45000},{priceCap:49000}])
         assert.throws(()=>s.phone({...order,...bad}))
-    s.poll({...snapshot,quotes:[{symbol:'BTCUSD',bid:48000,ask:48030}]})
+    s.poll({...snapshot,quotes:[{symbol:'BTCUSD',bid:47950,ask:48030}]})
     assert.throws(()=>s.phone(order),/price/)
     s.poll({...snapshot,positions:[{symbol:'BTCUSD'}]})
     assert.throws(()=>s.phone(order),/busy/)
@@ -62,3 +62,54 @@ test('stale orders expire and short direction survives encoding',t=>{
     s.phone({...order,buy:false,requestID:'new',priceCap:47976,sl:48200,tp:47000})
     assert.match(s.poll(snapshot),/BTCUSD\|S\|48200\|47000/)
 })
+
+test('demo spread accepts 0.15 percent and rejects wider quotes', t => {
+    const {s}=setup(t)
+    const poll = bid => s.poll({...snapshot,quotes:[{symbol:'BTCUSD',bid,ask:48036}]})
+    poll(47963)
+    assert.throws(()=>s.phone(order),/price/)
+    poll(47964)
+    assert.equal(s.phone(order).records[0].status,'queued')
+})
+test('manual demo keeps a separate journal ID across restart and blocks replay', t => {
+    const {s,create}=setup(t)
+    const manual={...order,signal:'manual:'+randomBytes(16).toString('hex')}
+    s.poll(snapshot)
+    const record=s.phone(manual).records[0]
+    assert.equal(record.signal,manual.signal)
+    assert.ok(s.poll(snapshot).startsWith(record.id+'|BTCUSD|'))
+    const restarted=create()
+    restarted.poll(snapshot)
+    assert.equal(restarted.phone({kind:'status'}).records[0].signal,manual.signal)
+    assert.throws(()=>restarted.phone({...manual,requestID:'retry'}),/duplicate/)
+})
+for (const reason of ['target','stop','manual']) {
+    test('demo close report and durable alert: '+reason,async t=>{
+        const {s,create,advance}=setup(t)
+        s.poll(snapshot)
+        const id=s.phone(order).records[0].id
+        s.poll(snapshot)
+        const deals=[
+            {id,entry:true,ticket:'11',positionID:'55',at:100000,price:48015,lots:2,contract:1,commission:-1,pnl:-1},
+            {id,entry:false,ticket:'12',at:101000,price:48025,lots:1,reason:'manual',gross:10,pnl:10}
+        ]
+        let count=0
+        const send=async()=>{count++}
+        s.poll({...snapshot,deals})
+        await s.deliver(send)
+        assert.equal(count,0)
+        deals.push({id,entry:false,ticket:'13',at:102000,price:47995,lots:1,reason,gross:-20,swap:-2,pnl:-22})
+        s.poll({...snapshot,deals})
+        const r=s.phone({kind:'status'}).records[0]
+        assert.deepEqual([r.exitReason,r.exitPrice,r.pnl,r.exitTicket,r.positionID,r.closedLots],[reason,48010,-13,'13','55',2])
+        await s.deliver(async()=>{throw Error('network')})
+        const again=create()
+        advance(61000)
+        again.poll({...snapshot,deals})
+        await Promise.all([again.deliver(send),again.deliver(send)])
+        const last=create()
+        last.poll({...snapshot,deals})
+        await last.deliver(send)
+        assert.equal(count,reason==='manual'?0:1)
+    })
+}

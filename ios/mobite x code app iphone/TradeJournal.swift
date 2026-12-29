@@ -592,6 +592,13 @@ final class TradeStore: ObservableObject {
 }
 
 struct TradePositionLevels {
+    init(manualEntry: Double, stop: Double, target: Double) {
+        entry = manualEntry
+        self.stop = stop
+        self.target = target
+        ratio = abs(target - entry) / max(abs(entry - stop), 1e-12)
+    }
+
     let entry: Double
     let stop: Double
     let target: Double
@@ -1072,7 +1079,7 @@ struct TradesJournalView: View {
                     NavigationLink {
                         MT5Journal()
                     } label: {
-                        Label("ژورنال دموی متاتریدر", systemImage: "desktopcomputer")
+                        Label("گزارش معاملات دمو • متاتریدر ۵", systemImage: "chart.bar.doc.horizontal")
                     }
                 }
                 if let error = store.serverSyncError {

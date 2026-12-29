@@ -4900,6 +4900,7 @@ private struct NativeChartsView: View {
     @Environment(\.scenePhase) private var scenePhase
     // Persisted chart state so reopening the chart tab restores the exact symbol,
     // timeframe and layer settings instead of resetting to defaults.
+    @State private var showManualDemo = false
     @AppStorage("charts_tab_symbol") private var symbol: String = "BTCUSDT"
     @AppStorage("charts_tab_interval") private var interval: String = "1d"
     @AppStorage("charts_tab_last_non_iran_interval") private var lastNonIranInterval: String = "1d"
@@ -5255,6 +5256,9 @@ private struct NativeChartsView: View {
                 .padding(.horizontal, 12)
                 .padding(.bottom, 8)
             }
+        }
+        .sheet(isPresented: $showManualDemo) {
+            ManualDemoSheet(baseURL: vm.cleanedBaseURL, initialSymbol: symbol)
         }
         .onAppear {
             sanitizePersistedChartState()
@@ -5623,6 +5627,15 @@ private struct NativeChartsView: View {
                 }
                 .buttonStyle(.plain)
             }
+
+            Button {
+                showManualDemo = true
+            } label: {
+                Label("معاملهٔ دستی دمو در MT5", systemImage: "slider.horizontal.3")
+                    .font(.subheadline.bold())
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
 
             // Always-Visible 3-Tab Category Picker (Zero Horizontal Scroll) + Collapsible Quick Symbol Strip
             Picker("بازار", selection: marketCategoryPickerBinding) {

@@ -58,10 +58,25 @@ export function bridge(file, login, now = Date.now) {
             if (!history?.some(d => d.entry)) continue
             const entries = history.filter(d => d.entry)
             const qty = entries.reduce((v,d) => v+d.lots,0)
-            const closed = history.filter(d => !d.entry).reduce((v,d) => v+d.lots,0)
+            const exits = history.filter(d => !d.entry)
+            const closed = exits.reduce((v,d) => v+d.lots,0)
             const result = {status:closed+1e-8 >= qty ? 'closed' : 'filled', lots:qty,
                 price:entries.reduce((v,d) => v+d.price*d.lots,0)/qty,
                 pnl:history.reduce((v,d) => v+d.pnl,0), ticket:entries[0].ticket}
+            const first = entries[0], last = exits.at(-1)
+            if (first.positionID) {
+                const total = name => history.reduce((sum,d) => sum+(d[name] ?? 0),0)
+                Object.assign(result,{positionID:first.positionID, openedAt:first.at, contract:first.contract,
+                    closedLots:closed, gross:total('gross'), commission:total('commission'),
+                    swap:total('swap'), fee:total('fee')})
+                if (closed>0) result.exitPrice=exits.reduce((sum,d)=>sum+d.price*d.lots,0)/closed
+                if (result.status==='closed' && last) {
+                    result.closedAt=last.at
+                    result.exitTicket=last.ticket
+                    result.exitReason=last.reason
+                    if (['stop','target'].includes(last.reason) && !r.telegramState) result.telegramState='pending'
+                }
+            }
             if (Object.entries(result).some(([k,v]) => r[k] !== v)) {
                 Object.assign(r,result)
                 changed = true
@@ -90,7 +105,7 @@ export function bridge(file, login, now = Date.now) {
         if (pending() || state.positions.some(p => p.symbol===symbol) ||
             records.some(r=>r.symbol===symbol && ['unknown','filled'].includes(r.status))) throw Error('busy')
         const q = state.quotes.find(q => q.symbol===symbol)
-        if (!q || !(q.bid>0 && q.ask>=q.bid) || (q.ask-q.bid)*200/(q.ask+q.bid)>0.05 ||
+        if (!q || !(q.bid>0 && q.ask>=q.bid) || (q.ask-q.bid)*200/(q.ask+q.bid)>0.15 ||
             (buy ? !(sl<q.bid && q.ask<=priceCap && priceCap<tp) : !(sl>q.ask && q.bid>=priceCap && priceCap>tp)) ||
             Math.abs(priceCap/(buy?q.ask:q.bid)-1)>0.001) throw Error('price')
         const created = now()
@@ -99,7 +114,24 @@ export function bridge(file, login, now = Date.now) {
         save()
         return phone({...request,kind:'status'})
     }
-    return {phone,poll}
+    let sending=false
+    async function deliver(send) {
+        if (sending) return
+        const r=records.find(item=>item.status==='closed' && item.telegramState==='pending' && (item.retryAt??0)<=now())
+        if (!r) return
+        sending=true
+        try {
+            await send(r)
+            r.telegramState='sent'
+            delete r.retryAt
+        } catch {
+            r.retryAt=now()+60000
+        } finally {
+            sending=false
+            save()
+        }
+    }
+    return {phone,poll,deliver}
 }
 
 export function start(dir, host) {
@@ -108,6 +140,21 @@ export function start(dir, host) {
     if (key.length !== 32 || token.length < 32) throw Error('Missing pairing credentials')
     const login = Number(fs.readFileSync(path.join(dir,'login'),'utf8'))
     const service = bridge(path.join(dir,'journal-'+login+'.json'),login)
+    const configFile=path.join(dir,'telegram-'+login+'.bin')
+    let telegram=fs.existsSync(configFile) ? open(key,fs.readFileSync(configFile)) : null
+    setInterval(()=>{
+        if (!telegram) return
+        service.deliver(async r=>{
+            const label=r.exitReason==='target'?'✅ حد سود':'🛑 حد ضرر'
+            const text=[label+' • دموی MT5',r.symbol+' • '+(r.buy?'خرید':'فروش')+' • '+r.lots+' لات',
+                'ورود '+r.price.toFixed(2)+' • خروج '+r.exitPrice.toFixed(2),
+                'سود و زیان خالص '+r.pnl.toFixed(2)+' دلار','شماره خروج '+r.exitTicket].join('\n')
+            const res=await fetch('https://api.telegram.org/bot'+telegram.token+'/sendMessage',{
+                method:'POST',headers:{'Content-Type':'application/json'},redirect:'error',
+                body:JSON.stringify({chat_id:telegram.chat,text}),signal:AbortSignal.timeout(10000)})
+            if (!res.ok || !(await res.json()).ok) throw Error('delivery')
+        }).catch(()=>console.error('Demo alert persistence failed'))
+    },3000).unref()
     function listen(address, port, agent) {
         const server = http.createServer(async (req,res) => {
             res.setHeader('Cache-Control','no-store')
@@ -127,7 +174,19 @@ export function start(dir, host) {
                 if (typeof request.requestID!=='string' || !Number.isFinite(request.time) ||
                     Math.abs(Date.now()-request.time)>15000) throw Error()
                 let response
-                try { response=service.phone(request) }
+                try {
+                    if (request.kind==='telegram') {
+                        const {token,chat}=request
+                        if (typeof token!=='string' || typeof chat!=='string' ||
+                            !/^\d{5,16}:[\w-]{25,100}$/.test(token) || !/^-?\d{1,20}$/.test(chat)) throw Error('telegram')
+                        fs.writeFileSync(configFile+'.tmp',protect(key,{token,chat}),{mode:0o600})
+                        fs.renameSync(configFile+'.tmp',configFile)
+                        telegram={token,chat}
+                        request.kind='status'
+                    }
+                    response=service.phone(request)
+                    response.telegramConfigured=!!telegram
+                }
                 catch (e) { response={requestID:request.requestID,error:e.message} }
                 res.end(protect(key,response))
             } catch { res.writeHead(400).end() }

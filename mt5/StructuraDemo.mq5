@@ -4,6 +4,7 @@
 #define MAGIC 7120335588
 string token,ack="null";
 string pairs[2]={"BTCUSD","ETHUSD"};
+string brokerPairs[2];
 
 bool Demo()
 {
@@ -29,7 +30,16 @@ int OnInit()
     token=FileReadString(f);
     FileClose(f);
     if(StringLen(token)<32) return INIT_FAILED;
-    for(int i=0;i<2;i++) SymbolSelect(pairs[i],true);
+    // Keep bridge identifiers stable across WM demo account types.
+    for(int i=0;i<2;i++)
+    {
+        brokerPairs[i]=pairs[i];
+        if(!SymbolSelect(brokerPairs[i],true))
+        {
+            brokerPairs[i]=pairs[i]+"@";
+            if(!SymbolSelect(brokerPairs[i],true)) Print("Structura: missing ",pairs[i]);
+        }
+    }
     return EventSetTimer(2)?INIT_SUCCEEDED:INIT_FAILED;
 }
 
@@ -79,8 +89,16 @@ string Deals()
         if(id=="") continue;
         double net=HistoryDealGetDouble(ticket,DEAL_PROFIT)+HistoryDealGetDouble(ticket,DEAL_SWAP)
             +HistoryDealGetDouble(ticket,DEAL_COMMISSION)+HistoryDealGetDouble(ticket,DEAL_FEE);
-        Append(rows,StringFormat("{\"id\":\"%s\",\"entry\":%s,\"ticket\":\"%I64u\",\"lots\":%.8f,\"price\":%.8f,\"pnl\":%.4f}",
-            id,entry?"true":"false",ticket,HistoryDealGetDouble(ticket,DEAL_VOLUME),HistoryDealGetDouble(ticket,DEAL_PRICE),net));
+        long reason=HistoryDealGetInteger(ticket,DEAL_REASON);
+        string exitKind=reason==DEAL_REASON_TP ? "target" : reason==DEAL_REASON_SL ? "stop" :
+            reason==DEAL_REASON_SO ? "stopout" :
+            (reason==DEAL_REASON_CLIENT || reason==DEAL_REASON_MOBILE || reason==DEAL_REASON_WEB) ? "manual" : "other";
+        long utcMs=HistoryDealGetInteger(ticket,DEAL_TIME_MSC)-1000*(long)MathRound((TimeTradeServer()-TimeGMT())/60.0)*60;
+        Append(rows,StringFormat("{\"id\":\"%s\",\"entry\":%s,\"ticket\":\"%I64u\",\"lots\":%.8f,\"price\":%.8f,\"pnl\":%.4f,\"positionID\":\"%I64u\",\"reason\":\"%s\",\"at\":%I64d,\"gross\":%.4f,\"commission\":%.4f,\"swap\":%.4f,\"fee\":%.4f,\"contract\":%.8f}",
+            id,entry?"true":"false",ticket,HistoryDealGetDouble(ticket,DEAL_VOLUME),HistoryDealGetDouble(ticket,DEAL_PRICE),net,
+            pos,exitKind,utcMs,HistoryDealGetDouble(ticket,DEAL_PROFIT),HistoryDealGetDouble(ticket,DEAL_COMMISSION),
+            HistoryDealGetDouble(ticket,DEAL_SWAP),HistoryDealGetDouble(ticket,DEAL_FEE),
+            SymbolInfoDouble(HistoryDealGetString(ticket,DEAL_SYMBOL),SYMBOL_TRADE_CONTRACT_SIZE)));
     }
     return rows;
 }
@@ -90,11 +108,11 @@ string Snapshot()
     string quotes="",positions="";
     for(int i=0;i<2;i++)
     {
-        string s=pairs[i];
+        string s=brokerPairs[i];
         MqlTick q={};
         if(!Quote(s,q)) continue;
         Append(quotes,StringFormat("{\"symbol\":\"%s\",\"bid\":%.8f,\"ask\":%.8f,\"lot\":%.8f,\"step\":%.8f,\"contract\":%.8f}",
-            s,q.bid,q.ask,SymbolInfoDouble(s,SYMBOL_VOLUME_MIN),SymbolInfoDouble(s,SYMBOL_VOLUME_STEP),
+            pairs[i],q.bid,q.ask,SymbolInfoDouble(s,SYMBOL_VOLUME_MIN),SymbolInfoDouble(s,SYMBOL_VOLUME_STEP),
             SymbolInfoDouble(s,SYMBOL_TRADE_CONTRACT_SIZE)));
     }
     for(int i=0;i<PositionsTotal();i++)
@@ -102,10 +120,11 @@ string Snapshot()
         ulong t=PositionGetTicket(i);
         if(t==0) continue;
         string s=PositionGetString(POSITION_SYMBOL);
+        for(int j=0;j<2;j++) if(s==brokerPairs[j]) s=pairs[j];
         StringReplace(s,"\\","_");
         StringReplace(s,"\"","_");
-        Append(positions,StringFormat("{\"ticket\":\"%I64u\",\"symbol\":\"%s\",\"buy\":%s,\"lots\":%.8f,\"price\":%.8f,\"pnl\":%.2f,\"sl\":%.8f,\"tp\":%.8f}",
-            t,s,PositionGetInteger(POSITION_TYPE)==POSITION_TYPE_BUY?"true":"false",PositionGetDouble(POSITION_VOLUME),
+        Append(positions,StringFormat("{\"positionID\":\"%I64u\",\"ticket\":\"%I64u\",\"symbol\":\"%s\",\"buy\":%s,\"lots\":%.8f,\"price\":%.8f,\"pnl\":%.2f,\"sl\":%.8f,\"tp\":%.8f}",
+            (ulong)PositionGetInteger(POSITION_IDENTIFIER),t,s,PositionGetInteger(POSITION_TYPE)==POSITION_TYPE_BUY?"true":"false",PositionGetDouble(POSITION_VOLUME),
             PositionGetDouble(POSITION_PRICE_OPEN),PositionGetDouble(POSITION_PROFIT),PositionGetDouble(POSITION_SL),PositionGetDouble(POSITION_TP)));
     }
     return StringFormat("{\"server\":\"wmmarkets-demo\",\"login\":%I64d,\"currency\":\"USD\",\"balance\":%.2f,\"equity\":%.2f,\"enabled\":%s,\"quotes\":[%s],\"positions\":[%s],\"deals\":[%s],\"ack\":%s}",
@@ -124,6 +143,7 @@ void Execute(string command)
     if(StringSplit(command,'|',fields)!=8) return;
     string id=fields[0],s=fields[1];
     if(StringLen(id)!=16 || (s!="BTCUSD" && s!="ETHUSD")) return;
+    s=brokerPairs[s=="BTCUSD" ? 0 : 1];
     bool buy=fields[2]=="B";
     double stop=StringToDouble(fields[3]),target=StringToDouble(fields[4]);
     double risk=StringToDouble(fields[5]),cap=StringToDouble(fields[6]);
@@ -133,7 +153,7 @@ void Execute(string command)
         stop<=0 || target<=0 || cap<=0 || expires<TimeGMT() || expires>TimeGMT()+20 ||
         PositionSelect(s) || GlobalVariableCheck("Structura."+id)) return;
     MqlTick q={};
-    if(!Quote(s,q) || 200*(q.ask-q.bid)/(q.ask+q.bid)>0.05) { Result(id,"rejected",2); return; }
+    if(!Quote(s,q) || 200*(q.ask-q.bid)/(q.ask+q.bid)>0.15) { Result(id,"rejected",2); return; }
     double px=buy?q.ask:q.bid;
     double point=SymbolInfoDouble(s,SYMBOL_POINT);
     double tick=SymbolInfoDouble(s,SYMBOL_TRADE_TICK_SIZE);

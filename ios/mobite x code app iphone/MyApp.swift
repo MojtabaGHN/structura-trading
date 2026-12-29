@@ -120,17 +120,23 @@ final class AppNotificationDelegate: NSObject, UIApplicationDelegate, UNUserNoti
     }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
-        []
+        notification.request.identifier.hasPrefix("mt5.close.") ? [.banner, .sound, .list] : []
     }
 }
 
 @main struct MyApp: App {
     @UIApplicationDelegateAdaptor(AppNotificationDelegate.self) private var notificationDelegate
+    @Environment(\.scenePhase) private var phase
     @AppStorage("app_appearance") private var appearance = "system"
 
     var body: some Scene {
         WindowGroup {
             ContentView()
+                .task(id: phase == .active && MT5Store.shared.paired) {
+                    guard phase == .active, MT5Store.shared.paired else { return }
+                    await AppNotificationDelegate.requestAuthorization()
+                    await MT5Store.shared.watch()
+                }
                 .preferredColorScheme((appearance == "light" || appearance == "crystal") ? .light : appearance == "dark" ? .dark : nil)
                 .id(appearance == "crystal" ? "crystal" : "std")
                 .onChange(of: appearance, initial: true) { _, newValue in

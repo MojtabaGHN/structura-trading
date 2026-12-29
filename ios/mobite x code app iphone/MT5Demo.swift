@@ -1,3 +1,4 @@
+import UserNotifications
 import Foundation
 import CryptoKit
 import Security
@@ -10,6 +11,7 @@ struct MT5Quote: Codable {
 }
 
 struct MT5Position: Codable, Identifiable {
+    let positionID: String?
     let ticket, symbol: String
     let buy: Bool
     let lots, price, pnl, sl, tp: Double
@@ -30,6 +32,17 @@ struct MT5Record: Codable, Identifiable {
     let buy: Bool
     let created, risk, sl, tp: Double
     let lots, price, pnl: Double?
+    let positionID, exitReason, exitTicket, telegramState: String?
+    let openedAt, closedAt, exitPrice, closedLots, contract, gross, commission, swap, fee: Double?
+    var outcome: String {
+        switch exitReason {
+        case "target": "حد سود"
+        case "stop": "حد ضرر"
+        case "manual": "خروج دستی"
+        case "stopout": "خروج اجباری بروکر"
+        default: title
+        }
+    }
     let code: Int?
     let ticket: String?
 
@@ -66,7 +79,7 @@ struct MT5Plan: Codable, Identifiable {
         self.risk = risk
         guard risk > 0, risk <= 50, rr > 0, entry > 0, loss > 0,
               buy ? loss < entry : loss > entry else { throw MT5Error("ریسک باید بیشتر از صفر و حداکثر ۵۰ دلار باشد. جهت حد ضرر را هم بررسی کنید.") }
-        guard quote.spread >= 0, quote.spread <= 0.05 else { throw MT5Error("اسپرد بیشتر از ۰٫۰۵٪ است.") }
+        guard quote.spread >= 0, quote.spread <= 0.15 else { throw MT5Error("اسپرد بیشتر از ۰٫۱۵٪ است.") }
         sl = (loss * 100).rounded() / 100
         tp = ((entry + (buy ? 1 : -1) * abs(entry - loss) * rr) * 100).rounded() / 100
         priceCap = buy ? quote.ask * 1.0005 : quote.bid * 0.9995
@@ -93,6 +106,7 @@ final class MT5Store {
     private(set) var message = ""
     private(set) var sending = false
     private(set) var paired = false
+    private(set) var telegramConfigured = false
     private var reading = false
     private var revision = 0
     private var refreshed = Date.distantPast
@@ -157,15 +171,28 @@ final class MT5Store {
         let error: String?
         let snapshot: MT5Snapshot?
         let records: [MT5Record]?
+        let telegramConfigured: Bool?
     }
 
     // Bind each encrypted reply to a fresh request, including status reads.
-    private func exchange(_ plan: MT5Plan?) async throws {
+    func configureTelegram(token: String, chat: String) async throws {
+        guard !sending else { throw MT5Error("منتظر پایان ارسال سفارش بمانید.") }
+        revision += 1
+        try await exchange(nil, telegram: (token, chat))
+        guard telegramConfigured else { throw MT5Error("نسخهٔ سرویس مک را بررسی کنید.") }
+    }
+
+    private func exchange(_ plan: MT5Plan?, telegram: (String, String)? = nil) async throws {
         let (url, key) = try parse(pairing() ?? "")
         let current = revision
         let requestID = UUID().uuidString
         var body: [String: Any] = ["kind": plan == nil ? "status" : "order",
             "time": Date().timeIntervalSince1970 * 1000, "requestID": requestID]
+        if let telegram {
+            body["kind"] = "telegram"
+            body["token"] = telegram.0
+            body["chat"] = telegram.1
+        }
         if let plan {
             body["signal"] = plan.signal
             body["symbol"] = plan.symbol
@@ -185,6 +212,7 @@ final class MT5Store {
         guard current == revision, reply.requestID == requestID else { return }
         if let error = reply.error {
             switch error {
+            case "telegram": throw MT5Error("قالب توکن یا شناسهٔ عددی چت درست نیست.")
             case "price": throw MT5Error("قیمت یا اسپرد تغییر کرد. دوباره بررسی کنید.")
             case "duplicate": throw MT5Error("این سیگنال قبلاً ارسال شده است.")
             case "busy": throw MT5Error("سفارش یا موقعیت دیگری باز است. متاتریدر را بررسی کنید.")
@@ -196,12 +224,24 @@ final class MT5Store {
                 throw MT5Error("حساب دمو مطابقت ندارد.")
             }
         }
+        telegramConfigured = reply.telegramConfigured == true
         snapshot = reply.snapshot
         refreshed = Date()
         if let list = reply.records {
             let encoded = try JSONEncoder().encode(list)
             if UserDefaults.standard.data(forKey: cacheKey) != encoded {
+                let previous = records
                 records = list
+                for item in list where item.status == "closed" && ["target", "stop"].contains(item.exitReason ?? "") {
+                    guard !previous.contains(where: { $0.id == item.id && $0.exitReason == item.exitReason }),
+                          previous.contains(where: { $0.id == item.id }) || (item.closedAt ?? 0) > Date().timeIntervalSince1970 * 1000 - 86400000 else { continue }
+                    let content = UNMutableNotificationContent()
+                    content.title = "دموی MT5 • \(item.symbol) • \(item.outcome)"
+                    content.body = "خروج \(item.exitPrice ?? 0) • سود و زیان خالص \((item.pnl ?? 0).formatted(.number.precision(.fractionLength(2)))) دلار"
+                    content.sound = .default
+                    let request = UNNotificationRequest(identifier: "mt5.close." + item.id, content: content, trigger: nil)
+                    UNUserNotificationCenter.current().add(request, withCompletionHandler: nil)
+                }
                 UserDefaults.standard.set(encoded, forKey: cacheKey)
             }
         }

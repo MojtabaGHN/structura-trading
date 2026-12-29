@@ -1,5 +1,7 @@
 # ادامه پروژه Structura Trading
 
+> برای ادامه در شرکت در ۳۰ دسامبر ۲۰۲۶، [وضعیت جدید MT5 و ویتاورس](../HANDOFF.md) و [خلاصهٔ چت](CHAT_SUMMARY.md) را مبنا قرار دهید. توضیحات LBank در ادامه تاریخی هستند.
+
 ## باز کردن پروژه در مک دیگر
 
 - مخزن: https://github.com/MojtabaGHN/structura-trading ، شاخه `main`.
