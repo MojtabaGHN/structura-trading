@@ -229,19 +229,20 @@ final class MT5Store {
         refreshed = Date()
         if let list = reply.records, list != records {
             let encoded = try JSONEncoder().encode(list)
-            let previous = records
+            let previous = Dictionary(grouping: records, by: \.id)
+            let cutoff = Date().timeIntervalSince1970 * 1000 - 86400000
             records = list
+            UserDefaults.standard.set(encoded, forKey: cacheKey)
             for item in list where item.status == "closed" && ["target", "stop"].contains(item.exitReason ?? "") {
-                guard !previous.contains(where: { $0.id == item.id && $0.exitReason == item.exitReason }),
-                      previous.contains(where: { $0.id == item.id }) || (item.closedAt ?? 0) > Date().timeIntervalSince1970 * 1000 - 86400000 else { continue }
+                guard previous[item.id]?.contains(where: { $0.exitReason == item.exitReason }) != true,
+                      previous[item.id] != nil || (item.closedAt ?? 0) > cutoff else { continue }
                 let content = UNMutableNotificationContent()
                 content.title = "دموی MT5 • \(item.symbol) • \(item.outcome)"
                 content.body = "خروج \(item.exitPrice ?? 0) • سود و زیان خالص \((item.pnl ?? 0).formatted(.number.precision(.fractionLength(2)))) دلار"
                 content.sound = .default
                 let request = UNNotificationRequest(identifier: "mt5.close." + item.id, content: content, trigger: nil)
-                UNUserNotificationCenter.current().add(request, withCompletionHandler: nil)
+                try? await UNUserNotificationCenter.current().add(request)
             }
-            UserDefaults.standard.set(encoded, forKey: cacheKey)
         }
         message = snapshot == nil ? "مک متصل است. منتظر اتصال ربات به حساب دمو…" : ""
     }

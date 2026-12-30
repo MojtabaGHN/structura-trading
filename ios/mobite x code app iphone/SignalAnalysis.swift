@@ -1985,7 +1985,7 @@ nonisolated func drawSignalAnalysis(_ context: inout GraphicsContext, geometry: 
         // Axis price tags for the 0.618 and 0.786 levels, drawn over the price axis.
         let lastY = priceY(layout.lastPrice)
         let tagHeight: CGFloat = serverStyle ? 16 : 10
-        let tagWidth: CGFloat = serverStyle ? 108 : 50
+        let tagWidth: CGFloat = layout.compactAxis ? (serverStyle ? 80 : 46) : (serverStyle ? 108 : 50)
         var drawnTagYs: [CGFloat] = []
         for price in [zone.fib618, zone.fib786] where price.isFinite {
             let y = priceY(price)
@@ -2001,7 +2001,7 @@ nonisolated func drawSignalAnalysis(_ context: inout GraphicsContext, geometry: 
             }
             context.fill(tag, with: .color(isHit ? tint : tint.opacity(serverStyle ? 0.1 : 0.14)))
             context.stroke(tag, with: .color(tint.opacity(0.6)), lineWidth: serverStyle ? 1 : 0.7)
-            context.draw(Text(layout.priceText(price)).font(ServerChartFonts.mono(serverStyle ? 9 : 6.0, bold: true))
+            context.draw(Text(layout.axisText(price)).font(ServerChartFonts.mono(serverStyle ? 9 : 6.0, bold: true))
                             .foregroundColor(isHit ? .white : purpleText),
                          at: CGPoint(x: serverStyle ? plot.maxX + 7 : tagRect.midX, y: y),
                          anchor: serverStyle ? .leading : .center)

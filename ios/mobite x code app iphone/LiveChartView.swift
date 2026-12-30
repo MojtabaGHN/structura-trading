@@ -1165,6 +1165,49 @@ nonisolated struct ForwardChartPosition {
     }
 }
 
+nonisolated enum ChartPriceAxis {
+    static func ticks(low: Double, high: Double, logarithmic: Bool) -> [Double] {
+        guard low.isFinite, high.isFinite, high > low else { return [] }
+        let target = (high - low) / 7
+        let magnitude = pow(10.0, floor(log10(target)))
+        guard magnitude > 0, magnitude.isFinite else { return [] }
+        let ratio = target / magnitude
+        let step = magnitude * (ratio < 1.5 ? 1 : ratio < 3.5 ? 2 : ratio < 7.5 ? 5 : 10)
+        let first = ceil(low / step)
+        if logarithmic, low > 0, high / low > 3 {
+            // Round in each local price range so the bottom of a log axis stays populated.
+            let start = log10(low)
+            let span = log10(high) - start
+            var result = [Double]()
+            for i in 0...7 {
+                let value = pow(10, start + span * Double(i) / 7)
+                let unit = pow(10, floor(log10(value)) - (span < 2 ? 1 : 0))
+                let tick = (value / unit).rounded() * unit
+                guard tick >= low, tick <= high else { continue }
+                if let last = result.last, log10(tick / last) < span / 12 { continue }
+                result.append(tick)
+            }
+            return result
+        }
+        return (0...14).compactMap { index in
+            let value = (first + Double(index)) * step
+            return value >= low && value <= high ? value : nil
+        }
+    }
+
+    static func compact(_ price: Double, span: Double) -> String {
+        guard price.isFinite, span.isFinite, span > 0 else { return "—" }
+        let size = abs(price)
+        let (unit, suffix): (Double, String) = size >= 1e9 ? (1e9, "B") :
+            size >= 1e6 ? (1e6, "M") : size >= 1e3 ? (1e3, "K") : (1, "")
+        let scaled = price / unit
+        let decimals = min(8, max(0, ceil(-log10(max(span / unit / 14, 1e-8)))))
+        let digits = min(12, max(5, Int(decimals) + Int(floor(log10(max(abs(scaled), 1)))) + 1))
+        if size > 0 && size < 0.0001 { return String(format: "%.4g", price) }
+        return scaled.formatted(.number.grouping(.never).precision(.significantDigits(1...digits))) + suffix
+    }
+}
+
 nonisolated struct ChartLayout {
     var slice: [Candle]
     /// Fractional slot offset before the first candle: enables continuous,
@@ -1186,6 +1229,11 @@ nonisolated struct ChartLayout {
     var serverStyle = false
     var isLogScale = false
     var priceReference: String?
+    var compactAxis = false
+
+    func axisText(_ value: Double) -> String {
+        compactAxis ? ChartPriceAxis.compact(value, span: hi - lo) : priceText(value)
+    }
 
     func yFraction(for price: Double) -> Double {
         if isLogScale, lo > 0, hi > 0, price > 0 {
@@ -1293,19 +1341,19 @@ private nonisolated struct CandleChartFrame {
     let axisWidth: CGFloat
     let axisHeight: CGFloat
 
-    init(size: CGSize, serverStyle: Bool) {
+    init(size: CGSize, serverStyle: Bool, compact: Bool = false) {
         if serverStyle {
             scale = max(size.width / 1280, 0.001)
             let logicalHeight = max(720, size.height / scale)
             origin = CGPoint(x: 16, y: 68)
             self.size = CGSize(width: 1264, height: logicalHeight - 68)
-            axisWidth = 112
+            axisWidth = compact ? 84 : 112
             axisHeight = 32
         } else {
             scale = 1
             origin = .zero
             self.size = size
-            axisWidth = 58
+            axisWidth = compact ? 48 : 58
             axisHeight = 18
         }
     }
@@ -1332,40 +1380,37 @@ private nonisolated func drawCandleChart(_ ctx: inout GraphicsContext, frame: Ca
     guard span > 0 else { return }
     let mono = serverStyle ? ServerChartFonts.mono(10.5) : Font.system(size: 7.5, design: .monospaced)
     let axisText = serverStyle ? ServerChartStyle.axis : ChartPalette.text
-    let tickCount = serverStyle ? 7 : 7
+
 
     func yPos(_ price: Double) -> CGFloat {
         plot.height * CGFloat(layout.yFraction(for: price))
     }
 
     var reservedAxisYs: [CGFloat] = []
-    if !serverStyle {
-        if (serverStyle || layout.position == nil || layout.analysis != nil),
-           layout.lastPrice >= layout.lo, layout.lastPrice <= layout.hi {
-            reservedAxisYs.append(yPos(layout.lastPrice))
+    if (serverStyle || layout.position == nil || layout.analysis != nil),
+       layout.lastPrice >= layout.lo, layout.lastPrice <= layout.hi {
+        reservedAxisYs.append(yPos(layout.lastPrice))
+    }
+    if let zone = layout.analysis?.oteZone {
+        for price in [zone.fib618, zone.fib786] where price.isFinite {
+            reservedAxisYs.append(yPos(price))
         }
-        if let zone = layout.analysis?.oteZone {
-            for price in [zone.fib618, zone.fib786] where price.isFinite {
-                reservedAxisYs.append(yPos(price))
-            }
-        }
-        if let pos = layout.position {
-            reservedAxisYs.append(contentsOf: [pos.entry, pos.stop, pos.target].map(yPos))
-        }
+    }
+    if let pos = layout.position {
+        reservedAxisYs.append(contentsOf: [pos.entry, pos.stop, pos.target].map(yPos))
     }
 
     ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(serverStyle ? .white : ChartPalette.background))
 
     // Horizontal grid + price axis (batched into a single Path draw call)
     var hGrid = Path()
-    for i in 0...tickCount {
-        let price = layout.price(atYFraction: Double(tickCount - i) / Double(tickCount))
+    for price in ChartPriceAxis.ticks(low: layout.lo, high: layout.hi, logarithmic: layout.isLogScale) {
         let y = yPos(price)
         hGrid.move(to: CGPoint(x: 0, y: y))
         hGrid.addLine(to: CGPoint(x: plot.width, y: y))
-        if !serverStyle, reservedAxisYs.contains(where: { abs($0 - y) < 11 }) { continue }
+        if reservedAxisYs.contains(where: { abs($0 - y) < (serverStyle ? 18 : 11) }) { continue }
         ctx.draw(
-            Text(layout.priceText(price)).font(mono).foregroundColor(axisText),
+            Text(layout.axisText(price)).font(mono).foregroundColor(axisText),
             at: CGPoint(x: plot.width + 5, y: y),
             anchor: .leading
         )
@@ -1494,7 +1539,7 @@ private nonisolated func drawCandleChart(_ ctx: inout GraphicsContext, frame: Ca
                          width: axisW - (serverStyle ? 4 : 1), height: tagH)
         ctx.fill(Path(roundedRect: tag, cornerRadius: serverStyle ? 3 : 2), with: .color(tint))
         ctx.draw(
-            Text(layout.priceText(layout.lastPrice))
+            Text(layout.axisText(layout.lastPrice))
                 .font(serverStyle ? ServerChartFonts.mono(10.5, bold: true) : Font.system(size: 7.5, weight: .bold, design: .monospaced))
                 .foregroundColor(.white),
             at: CGPoint(x: serverStyle ? tag.minX + 7 : tag.midX, y: tagY),
@@ -1502,12 +1547,16 @@ private nonisolated func drawCandleChart(_ ctx: inout GraphicsContext, frame: Ca
         )
     }
 
-    // Time axis
+    // Keep time labels readable when the device is narrow or the chart is panned.
+    let timeFont = serverStyle ? ServerChartFonts.mono(15) : Font.system(size: 9, design: .monospaced)
+    var lastTimeEdge: CGFloat = 0
     for label in layout.timeLabels {
         let x = (CGFloat(Double(label.index) + layout.pad) + 0.5) * step
-        guard x >= 24, x <= plot.width - 24 else { continue }
+        let halfWidth = CGFloat(label.text.count) * (serverStyle ? 4.7 : 2.9)
+        guard x - halfWidth >= lastTimeEdge, x + halfWidth <= plot.width else { continue }
+        lastTimeEdge = x + halfWidth + 6
         ctx.draw(
-            Text(label.text).font(mono).foregroundColor(axisText),
+            Text(label.text).font(timeFont).foregroundColor(axisText),
             at: CGPoint(x: x, y: plot.height + axisH / 2),
             anchor: .center
         )
@@ -1700,7 +1749,7 @@ private nonisolated func drawForwardPosition(
         let tagY = min(max(y, 6.5), plot.height - 6.5)
         let tag = CGRect(x: plot.maxX + 1, y: tagY - 6, width: axisWidth - 2, height: 12)
         context.fill(Path(roundedRect: tag, cornerRadius: 2), with: .color(item.color))
-        context.draw(Text(chartFormatPrice(item.price)).font(.system(size: 7.2, weight: .semibold, design: .monospaced)).foregroundColor(.white),
+        context.draw(Text(layout.compactAxis ? layout.axisText(item.price) : chartFormatPrice(item.price)).font(.system(size: 7.2, weight: .semibold, design: .monospaced)).foregroundColor(.white),
                      at: CGPoint(x: tag.midX, y: tagY), anchor: .center)
     }
 }
@@ -1856,7 +1905,7 @@ private struct ChartCrosshairOverlay<ZoomControls: View>: View {
                     let priceTag = CGRect(x: plot.width, y: priceTagY, width: frame.axisWidth, height: 16)
                     ctx.fill(Path(roundedRect: priceTag, cornerRadius: 2), with: .color(badgeBg))
                     ctx.draw(
-                        Text(layout.priceText(snap.price)).font(.system(size: 9, weight: .bold, design: .monospaced)).foregroundColor(.white),
+                        Text(layout.axisText(snap.price)).font(.system(size: 9, weight: .bold, design: .monospaced)).foregroundColor(.white),
                         at: CGPoint(x: priceTag.midX, y: priceTagY + 8),
                         anchor: .center
                     )
@@ -2139,7 +2188,7 @@ struct CandleChartCanvas: View {
     private var chartCanvas: some View {
         GeometryReader { geo in
             let layout = makeLayout()
-            let frame = CandleChartFrame(size: geo.size, serverStyle: serverStyle)
+            let frame = CandleChartFrame(size: geo.size, serverStyle: serverStyle, compact: layout?.compactAxis == true)
             Canvas { ctx, _ in
                 guard let layout else { return }
                 ctx.scaleBy(x: frame.scale, y: frame.scale)
@@ -3287,6 +3336,10 @@ struct CandleChartCanvas: View {
         crosshairEnabled = false
         firstAnchor = nil
         selectedTool = selectedTool == tool ? .pan : tool
+        withAnimation(.easeOut(duration: 0.15)) {
+            isDrawingRailExpanded = false
+            isServerDrawingBarExpanded = false
+        }
     }
 
     private func clearAllDrawings() {
@@ -4050,7 +4103,8 @@ struct CandleChartCanvas: View {
             intervalSeconds: intervalDuration,
             serverStyle: serverStyle,
             isLogScale: applyLogScale && lo > 0 && hi > 0,
-            priceReference: serverHeader?.priceReference
+            priceReference: serverHeader?.priceReference,
+            compactAxis: symbol.hasSuffix("IR") || symbol.hasSuffix("IRR") || symbol.hasSuffix("TMN")
         )
     }
 
