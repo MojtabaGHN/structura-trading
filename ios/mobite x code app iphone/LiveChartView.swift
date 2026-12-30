@@ -4908,6 +4908,7 @@ private struct NativeChartsView: View {
     // Persisted chart state so reopening the chart tab restores the exact symbol,
     // timeframe and layer settings instead of resetting to defaults.
     @State private var showManualDemo = false
+    @State private var showNobitex = false
     @AppStorage("charts_tab_symbol") private var symbol: String = "BTCUSDT"
     @AppStorage("charts_tab_interval") private var interval: String = "1d"
     @AppStorage("charts_tab_last_non_iran_interval") private var lastNonIranInterval: String = "1d"
@@ -5262,6 +5263,16 @@ private struct NativeChartsView: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.bottom, 8)
+            }
+        }
+        .sheet(isPresented: $showNobitex) {
+            NavigationStack {
+                NobitexPanel(initialSymbol: symbol)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("بستن") { showNobitex = false }
+                        }
+                    }
             }
         }
         .sheet(isPresented: $showManualDemo) {
@@ -5635,13 +5646,17 @@ private struct NativeChartsView: View {
                 .buttonStyle(.plain)
             }
 
-            Button {
-                showManualDemo = true
-            } label: {
-                Label("معاملهٔ دستی دمو در MT5", systemImage: "slider.horizontal.3")
-                    .font(.subheadline.bold())
-                    .frame(maxWidth: .infinity)
+            HStack {
+                Button { showManualDemo = true } label: {
+                    Label("بروکر • دمو", systemImage: "desktopcomputer")
+                        .frame(maxWidth: .infinity)
+                }
+                Button { showNobitex = true } label: {
+                    Label("نوبیتکس • مشاهده", systemImage: "chart.bar.xaxis")
+                        .frame(maxWidth: .infinity)
+                }
             }
+            .font(.subheadline.bold())
             .buttonStyle(.bordered)
 
             // Always-Visible 3-Tab Category Picker (Zero Horizontal Scroll) + Collapsible Quick Symbol Strip

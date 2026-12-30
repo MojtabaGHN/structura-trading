@@ -1,3 +1,4 @@
+import CryptoKit
 import SwiftUI
 import Foundation
 
@@ -422,5 +423,197 @@ private struct DemoAlertSettings: View {
             Text("هشدار داخل برنامه هنگام اتصال به مک نمایش داده می‌شود. برای تلگرام مک و ربات باید فعال باشند.")
                 .font(.footnote).foregroundStyle(.secondary)
         }
+    }
+}
+
+
+private final class NobitexRedirectGuard: NSObject, URLSessionTaskDelegate {
+    nonisolated func urlSession(_ session: URLSession, task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
+private struct NobitexSnapshot {
+    struct Market: Decodable {
+        let maxLeverage: String
+        let buyEnabled, sellEnabled: Bool
+    }
+    struct Book: Decodable {
+        let bids, asks: [[String]]
+        var spread: Double? {
+            guard let b = bids.first?.first, let a = asks.first?.first,
+                  let bid = Double(b), let ask = Double(a), bid > 0, ask >= bid, ask.isFinite else { return nil }
+            return 200 * (ask - bid) / (ask + bid)
+        }
+    }
+    struct Position: Decodable, Identifiable {
+        let id: Int
+        let srcCurrency, dstCurrency, side, status: String
+        let leverage: String?
+    }
+    struct Positions: Decodable {
+        let positions: [Position]
+        let hasNext: Bool?
+    }
+    struct Wallets: Decodable {
+        struct Wallet: Decodable { let balance: String }
+        let wallets: [String: Wallet]
+    }
+    struct Markets: Decodable { let markets: [String: Market] }
+    let markets: [String: Market]
+    let books: [String: Book]
+    let positions: Positions?
+    let balance: String?
+    let updated = Date()
+
+    static func load(secret: String) async throws -> Self {
+        let session = URLSession(configuration: .ephemeral, delegate: NobitexRedirectGuard(), delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        func encoded(_ data: Data) -> String {
+            data.base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
+        }
+        func read(_ path: String, body: String = "", authenticated: Bool = true) async throws -> Data {
+            guard let url = URL(string: "https://apiv2.nobitex.ir" + path) else { throw URLError(.badURL) }
+            var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+            request.setValue("TraderBot/Structura-1.0", forHTTPHeaderField: "User-Agent")
+            let method = body.isEmpty ? "GET" : "POST"
+            request.httpMethod = method
+            if !body.isEmpty {
+                request.httpBody = Data(body.utf8)
+                request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            }
+            if authenticated && !secret.isEmpty {
+                let base = secret.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+                guard let bytes = Data(base64Encoded: base.count == 43 ? base + "=" : base),
+                      let key = try? Curve25519.Signing.PrivateKey(rawRepresentation: bytes) else {
+                    throw URLError(.userAuthenticationRequired)
+                }
+                let timestamp = String(Int(Date().timeIntervalSince1970))
+                let signature = try key.signature(for: Data((timestamp + method + path + body).utf8))
+                request.setValue(encoded(key.publicKey.rawRepresentation), forHTTPHeaderField: "Nobitex-Key")
+                request.setValue(encoded(signature), forHTTPHeaderField: "Nobitex-Signature")
+                request.setValue(timestamp, forHTTPHeaderField: "Nobitex-Timestamp")
+            }
+            let (data, response) = try await session.data(for: request)
+            let code = (response as? HTTPURLResponse)?.statusCode
+            if code == 401 || code == 403 { throw URLError(.userAuthenticationRequired) }
+            guard code == 200, var json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  json.removeValue(forKey: "status") as? String == "ok" else { throw URLError(.badServerResponse) }
+            return try JSONSerialization.data(withJSONObject: json)
+        }
+        let decoder = JSONDecoder()
+        let markets = try decoder.decode(Markets.self, from: await read("/margin/markets/list")).markets
+        let books = try decoder.decode([String: Book].self, from: await read("/v3/orderbook/all", authenticated: false))
+        if secret.isEmpty { return Self(markets: markets, books: books, positions: nil, balance: nil) }
+        let wallet = try decoder.decode(Wallets.self, from: await read("/v2/wallets", body: #"{"currencies":"usdt","type":"margin"}"#))
+        let positions = try decoder.decode(Positions.self, from: await read("/positions/list?status=active"))
+        return Self(markets: markets, books: books, positions: positions, balance: wallet.wallets["usdt"]?.balance)
+    }
+}
+
+struct NobitexPanel: View {
+    var initialSymbol = ""
+    @State private var snapshot: NobitexSnapshot?
+    @State private var secret = ""
+    @State private var query = ""
+    @State private var message = ""
+    @State private var loading = false
+    @State private var revision = 0
+    @State private var accountMode = false
+    @Environment(\.scenePhase) private var phase
+
+    var body: some View {
+        List {
+            Section("نوبیتکس • فقط مشاهده") {
+                Text("برای مشاهدهٔ حساب، فقط Secret Key کلید خواندنی را وارد کنید. کلید با خروج از صفحه یا رفتن به پس‌زمینه پاک می‌شود.")
+                    .font(.footnote).foregroundStyle(.secondary)
+                SecureField("Secret Key", text: $secret)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    .environment(\.layoutDirection, .leftToRight)
+                    .disabled(accountMode || loading)
+                if !accountMode {
+                    Button("بررسی حساب واقعی") { accountMode = true; revision += 1 }
+                        .disabled(secret.isEmpty || loading)
+                } else {
+                    Button("قطع اتصال و پاک کردن کلید") { reset() }
+                }
+                if loading { ProgressView() }
+                if !message.isEmpty { Text(message).foregroundStyle(.orange) }
+                if let snapshot {
+                    LabeledContent("آخرین دریافت", value: snapshot.updated.formatted(date: .omitted, time: .standard))
+                    if let active = snapshot.positions {
+                        LabeledContent("موجودی تعهدی USDT", value: snapshot.balance ?? "—")
+                        Text("موقعیت‌های فعال")
+                        if active.positions.isEmpty { Text("موقعیت فعالی ندارید.") }
+                        ForEach(active.positions) { position in
+                            LabeledContent(position.srcCurrency.uppercased() + "/" + position.dstCurrency.uppercased(),
+                                           value: position.side + " • " + (position.leverage ?? "—") + "×")
+                        }
+                        if active.hasNext == true { Text("فقط صفحهٔ اول نمایش داده شده است.") }
+                    } else { Text("اطلاعات عمومی بازار • اهرم حساب می‌تواند متفاوت باشد.") }
+                }
+            }
+            if let snapshot {
+                let symbols = snapshot.markets.keys.filter { $0.hasSuffix("USDT") }.sorted()
+                Section("تعهدی تتری • \(symbols.count) بازار") {
+                    TextField("جستجوی نماد", text: $query).autocorrectionDisabled()
+                    ForEach(symbols.filter { query.isEmpty || $0.localizedCaseInsensitiveContains(query) }, id: \.self) { symbol in
+                        if let market = snapshot.markets[symbol] {
+                            let book = snapshot.books[symbol]
+                            VStack(alignment: .leading, spacing: 5) {
+                                HStack {
+                                    Text(verbatim: symbol).bold()
+                                    Spacer()
+                                    Text("سقف اهرم \(market.maxLeverage)×")
+                                }
+                                Text("Bid \(book?.bids.first?.first ?? "—")  ·  Ask \(book?.asks.first?.first ?? "—")")
+                                    .monospacedDigit().environment(\.layoutDirection, .leftToRight)
+                                if let spread = book?.spread {
+                                    Text("اسپرد \(mtNumber(spread, digits: 4))٪")
+                                } else { Text("قیمت دوطرفه موجود نیست") }
+                                if !market.buyEnabled { Text("خرید غیرفعال") }
+                                if !market.sellEnabled { Text("فروش غیرفعال") }
+                            }.font(.subheadline)
+                        }
+                    }
+                }
+            }
+        }
+        .navigationTitle("نوبیتکس")
+        .environment(\.layoutDirection, .rightToLeft)
+        .toolbar {
+            Button("تازه‌سازی", systemImage: "arrow.clockwise") { revision += 1 }.disabled(loading)
+        }
+        .onAppear { query = initialSymbol.uppercased().replacingOccurrences(of: "/", with: "") }
+        .onDisappear { reset() }
+        .onChange(of: phase) { if phase == .background { reset() } }
+        .task(id: revision) {
+            let current = revision
+            loading = true
+            message = ""
+            defer { if current == revision { loading = false } }
+            do {
+                let result = try await NobitexSnapshot.load(secret: accountMode ? secret.trimmingCharacters(in: .whitespacesAndNewlines) : "")
+                guard !Task.isCancelled, current == revision else { return }
+                snapshot = result
+            } catch {
+                guard !Task.isCancelled, current == revision else { return }
+                snapshot = nil
+                message = (error as? URLError)?.code == .userAuthenticationRequired
+                    ? String(localized: "کلید خواندنی و IP مجاز آیفون را بررسی کنید.")
+                    : String(localized: "دریافت اطلاعات ناموفق بود. دوباره تلاش کنید.")
+                secret = ""
+                accountMode = false
+            }
+        }
+    }
+
+    private func reset() {
+        secret = ""
+        snapshot = nil
+        accountMode = false
+        revision += 1
     }
 }

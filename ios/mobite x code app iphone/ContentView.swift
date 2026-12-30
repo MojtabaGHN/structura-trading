@@ -5332,7 +5332,12 @@ struct SettingsSheet: View {
                     NavigationLink {
                         MT5SettingsView()
                     } label: {
-                        Label("متاتریدر ۵ (حساب آزمایشی)", systemImage: "desktopcomputer")
+                        Label("بروکر • متاتریدر ۵ (دمو)", systemImage: "desktopcomputer")
+                    }
+                    NavigationLink {
+                        NobitexPanel()
+                    } label: {
+                        Label("نوبیتکس • تعهدی (فقط مشاهده)", systemImage: "chart.bar.xaxis")
                     }
                     NavigationLink {
                         HyperliquidSettingsView()
