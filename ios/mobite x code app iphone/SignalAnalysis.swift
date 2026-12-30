@@ -199,7 +199,7 @@ nonisolated struct AnalysisGeometry: Codable {
     nonisolated func resolvedTrendlineBreak(in candles: [Candle], intervalSeconds: Double = 300) -> AnalysisTrendlineBreak? {
         if let trendlineBreak { return trendlineBreak }
         guard candles.count >= 12 else { return nil }
-        let tol = max(intervalSeconds, 60)
+        let tol = max(intervalSeconds, 1) * 0.5
         if let wave = self.wave,
            let oriIdx = candles.firstIndex(where: { abs($0.time - wave.origin.time) <= tol }),
            let extIdx = candles.firstIndex(where: { abs($0.time - wave.extreme.time) <= tol }) {
@@ -1407,15 +1407,16 @@ enum LocalStructureOverlay {
                     for k in (a + 1)..<breakIdx {
                         let lineK = pA + slope * Double(k - a)
                         let edge = isBull ? candles[k].high : candles[k].low
-                        if abs(edge - lineK) <= touchBand && k - lastTouch >= 2 {
+                        // Count separate contacts, not every other bar riding the line.
+                        let previousEdge = isBull ? candles[k - 1].high : candles[k - 1].low
+                        let separated = abs(previousEdge - (lineK - slope)) > touchBand
+                        if abs(edge - lineK) <= touchBand && separated && k - lastTouch >= 2 {
                             touchIndices.append(k)
                             lastTouch = k
                         }
                     }
                 }
-                if !touchIndices.contains(j), let prevT = touchIndices.last, j - prevT >= 1 {
-                    touchIndices.append(j)
-                }
+
                 guard touchIndices.count >= 2 else { continue }
 
                 let secondTouchIdx = touchIndices[1]
@@ -2191,7 +2192,7 @@ nonisolated func drawSignalAnalysis(_ context: inout GraphicsContext, geometry: 
     }
 
     // Auto-detected Pullback Trendline Break ("شکست خط روند اصلاحی")
-    let resolvedTrendline = geometry.resolvedTrendlineBreak(in: candles, intervalSeconds: intervalSeconds)
+    let resolvedTrendline = geometry.trendlineBreak
 
     if let tl = resolvedTrendline, tl.endTime >= candles[0].time, tl.startTime <= candles[candles.count - 1].time {
         let tlColor = analysisColor(tl.colorHex, fallback: Color(red: 0.008, green: 0.518, blue: 0.780))

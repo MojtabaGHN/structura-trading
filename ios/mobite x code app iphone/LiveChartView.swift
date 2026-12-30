@@ -1739,7 +1739,7 @@ nonisolated enum DrawingTool: String, Codable, CaseIterable {
         case .shortPosition: return "پوزیشن فروش (Short)"
         case .ruler: return "متر (اندازه‌گیری)"
         case .brush: return "قلم آزاد (رسم دستی)"
-        case .eraser: return "پاک کردن همه رسم‌ها"
+        case .eraser: return "پاک کردن یک رسم"
         }
     }
 
@@ -2278,8 +2278,6 @@ struct CandleChartCanvas: View {
                         case .drawing:
                             if selectedTool == .brush, let layout {
                                 appendBrushPoint(at: frame.local(value.location), plot: frame.plotSize, layout: layout)
-                            } else if selectedTool == .eraser, let layout {
-                                eraseDrawing(at: frame.local(value.location), plot: frame.plotSize, layout: layout)
                             }
                         case .dragTarget:
                             if let pos = position, let layout = makeLayout(), let onTargetPriceDrag {
@@ -2385,6 +2383,7 @@ struct CandleChartCanvas: View {
                         }
                     }
                     .onEnded { value in
+                        guard pinchBase == nil, activeDrag != nil || longPressCrosshairActive else { return }
                         let mode: ChartDragMode = longPressCrosshairActive
                             ? .crosshair
                             : (activeDrag ?? dragMode(at: value.startLocation, frame: frame))
@@ -2394,7 +2393,14 @@ struct CandleChartCanvas: View {
                             } else if selectedTool == .eraser {
                                 eraseDrawing(at: frame.local(value.location), plot: frame.plotSize, layout: layout)
                             } else {
-                                addAnchor(at: frame.local(value.location), plot: frame.plotSize, layout: layout)
+                                let end = frame.local(value.location)
+                                let start = frame.local(value.startLocation)
+                                if selectedTool == .trend, firstAnchor == nil,
+                                   hypot(value.translation.width, value.translation.height) >= 6,
+                                   anchor(at: end, plot: frame.plotSize, layout: layout) != nil {
+                                    firstAnchor = anchor(at: start, plot: frame.plotSize, layout: layout)
+                                }
+                                addAnchor(at: end, plot: frame.plotSize, layout: layout)
                             }
                         } else if case .dragManualTarget = mode {
                             saveDrawings()
@@ -2437,9 +2443,12 @@ struct CandleChartCanvas: View {
                             let anchorX = Double(value.startAnchor.x * geo.size.width - frame.origin.x * frame.scale)
                             let plotW = max(1.0, Double(frame.plotSize.width * frame.scale))
                             let plotFrac = min(max(anchorX / plotW, 0), 1)
-                            let candleSlots = max(Double(visibleCount), 1)
-                            let totalSlots = candleSlots + Double(trailingSlots)
-                            pinchAnchorU = min(max(plotFrac * totalSlots / candleSlots, 0), 1)
+                            pinchAnchorU = plotFrac
+                            activeBrushPoints = []
+                            lastBrushPoint = nil
+                            priceScaleBase = nil
+                            timeScaleBase = nil
+                            timeScaleScrollBackBase = nil
                         }
                         let base = pinchBase ?? visibleCount
                         let startSB = pinchScrollBackBase ?? scrollBack
@@ -2449,10 +2458,9 @@ struct CandleChartCanvas: View {
                         let updated = min(max(base / Double(max(value.magnification, 0.05)), 15), visibleLimit)
                         if visibleCount != updated {
                             visibleCount = updated
-                            if abs(startSB) > 0.5 {
-                                let rawSB = startSB + (1.0 - u) * (base - updated)
-                                scrollBack = min(max(rawSB, -futureLimit), maximumScrollBack)
-                            }
+                            // Keep the bar under the fingers fixed even at the live edge.
+                            let rawSB = startSB + (1 - u) * (base.rounded() - updated.rounded())
+                            scrollBack = min(max(rawSB, -futureLimit), maximumScrollBack)
                         }
                     }
                     .onEnded { _ in
@@ -3032,13 +3040,7 @@ struct CandleChartCanvas: View {
                     ForEach(DrawingTool.toolbarTools, id: \.self) { tool in
                         let isSelected = selectedTool == tool
                         Button {
-                            if tool == .eraser {
-                                clearAllDrawings()
-                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            } else {
-                                selectedTool = tool
-                                firstAnchor = nil
-                            }
+                            selectDrawingTool(tool)
                         } label: {
                             Image(systemName: tool.systemImage)
                                 .font(.system(size: 11.5, weight: isSelected ? .bold : .medium))
@@ -3139,13 +3141,7 @@ struct CandleChartCanvas: View {
                                 ForEach(DrawingTool.toolbarTools, id: \.self) { tool in
                                     let isSelected = selectedTool == tool
                                     Button {
-                                        if tool == .eraser {
-                                            clearAllDrawings()
-                                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                        } else {
-                                            selectedTool = tool
-                                            firstAnchor = nil
-                                        }
+                                        selectDrawingTool(tool)
                                     } label: {
                                         Image(systemName: tool.systemImage)
                                             .font(.system(size: 11.5, weight: isSelected ? .bold : .medium))
@@ -3234,12 +3230,7 @@ struct CandleChartCanvas: View {
             Menu {
                 ForEach(DrawingTool.toolbarTools, id: \.self) { tool in
                     Button(String(localized: tool.title)) {
-                        if tool == .eraser {
-                            clearAllDrawings()
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        } else {
-                            selectedTool = tool
-                        }
+                        selectDrawingTool(tool)
                     }
                 }
             } label: {
@@ -3288,6 +3279,12 @@ struct CandleChartCanvas: View {
         guard !drawings.isEmpty else { return }
         drawings.removeLast()
         saveDrawings()
+    }
+
+    private func selectDrawingTool(_ tool: DrawingTool) {
+        crosshairEnabled = false
+        firstAnchor = nil
+        selectedTool = selectedTool == tool ? .pan : tool
     }
 
     private func clearAllDrawings() {
@@ -3512,7 +3509,13 @@ struct CandleChartCanvas: View {
                 saveDrawings()
                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
             } else {
+                if selectedTool == .trend {
+                    let dx = plotX(for: firstAnchor.time, plotWidth: plot.width, layout: layout) - point.x
+                    let dy = plot.height * CGFloat(layout.yFraction(for: firstAnchor.price)) - point.y
+                    guard hypot(dx, dy) >= 3 else { return }
+                }
                 drawings.append(ChartDrawing(tool: selectedTool, first: firstAnchor, second: anchor))
+                if selectedTool == .trend { selectedTool = .pan }
                 self.firstAnchor = nil
                 saveDrawings()
             }
@@ -4389,7 +4392,11 @@ struct LiveChartPanel: View {
             )
             if (signal == nil || !usesServerStyle) && customServerHeader == nil { header }
             panelChartPlot(
-                effectiveAnalysis: effectiveAnalysis,
+                effectiveAnalysis: effectiveAnalysis.map { geometry in
+                    var resolved = geometry
+                    resolved.trendlineBreak = tlBreak
+                    return resolved
+                },
                 approach: approach,
                 panelUseLog: panelUseLog
             )
