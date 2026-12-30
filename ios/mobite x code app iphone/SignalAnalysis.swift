@@ -456,7 +456,7 @@ enum PairConfluenceService {
     static func fetch(baseURL: String, symbol: String, timeframe: String) async -> PairConfluenceSnapshot? {
         let trimmed = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard !trimmed.isEmpty, !symbol.isEmpty else { return nil }
-        let key = "\(trimmed)|\(symbol.uppercased())|\(timeframe.lowercased())"
+        let key = "\(trimmed)|\(symbol.uppercased())|\(timeframe)"
         if let hit = await cache.get(key) { return hit }
         guard var comps = URLComponents(string: trimmed + "/api/confluence") else { return nil }
         comps.queryItems = [

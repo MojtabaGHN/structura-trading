@@ -298,6 +298,7 @@ export function normalizeFeedQueryFilters(raw: Record<string, unknown>): FeedQue
   const category: FeedQueryFilters['category'] =
     catRaw === 'crypto' ||
     catRaw === 'crypto_btc' ||
+    catRaw === 'crypto_irr' ||
     catRaw === 'stocks' ||
     catRaw === 'forex' ||
     catRaw === 'indices' ||

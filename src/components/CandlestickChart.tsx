@@ -455,7 +455,10 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       chart.timeScale(),
       series,
       darkModeRef.current,
-      timeframeRef.current === '4h' || timeframeRef.current === '1d',
+      timeframeRef.current === '4h' ||
+        timeframeRef.current === '1d' ||
+        timeframeRef.current === '1w' ||
+        timeframeRef.current === '1M',
       trendlineBreakRef.current
     );
 
@@ -676,7 +679,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       },
       timeScale: {
         borderColor: darkMode ? '#2A2E39' : '#E0E3EB',
-        timeVisible: timeframe !== '1d',
+        timeVisible: timeframe !== '1d' && timeframe !== '1w' && timeframe !== '1M',
         secondsVisible: false,
         rightOffset: 12,
         barSpacing: 7,
@@ -827,7 +830,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       },
       timeScale: {
         borderColor: darkMode ? '#2A2E39' : '#E0E3EB',
-        timeVisible: timeframe !== '1d',
+        timeVisible: timeframe !== '1d' && timeframe !== '1w' && timeframe !== '1M',
         secondsVisible: false,
       },
     });
@@ -864,7 +867,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
                 formatter: (p: number) =>
                   Math.abs(p) >= 1000 ? `${(p / 1000).toFixed(2)}T` : `${p.toFixed(2)}B`,
               }
-            : symInfo.unit === 'irr' || symInfo.category === 'iran_stocks'
+            : symInfo.unit === 'irr' || symInfo.unit === 'tmn' || symInfo.category === 'iran_stocks'
               ? {
                   type: 'custom',
                   minMove: symInfo.minMove,

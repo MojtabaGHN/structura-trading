@@ -4725,7 +4725,7 @@ private struct PairedSignalChartSheet: View {
     @State private var loadingConfluenceTfs: Set<String> = []
 
     private let timeframes: [(id: String, label: String)] = [
-        ("5m", "5m"), ("15m", "15m"), ("30m", "30m"), ("4h", "4H"), ("1d", "1D")
+        ("5m", "5m"), ("15m", "15m"), ("30m", "30m"), ("4h", "4H"), ("1d", "1D"), ("1w", "1W"), ("1M", "1M")
     ]
 
     init(

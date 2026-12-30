@@ -1,6 +1,13 @@
 import type { TimeframeId } from '../types/market.ts';
 
-export type SymbolCategory = 'crypto' | 'crypto_btc' | 'stocks' | 'forex' | 'indices' | 'iran_stocks';
+export type SymbolCategory =
+  | 'crypto'
+  | 'crypto_btc'
+  | 'crypto_irr'
+  | 'stocks'
+  | 'forex'
+  | 'indices'
+  | 'iran_stocks';
 
 export interface SymbolDefinition {
   id: string;
@@ -10,10 +17,18 @@ export interface SymbolDefinition {
   category: SymbolCategory;
   exchange: string;
   quote: string;
-  provider: 'binance' | 'btc_cross' | 'yahoo' | 'index' | 'iran_gold' | 'brsapi';
+  provider:
+    | 'binance'
+    | 'btc_cross'
+    | 'yahoo'
+    | 'index'
+    | 'iran_gold'
+    | 'iran_fx'
+    | 'iran_crypto'
+    | 'brsapi';
   upstreamSymbol?: string;
   supportedTimeframes?: TimeframeId[];
-  unit?: 'usd' | 'percent' | 'billions' | 'irr';
+  unit?: 'usd' | 'percent' | 'billions' | 'irr' | 'tmn';
   precision: number;
   minMove: number;
   hasReferenceStudy?: boolean;
@@ -25,9 +40,10 @@ export const SYMBOL_CATEGORIES: Array<{ id: 'all' | SymbolCategory; label: strin
   { id: 'all', label: 'همه' },
   { id: 'crypto', label: '۴۹ کریپتو (USDT)' },
   { id: 'crypto_btc', label: '۴۸ کریپتو (BTC)' },
+  { id: 'crypto_irr', label: '۲۰ نوبیتکس (ریال)' },
   { id: 'iran_stocks', label: 'بورس ایران' },
   { id: 'stocks', label: 'سهام آمریکا' },
-  { id: 'forex', label: 'فارکس و طلا' },
+  { id: 'forex', label: 'فارکس، طلا و ارز ایران' },
   { id: 'indices', label: 'دامیننس و توتال' },
 ];
 
@@ -154,6 +170,32 @@ export const SYMBOL_CATALOG: SymbolDefinition[] = [
     unit: 'irr',
     precision: 0,
     minMove: 1000,
+  },
+  {
+    id: 'USDTTMN',
+    ticker: 'USDT/TMN',
+    name: 'Tether / Iranian Toman',
+    faName: 'تتر / تومان',
+    category: 'forex',
+    exchange: 'Wallex / Bitpin',
+    quote: 'TMN',
+    provider: 'iran_fx',
+    unit: 'tmn',
+    precision: 0,
+    minMove: 10,
+  },
+  {
+    id: 'USDTMN',
+    ticker: 'USD/TMN',
+    name: 'US Dollar / Iranian Toman',
+    faName: 'دلار آزاد / تومان',
+    category: 'forex',
+    exchange: 'TGJU',
+    quote: 'TMN',
+    provider: 'iran_fx',
+    unit: 'tmn',
+    precision: 0,
+    minMove: 10,
   },
   {
     id: 'XAGUSD',
@@ -524,6 +566,53 @@ const CRYPTO_BTC_PAIRS: SymbolDefinition[] = SYMBOL_CATALOG.filter(
 
 SYMBOL_CATALOG.push(...CRYPTO_BTC_PAIRS);
 
+// ─── 5. Top 20 High-Volume Nobitex Cryptocurrencies Priced in Iranian Rial (IRR) ───
+const NOBITEX_RIAL_SPECS: Array<{
+  base: string;
+  upstream: string;
+  name: string;
+  faName: string;
+  minMove: number;
+}> = [
+  { base: 'BTC', upstream: 'BTCUSDT', name: 'Bitcoin', faName: 'بیت‌کوین', minMove: 10000 },
+  { base: 'ETH', upstream: 'ETHUSDT', name: 'Ethereum', faName: 'اتریوم', minMove: 1000 },
+  { base: 'SOL', upstream: 'SOLUSDT', name: 'Solana', faName: 'سولانا', minMove: 1000 },
+  { base: 'XRP', upstream: 'XRPUSDT', name: 'XRP', faName: 'ریپل', minMove: 100 },
+  { base: 'BNB', upstream: 'BNBUSDT', name: 'BNB', faName: 'بایننس کوین', minMove: 1000 },
+  { base: 'TRX', upstream: 'TRXUSDT', name: 'TRON', faName: 'ترون', minMove: 10 },
+  { base: 'DOGE', upstream: 'DOGEUSDT', name: 'Dogecoin', faName: 'دوج‌کوین', minMove: 10 },
+  { base: 'ADA', upstream: 'ADAUSDT', name: 'Cardano', faName: 'کاردانو', minMove: 100 },
+  { base: 'TON', upstream: 'TONUSDT', name: 'Toncoin', faName: 'تون‌کوین', minMove: 100 },
+  { base: 'SHIB', upstream: 'SHIBUSDT', name: 'Shiba Inu', faName: 'شیبا اینو', minMove: 1 },
+  { base: 'LTC', upstream: 'LTCUSDT', name: 'Litecoin', faName: 'لایت‌کوین', minMove: 1000 },
+  { base: 'BCH', upstream: 'BCHUSDT', name: 'Bitcoin Cash', faName: 'بیت‌کوین کش', minMove: 1000 },
+  { base: 'LINK', upstream: 'LINKUSDT', name: 'Chainlink', faName: 'چین‌لینک', minMove: 100 },
+  { base: 'AVAX', upstream: 'AVAXUSDT', name: 'Avalanche', faName: 'آوالانچ', minMove: 100 },
+  { base: 'DOT', upstream: 'DOTUSDT', name: 'Polkadot', faName: 'پولکادات', minMove: 100 },
+  { base: 'XLM', upstream: 'XLMUSDT', name: 'Stellar', faName: 'استلار', minMove: 10 },
+  { base: 'SUI', upstream: 'SUIUSDT', name: 'Sui', faName: 'سویی', minMove: 100 },
+  { base: 'NEAR', upstream: 'NEARUSDT', name: 'NEAR Protocol', faName: 'نیر پروتکل', minMove: 100 },
+  { base: 'UNI', upstream: 'UNIUSDT', name: 'Uniswap', faName: 'یونی‌سواپ', minMove: 100 },
+  { base: 'AAVE', upstream: 'AAVEUSDT', name: 'Aave', faName: 'آوه', minMove: 1000 },
+];
+
+const NOBITEX_RIAL_PAIRS: SymbolDefinition[] = NOBITEX_RIAL_SPECS.map((spec) => ({
+  id: `${spec.base}IRR`,
+  ticker: `${spec.base}/IRR`,
+  name: `${spec.name} / Rial`,
+  faName: `${spec.faName} (ریال نوبیتکس)`,
+  category: 'crypto_irr' as const,
+  exchange: 'Nobitex',
+  quote: 'IRR',
+  provider: 'iran_crypto' as const,
+  upstreamSymbol: spec.upstream,
+  unit: 'irr' as const,
+  precision: 0,
+  minMove: spec.minMove,
+}));
+
+SYMBOL_CATALOG.push(...NOBITEX_RIAL_PAIRS);
+
 export const SYMBOL_MAP: Record<string, SymbolDefinition> = Object.fromEntries(
   SYMBOL_CATALOG.map((item) => [item.id, item])
 );
@@ -683,10 +772,22 @@ export function normalizeSymbolId(raw: string): string {
   } catch {
     // Keep original string if percent-encoding is malformed
   }
-  const stripped = s.replace(/^(?:TSE|IR):/i, '').trim();
+  const stripped = s.replace(/^(?:TSE|IR|NOBITEX):/i, '').trim();
   if (SYMBOL_MAP[stripped]) return stripped;
   const upperStripped = stripped.toUpperCase();
   if (SYMBOL_MAP[upperStripped]) return upperStripped;
+  const compactUpper = upperStripped.replace(/[/\-\s_]/g, '');
+  if (SYMBOL_MAP[compactUpper]) return compactUpper;
+  if (compactUpper === 'USDTIRT' || compactUpper === 'USDTIRR' || compactUpper === 'TETHER') {
+    return 'USDTTMN';
+  }
+  if (compactUpper === 'USDIRT' || compactUpper === 'USDIRR' || compactUpper === 'DOLLAR') {
+    return 'USDTMN';
+  }
+  if (compactUpper.endsWith('IRT') || compactUpper.endsWith('RLS')) {
+    const irrAlias = `${compactUpper.slice(0, -3)}IRR`;
+    if (SYMBOL_MAP[irrAlias]) return irrAlias;
+  }
   const upperRaw = s.toUpperCase();
   if (SYMBOL_MAP[upperRaw]) return upperRaw;
   const faNormalized = stripped.replace(/\u064A/g, '\u06CC').replace(/\u0643/g, '\u06A9');

@@ -189,6 +189,8 @@ const TF_STEP_SECONDS: Record<TimeframeId, number> = {
   '30m': 1800,
   '4h': 14400,
   '1d': 86400,
+  '1w': 604800,
+  '1M': 2592000,
 };
 
 // Multi-timeframe structural waypoint blueprints aligned across 1D -> 4H -> 30m -> 15m -> 5m
@@ -465,6 +467,8 @@ const EMPTY_TF_MAP: Record<TimeframeId, Candle[]> = {
   '30m': [],
   '4h': [],
   '1d': [],
+  '1w': [],
+  '1M': [],
 };
 
 export function hasReferenceCycle(symbol: SymbolId): symbol is ReferenceSymbolId {
@@ -485,6 +489,8 @@ export function getCycleCandlesByTimeframe(symbol: SymbolId): Record<TimeframeId
     '30m': [],
     '4h': [],
     '1d': [],
+    '1w': [],
+    '1M': [],
   };
   (Object.keys(bp) as TimeframeId[]).forEach((tf) => {
     const cfg = bp[tf];

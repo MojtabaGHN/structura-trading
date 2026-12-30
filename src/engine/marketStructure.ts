@@ -148,7 +148,7 @@ const SENSITIVITY_CONFIG: Record<SensitivityMode, SensitivityConfig> = {
   },
 };
 
-export const TIMEFRAME_ORDER: TimeframeId[] = ['1d', '4h', '30m', '15m', '5m'];
+export const TIMEFRAME_ORDER: TimeframeId[] = ['1M', '1w', '1d', '4h', '30m', '15m', '5m'];
 
 export const TIMEFRAME_LABELS: Record<TimeframeId, string> = {
   '5m': '5m',
@@ -156,6 +156,8 @@ export const TIMEFRAME_LABELS: Record<TimeframeId, string> = {
   '30m': '30m',
   '4h': '4H',
   '1d': '1D',
+  '1w': '1W',
+  '1M': '1M',
 };
 
 function computeAtrSeries(candles: Candle[], period = 20): number[] {
@@ -2912,6 +2914,8 @@ export const CHOCH_TF_LABELS: Record<TimeframeId, string> = {
   '30m': '30m',
   '4h': '4H',
   '1d': 'D',
+  '1w': 'W',
+  '1M': 'M',
 };
 
 const TIMEFRAME_SECONDS: Record<TimeframeId, number> = {
@@ -2920,6 +2924,8 @@ const TIMEFRAME_SECONDS: Record<TimeframeId, number> = {
   '30m': 1800,
   '4h': 14400,
   '1d': 86400,
+  '1w': 604800,
+  '1M': 2592000,
 };
 
 /**
@@ -4097,7 +4103,7 @@ export function formatPrice(price: number, symbol: string): string {
     return `$${price.toFixed(2)}B`;
   }
 
-  if (info.unit === 'irr' || info.category === 'iran_stocks') {
+  if (info.unit === 'irr' || info.unit === 'tmn' || info.category === 'iran_stocks') {
     return Math.round(price).toLocaleString('en-US');
   }
 

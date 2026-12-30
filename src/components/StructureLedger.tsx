@@ -28,7 +28,7 @@ function formatEventDate(unixSec: number, tf: TimeframeId): string {
   const d = new Date(unixSec * 1000);
   const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
   const base = `${String(d.getUTCDate()).padStart(2, '0')} ${months[d.getUTCMonth()]} ${String(d.getUTCFullYear()).slice(-2)}`;
-  if (tf === '1d') return base;
+  if (tf === '1d' || tf === '1w' || tf === '1M') return base;
   return `${base} ${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}`;
 }
 

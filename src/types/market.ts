@@ -6,7 +6,7 @@ import type { AnalysisTrendlineBreak, ChartAnalysisGeometry } from '../engine/si
 
 export type SymbolId = string;
 
-export type TimeframeId = '5m' | '15m' | '30m' | '4h' | '1d';
+export type TimeframeId = '5m' | '15m' | '30m' | '4h' | '1d' | '1w' | '1M';
 
 export type SensitivityMode = 'strict' | 'balanced' | 'internal';
 
@@ -367,7 +367,7 @@ export interface OteScanHit {
   symbol: SymbolId;
   ticker: string;
   faName: string;
-  category: 'crypto' | 'crypto_btc' | 'stocks' | 'forex' | 'indices' | 'iran_stocks';
+  category: 'crypto' | 'crypto_btc' | 'crypto_irr' | 'stocks' | 'forex' | 'indices' | 'iran_stocks';
   timeframe: TimeframeId;
   tfLabel: string;
   kind: 'BOS' | 'CHoCH';

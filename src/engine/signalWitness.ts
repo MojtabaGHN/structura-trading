@@ -44,7 +44,7 @@ function shortPairLabel(pairSymbol?: string, pairTicker?: string): string {
 }
 
 function isCryptoOrIndexSymbol(symbol?: string, category?: OteScanHit['category']): boolean {
-  if (category === 'crypto' || category === 'crypto_btc' || category === 'indices') {
+  if (category === 'crypto' || category === 'crypto_btc' || category === 'crypto_irr' || category === 'indices') {
     return true;
   }
   if (category === 'forex' || category === 'stocks' || category === 'iran_stocks') {

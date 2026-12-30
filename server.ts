@@ -10,6 +10,7 @@ import {
   getWitnessSymbols,
   normalizeSymbolId,
   SYMBOL_CATALOG,
+  SYMBOL_CATEGORIES,
   SYMBOL_MAP,
   type SymbolDefinition,
 } from './src/engine/symbolCatalog.ts';
@@ -146,7 +147,7 @@ interface CandleRecord {
   volume: number;
 }
 
-const VALID_INTERVALS = new Set(['5m', '15m', '30m', '4h', '1d']);
+const VALID_INTERVALS = new Set(['5m', '15m', '30m', '4h', '1d', '1w', '1M']);
 
 const INTERVAL_MS: Record<string, number> = {
   '5m': 5 * 60 * 1000,
@@ -154,7 +155,48 @@ const INTERVAL_MS: Record<string, number> = {
   '30m': 30 * 60 * 1000,
   '4h': 4 * 60 * 60 * 1000,
   '1d': 24 * 60 * 60 * 1000,
+  '1w': 7 * 24 * 60 * 60 * 1000,
+  '1M': 30 * 24 * 60 * 60 * 1000,
 };
+
+function normalizeInterval(raw: unknown, fallback = '1d'): string {
+  const trimmed = String(raw ?? fallback).trim();
+  if (!trimmed) return fallback;
+  const lower = trimmed.toLowerCase();
+  if (trimmed === '1M' || lower === '1mo' || lower === 'monthly') {
+    return '1M';
+  }
+  return lower;
+}
+
+function aggregateDailyCandles(daily: CandleRecord[], interval: '1w' | '1M'): CandleRecord[] {
+  const sorted = dedupeAndSort(daily);
+  if (sorted.length === 0) return [];
+  const buckets = new Map<number, CandleRecord>();
+  for (const bar of sorted) {
+    const d = new Date(bar.time * 1000);
+    let bucketSec: number;
+    if (interval === '1w') {
+      const utcDay = d.getUTCDay(); // 0=Sun..6=Sat
+      const daysSinceMonday = (utcDay + 6) % 7;
+      bucketSec = Math.floor(
+        Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - daysSinceMonday) / 1000
+      );
+    } else {
+      bucketSec = Math.floor(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1) / 1000);
+    }
+    const existing = buckets.get(bucketSec);
+    if (!existing) {
+      buckets.set(bucketSec, { ...bar, time: bucketSec });
+    } else {
+      existing.high = Math.max(existing.high, bar.high);
+      existing.low = Math.min(existing.low, bar.low);
+      existing.close = bar.close;
+      existing.volume += bar.volume;
+    }
+  }
+  return [...buckets.values()].sort((a, b) => a.time - b.time);
+}
 
 // Bounded LRU-style Map helper so long-running server caches cannot grow RAM indefinitely.
 function setBoundedMapEntry<K, V>(map: Map<K, V>, key: K, value: V, maxEntries: number): void {
@@ -249,14 +291,18 @@ async function fetchBinanceRange(
   return allRows;
 }
 
+let bitstampBtcPreCache: CandleRecord[] | null = null;
 async function fetchBitstampBtcPreBinanceDaily(): Promise<CandleRecord[]> {
+  if (bitstampBtcPreCache && bitstampBtcPreCache.length > 1000) {
+    return bitstampBtcPreCache;
+  }
   // Bitstamp BTC/USD starts 2011-08-18 (1313625600) up to Binance launch 2017-08-17 (1502928000)
   const starts = [1313625600, 1313625600 + 1000 * 86400, 1313625600 + 2000 * 86400];
   const pages = await Promise.all(
     starts.map((s) =>
       fetchJsonWithFallback([
         `https://www.bitstamp.net/api/v2/ohlc/btcusd/?step=86400&start=${s}&limit=1000`,
-      ]).catch(() => null)
+      ], 12_000).catch(() => null)
     )
   );
 
@@ -277,14 +323,22 @@ async function fetchBitstampBtcPreBinanceDaily(): Promise<CandleRecord[]> {
       }
     }
   }
-  return out;
+  const sorted = dedupeAndSort(out);
+  if (sorted.length > 1000) {
+    bitstampBtcPreCache = sorted;
+  }
+  return sorted;
 }
 
+let bitfinexEthPreCache: CandleRecord[] | null = null;
 async function fetchBitfinexEthPreBinanceDaily(): Promise<CandleRecord[]> {
+  if (bitfinexEthPreCache && bitfinexEthPreCache.length > 200) {
+    return bitfinexEthPreCache;
+  }
   // Bitfinex tETHUSD starts 2016-03-09 up to Binance ETHUSDT launch 2017-08-17 (1502928000)
   const raw = await fetchJsonWithFallback([
     'https://api-pub.bitfinex.com/v2/candles/trade:1D:tETHUSD/hist?sort=1&limit=1000&end=1502928000000',
-  ]).catch(() => null);
+  ], 12_000).catch(() => null);
 
   if (!Array.isArray(raw)) return [];
   const out: CandleRecord[] = [];
@@ -301,7 +355,11 @@ async function fetchBitfinexEthPreBinanceDaily(): Promise<CandleRecord[]> {
       out.push({ time, open, high, low, close, volume });
     }
   }
-  return out;
+  const sorted = dedupeAndSort(out);
+  if (sorted.length > 200) {
+    bitfinexEthPreCache = sorted;
+  }
+  return sorted;
 }
 
 async function fetchYahooSymbolCandles(
@@ -310,6 +368,8 @@ async function fetchYahooSymbolCandles(
   precision: number
 ): Promise<CandleRecord[]> {
   const yahooConfig: Record<string, { range: string; yInterval: string; agg4h?: boolean }> = {
+    '1M': { range: 'max', yInterval: '1mo' },
+    '1w': { range: 'max', yInterval: '1wk' },
     '1d': { range: '20y', yInterval: '1d' },
     '4h': { range: '1y', yInterval: '1h', agg4h: true },
     '30m': { range: '60d', yInterval: '30m' },
@@ -355,7 +415,7 @@ async function fetchYahooSymbolCandles(
     if (o == null || h == null || l == null || c == null) continue;
     if (!Number.isFinite(o) || !Number.isFinite(c) || c <= 0) continue;
     let time = Number(timestamps[i]);
-    if (interval === '1d') {
+    if (interval === '1d' || interval === '1w' || interval === '1M') {
       const d = new Date(time * 1000);
       time = Math.floor(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()) / 1000);
     }
@@ -399,23 +459,31 @@ async function fetchBinanceSymbolCandles(
   const nowMs = Date.now();
   const binanceLaunchMs = 1502928000000; // 2017-08-17T00:00:00Z
 
-  if (interval === '1d') {
-    const binanceCandles = await fetchBinanceRange(symbol, interval, binanceLaunchMs, nowMs);
+  if (interval === '1d' || interval === '1w' || interval === '1M') {
+    const binanceCandles = dedupeAndSort(
+      await fetchBinanceRange(symbol, interval, binanceLaunchMs, nowMs)
+    );
 
     if (symbol === 'BTCUSDT' || symbol === 'ETHUSDT') {
       const preDaily =
         symbol === 'BTCUSDT'
           ? await fetchBitstampBtcPreBinanceDaily()
           : await fetchBitfinexEthPreBinanceDaily();
+      const preBars =
+        interval === '1d'
+          ? preDaily
+          : aggregateDailyCandles(preDaily, interval).filter(
+              (c) => binanceCandles.length === 0 || c.time < binanceCandles[0].time
+            );
 
       return {
-        candles: dedupeAndSort([...preDaily, ...binanceCandles]),
+        candles: dedupeAndSort([...preBars, ...binanceCandles]),
         source: symbol === 'BTCUSDT' ? 'bitstamp-binance-live' : 'bitfinex-binance-live',
       };
     }
 
     return {
-      candles: dedupeAndSort(binanceCandles),
+      candles: binanceCandles,
       source: 'binance-live',
     };
   }
@@ -504,6 +572,237 @@ const CG_SYMBOL_TO_BINANCE: Record<string, string> = {
 let cryptoMetaCache: CryptoMarketMeta | null = null;
 const META_TTL_MS = 10 * 60_000;
 const indexBuildInFlight = new Map<string, Promise<void>>();
+
+interface CmcGlobalDailyPoint {
+  time: number; // UTC midnight unix seconds
+  btcDominance: number;
+  totalMarketCap: number;
+  altcoinMarketCap: number;
+  volume: number;
+}
+
+const CMC_ARCHIVE_START_SEC = 1367107200; // 2013-04-28T00:00:00Z (earliest global crypto archive)
+const CMC_ARCHIVE_TTL_MS = 15 * 60_000;
+let cmcGlobalArchiveCache: { fetchedAt: number; rows: CmcGlobalDailyPoint[] } | null = null;
+let cmcGlobalArchiveInFlight: Promise<CmcGlobalDailyPoint[]> | null = null;
+
+async function fetchCmcGlobalDailyArchive(): Promise<CmcGlobalDailyPoint[]> {
+  if (
+    cmcGlobalArchiveCache &&
+    Date.now() - cmcGlobalArchiveCache.fetchedAt < CMC_ARCHIVE_TTL_MS &&
+    cmcGlobalArchiveCache.rows.length > 0
+  ) {
+    return cmcGlobalArchiveCache.rows;
+  }
+  if (cmcGlobalArchiveInFlight) {
+    return cmcGlobalArchiveInFlight;
+  }
+
+  cmcGlobalArchiveInFlight = (async () => {
+    const nowSec = Math.floor(Date.now() / 1000) + 86400;
+    const chunkSpanSec = 1750 * 86400; // Stay safely under CoinMarketCap's 2,200-item per-request limit
+    const ranges: Array<[number, number]> = [];
+    for (let s = CMC_ARCHIVE_START_SEC; s < nowSec; s += chunkSpanSec) {
+      ranges.push([s, Math.min(nowSec, s + chunkSpanSec)]);
+    }
+
+    // Fetch sequentially with a single retry so CoinMarketCap never throttles concurrent requests
+    const byDay = new Map<number, CmcGlobalDailyPoint>();
+    let failedChunks = 0;
+    for (const [startSec, endSec] of ranges) {
+      const url = `https://api.coinmarketcap.com/data-api/v3/global-metrics/quotes/historical?format=chart_crypto_details&interval=1d&timeStart=${startSec}&timeEnd=${endSec}`;
+      let quotes:
+        | Array<{
+            timestamp?: string;
+            btcDominance?: number;
+            quote?: Array<{
+              totalMarketCap?: number;
+              altcoinMarketCap?: number;
+              totalVolume24H?: number;
+            }>;
+          }>
+        | undefined;
+
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const page = await fetchJsonWithFallback([url], 12_000).catch(() => null);
+        const candidate = (
+          page as {
+            data?: {
+              quotes?: Array<{
+                timestamp?: string;
+                btcDominance?: number;
+                quote?: Array<{
+                  totalMarketCap?: number;
+                  altcoinMarketCap?: number;
+                  totalVolume24H?: number;
+                }>;
+              }>;
+            };
+          } | null
+        )?.data?.quotes;
+        if (Array.isArray(candidate) && candidate.length > 0) {
+          quotes = candidate;
+          break;
+        }
+        if (attempt === 0) {
+          await new Promise((resolve) => setTimeout(resolve, 350));
+        }
+      }
+
+      if (!quotes || quotes.length === 0) {
+        failedChunks++;
+        continue;
+      }
+
+      for (const q of quotes) {
+        const ms = q.timestamp ? Date.parse(q.timestamp) : NaN;
+        const dom = Number(q.btcDominance);
+        if (!Number.isFinite(ms) || !Number.isFinite(dom) || dom <= 0 || dom > 100) continue;
+        const d = new Date(ms);
+        const daySec = Math.floor(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()) / 1000);
+        const usd = q.quote?.[0];
+        const totalCap = Number(usd?.totalMarketCap ?? 0);
+        const altCap = Number(usd?.altcoinMarketCap ?? 0);
+        const vol = Number(usd?.totalVolume24H ?? 0);
+        byDay.set(daySec, {
+          time: daySec,
+          btcDominance: dom,
+          totalMarketCap: Number.isFinite(totalCap) && totalCap > 0 ? totalCap : 0,
+          altcoinMarketCap: Number.isFinite(altCap) && altCap >= 0 ? altCap : 0,
+          volume: Number.isFinite(vol) && vol >= 0 ? vol : 0,
+        });
+      }
+    }
+
+    const rows = [...byDay.values()].sort((a, b) => a.time - b.time);
+    const lastSec = rows.length > 0 ? rows[rows.length - 1].time : 0;
+    const isFreshAndComplete = failedChunks === 0 && lastSec >= Math.floor(Date.now() / 1000) - 14 * 86400;
+    if (isFreshAndComplete) {
+      cmcGlobalArchiveCache = { fetchedAt: Date.now(), rows };
+    }
+    return isFreshAndComplete ? rows : cmcGlobalArchiveCache?.rows ?? rows;
+  })().finally(() => {
+    cmcGlobalArchiveInFlight = null;
+  });
+
+  return cmcGlobalArchiveInFlight;
+}
+
+function buildBtcdFromCmcArchive(
+  cmcRows: CmcGlobalDailyPoint[],
+  basketCandles: CandleRecord[],
+  interval: '1d' | '1w' | '1M'
+): CandleRecord[] {
+  if (cmcRows.length === 0) return basketCandles;
+  const round2 = (v: number) => Number(v.toFixed(2));
+  const basketByDay = new Map<number, CandleRecord>();
+  if (interval === '1d') {
+    for (const c of basketCandles) {
+      basketByDay.set(c.time, c);
+    }
+  }
+
+  const daily: CandleRecord[] = [];
+  let prevClose: number | null = null;
+  for (const row of cmcRows) {
+    const close = row.btcDominance;
+    const open = prevClose ?? close;
+    let high = Math.max(open, close);
+    let low = Math.min(open, close);
+
+    const bBar = basketByDay.get(row.time);
+    if (bBar && bBar.close > 0) {
+      const upperSpread = Math.min(
+        0.025,
+        Math.max(0, (bBar.high - Math.max(bBar.open, bBar.close)) / bBar.close)
+      );
+      const lowerSpread = Math.min(
+        0.025,
+        Math.max(0, (Math.min(bBar.open, bBar.close) - bBar.low) / bBar.close)
+      );
+      high = Math.min(99.9, Math.max(high, high * (1 + upperSpread)));
+      low = Math.max(1, Math.min(low, low * (1 - lowerSpread)));
+    }
+
+    daily.push({
+      time: row.time,
+      open: round2(open),
+      high: round2(high),
+      low: round2(low),
+      close: round2(close),
+      volume: Math.round(row.volume / 1e6),
+    });
+    prevClose = close;
+  }
+
+  // Keep the active forming bar fresh with live Binance basket movement if newer than CMC's last snapshot
+  const lastLive = basketCandles[basketCandles.length - 1];
+  const lastDaily = daily[daily.length - 1];
+  if (interval === '1d' && lastLive && lastDaily && lastLive.time > lastDaily.time && lastLive.open > 0) {
+    const ratio = lastDaily.close / lastLive.open;
+    const o = lastDaily.close;
+    const c = Math.min(99.9, Math.max(1, lastLive.close * ratio));
+    const h = Math.min(99.9, Math.max(o, c, lastLive.high * ratio));
+    const l = Math.max(1, Math.min(o, c, lastLive.low * ratio));
+    daily.push({
+      time: lastLive.time,
+      open: round2(o),
+      high: round2(h),
+      low: round2(l),
+      close: round2(c),
+      volume: lastLive.volume,
+    });
+  }
+
+  if (interval === '1d') {
+    return daily;
+  }
+
+  const aggregated = aggregateDailyCandles(daily, interval);
+  // Nudge the very latest forming weekly/monthly candle if Binance live bar moved beyond daily snapshot
+  if (aggregated.length > 0 && lastLive && lastLive.open > 0) {
+    const lastAgg = aggregated[aggregated.length - 1];
+    if (lastLive.time >= lastAgg.time) {
+      const pctMove = Math.max(-0.04, Math.min(0.04, (lastLive.close - lastLive.open) / lastLive.open));
+      const liveClose = Math.min(99.9, Math.max(1, lastAgg.close * (1 + pctMove * 0.35)));
+      lastAgg.close = round2(liveClose);
+      lastAgg.high = round2(Math.max(lastAgg.high, lastAgg.close));
+      lastAgg.low = round2(Math.min(lastAgg.low, lastAgg.close));
+    }
+  }
+  return aggregated;
+}
+
+function prependPreBinanceCmcCapSeries(
+  cmcRows: CmcGlobalDailyPoint[],
+  basketCandles: CandleRecord[],
+  field: 'totalMarketCap' | 'altcoinMarketCap',
+  interval: '1w' | '1M'
+): CandleRecord[] {
+  if (cmcRows.length === 0 || basketCandles.length === 0) return basketCandles;
+  const firstBasketTime = basketCandles[0].time;
+  const round2 = (v: number) => Number(v.toFixed(2));
+  const preDaily: CandleRecord[] = [];
+  let prevVal: number | null = null;
+  for (const row of cmcRows) {
+    if (row.time >= firstBasketTime) break;
+    const valB = row[field] / 1e9;
+    if (!Number.isFinite(valB) || valB <= 0) continue;
+    const open = prevVal ?? valB;
+    preDaily.push({
+      time: row.time,
+      open: round2(open),
+      high: round2(Math.max(open, valB)),
+      low: round2(Math.min(open, valB)),
+      close: round2(valB),
+      volume: Math.round(row.volume / 1e6),
+    });
+    prevVal = valB;
+  }
+  if (preDaily.length === 0) return basketCandles;
+  const preAgg = aggregateDailyCandles(preDaily, interval).filter((c) => c.time < firstBasketTime);
+  return dedupeAndSort([...preAgg, ...basketCandles]);
+}
 
 function utcDateKey(unixSec: number): string {
   const d = new Date(unixSec * 1000);
@@ -643,7 +942,7 @@ async function getCachedBinanceSeries(symbol: string, interval: string): Promise
   const nowMs = Date.now();
   const binanceLaunchMs = 1502928000000;
   let candles: CandleRecord[];
-  if (interval === '1d') {
+  if (interval === '1d' || interval === '1w' || interval === '1M') {
     candles = dedupeAndSort(await fetchBinanceRange(symbol, interval, binanceLaunchMs, nowMs));
   } else {
     const stepMs = INTERVAL_MS[interval];
@@ -666,8 +965,12 @@ async function buildAndCacheAllCryptoIndices(interval: string): Promise<void> {
 
   const job = (async () => {
     const allBasket = [...TOP_NON_STABLE_BASKET, ...OTHERS_PROXY_BASKET];
-    const [meta, ...seriesList] = await Promise.all([
+    const wantsFullHistory = interval === '1d' || interval === '1w' || interval === '1M';
+    const [meta, cmcRows, ...seriesList] = await Promise.all([
       getCryptoMarketMeta(),
+      wantsFullHistory
+        ? fetchCmcGlobalDailyArchive().catch(() => [] as CmcGlobalDailyPoint[])
+        : Promise.resolve([] as CmcGlobalDailyPoint[]),
       ...allBasket.map((sym) => getCachedBinanceSeries(sym, interval).catch(() => [] as CandleRecord[])),
     ]);
 
@@ -686,6 +989,18 @@ async function buildAndCacheAllCryptoIndices(interval: string): Promise<void> {
 
     const btcRows = seriesList[0] ?? [];
     if (btcRows.length === 0) {
+      if ((interval === '1d' || interval === '1w' || interval === '1M') && cmcRows.length > 0) {
+        const fetchedAt = Date.now();
+        const fallbackBtcd = buildBtcdFromCmcArchive(cmcRows, [], interval);
+        if (fallbackBtcd.length > 0) {
+          setKlineCache(`BTC.D-${interval}`, {
+            fetchedAt,
+            source: 'cmc-btcd-live',
+            candles: fallbackBtcd,
+          });
+        }
+        return;
+      }
       throw new Error('Unable to load BTC constituent timeline for market cap indices.');
     }
 
@@ -853,21 +1168,43 @@ async function buildAndCacheAllCryptoIndices(interval: string): Promise<void> {
     }
 
     const fetchedAt = Date.now();
-    const indexMap: Record<string, CandleRecord[]> = {
-      TOTAL: totalCandles,
-      TOTAL1: total1Candles,
-      TOTAL2: total2Candles,
-      TOTAL3: total3Candles,
-      OTHERS: othersCandles,
-      'BTC.D': btcdCandles,
-      'USDT.D': usdtdCandles,
+    const finalBtcd =
+      (interval === '1d' || interval === '1w' || interval === '1M') && cmcRows.length > 0
+        ? buildBtcdFromCmcArchive(cmcRows, btcdCandles, interval)
+        : btcdCandles;
+    const finalTotal =
+      (interval === '1w' || interval === '1M') && cmcRows.length > 0
+        ? prependPreBinanceCmcCapSeries(cmcRows, totalCandles, 'totalMarketCap', interval)
+        : totalCandles;
+    const finalTotal2 =
+      (interval === '1w' || interval === '1M') && cmcRows.length > 0
+        ? prependPreBinanceCmcCapSeries(cmcRows, total2Candles, 'altcoinMarketCap', interval)
+        : total2Candles;
+
+    const indexMap: Record<string, { candles: CandleRecord[]; source: string }> = {
+      TOTAL: {
+        candles: finalTotal,
+        source: finalTotal.length > totalCandles.length ? 'cmc-cryptocap-live' : 'cryptocap-index-live',
+      },
+      TOTAL1: { candles: total1Candles, source: 'cryptocap-index-live' },
+      TOTAL2: {
+        candles: finalTotal2,
+        source: finalTotal2.length > total2Candles.length ? 'cmc-cryptocap-live' : 'cryptocap-index-live',
+      },
+      TOTAL3: { candles: total3Candles, source: 'cryptocap-index-live' },
+      OTHERS: { candles: othersCandles, source: 'cryptocap-index-live' },
+      'BTC.D': {
+        candles: finalBtcd,
+        source: cmcRows.length > 0 && wantsFullHistory ? 'cmc-btcd-live' : 'cryptocap-index-live',
+      },
+      'USDT.D': { candles: usdtdCandles, source: 'cryptocap-index-live' },
     };
-    for (const [sym, rows] of Object.entries(indexMap)) {
-      if (rows.length > 0) {
+    for (const [sym, entry] of Object.entries(indexMap)) {
+      if (entry.candles.length > 0) {
         setKlineCache(`${sym}-${interval}`, {
           fetchedAt,
-          source: 'cryptocap-index-live',
-          candles: rows,
+          source: entry.source,
+          candles: entry.candles,
         });
       }
     }
@@ -998,6 +1335,13 @@ async function fetchIranUsdtTomanSeries(
 async function fetchIranGold18Candles(
   interval: string
 ): Promise<{ candles: CandleRecord[]; source: string }> {
+  if (interval === '1w' || interval === '1M') {
+    const daily = await fetchIranGold18Candles('1d');
+    return {
+      candles: aggregateDailyCandles(daily.candles, interval),
+      source: daily.source,
+    };
+  }
   // 1. Daily (1d): Official TGJU 18K Gold Gram daily OHLC archive + live today candle
   if (interval === '1d') {
     const [histRaw, liveSpot] = await Promise.all([
@@ -1114,6 +1458,703 @@ async function fetchIranGold18Candles(
   }
 
   return { candles, source: 'tgju-paxg-usdtirr-live' };
+}
+
+// ─── Price Unit, Timeframe Metadata & Iranian FX (Toman) / Nobitex Crypto (Rial) OHLCV Engine ───
+
+const CANONICAL_TIMEFRAME_IDS: readonly TimeframeId[] = [
+  '5m',
+  '15m',
+  '30m',
+  '4h',
+  '1d',
+  '1w',
+  '1M',
+] as const;
+
+const TIMEFRAME_SECONDS: Record<TimeframeId, number> = {
+  '5m': 300,
+  '15m': 900,
+  '30m': 1800,
+  '4h': 14400,
+  '1d': 86400,
+  '1w': 604800,
+  '1M': 2592000,
+};
+
+const TIMEFRAME_SHORT_LABELS: Record<TimeframeId, string> = {
+  '5m': '5m',
+  '15m': '15m',
+  '30m': '30m',
+  '4h': '4H',
+  '1d': '1D',
+  '1w': '1W',
+  '1M': '1M',
+};
+
+function getPriceUnitMeta(symDef: SymbolDefinition): {
+  quote: string;
+  currency: string;
+  unit: 'usd' | 'irr' | 'tmn' | 'percent' | 'billions';
+  unitLabel: string;
+  precision: number;
+  minMove: number;
+} {
+  const unit = symDef.unit ?? 'usd';
+  const unitLabel =
+    unit === 'tmn'
+      ? 'تومان'
+      : unit === 'irr'
+        ? 'ریال'
+        : unit === 'percent'
+          ? 'درصد'
+          : unit === 'billions'
+            ? 'میلیارد دلار'
+            : symDef.quote || 'USD';
+  return {
+    quote: symDef.quote,
+    currency: symDef.quote,
+    unit,
+    unitLabel,
+    precision: symDef.precision,
+    minMove: symDef.minMove,
+  };
+}
+
+const IRAN_FX_INTRADAY_TTL_MS = 3 * 60 * 1000;
+const IRAN_FX_DAILY_TTL_MS = 15 * 60 * 1000;
+
+let tgjuLiveDollarCache: {
+  fetchedAt: number;
+  priceTmn: number;
+  highTmn: number;
+  lowTmn: number;
+  dateUtcSec: number;
+} | null = null;
+
+let tgjuDollarDailyCache: {
+  fetchedAt: number;
+  candles: CandleRecord[];
+} | null = null;
+let tgjuDollarDailyInFlight: Promise<CandleRecord[]> | null = null;
+
+const iranFxSeriesCache = new Map<
+  string,
+  { fetchedAt: number; source: string; candles: CandleRecord[] }
+>();
+const iranFxSeriesInFlight = new Map<
+  string,
+  Promise<{ candles: CandleRecord[]; source: string }>
+>();
+
+async function fetchTgjuLiveDollarToman(): Promise<{
+  priceTmn: number;
+  highTmn: number;
+  lowTmn: number;
+  dateUtcSec: number;
+} | null> {
+  if (tgjuLiveDollarCache && Date.now() - tgjuLiveDollarCache.fetchedAt < 60_000) {
+    return tgjuLiveDollarCache;
+  }
+  try {
+    const raw = (await fetchJsonWithFallback(['https://call1.tgju.org/ajax.json'], 9000)) as {
+      current?: {
+        price_dollar_rl?: { p?: string; h?: string; l?: string; ts?: string };
+      };
+    };
+    const d = raw?.current?.price_dollar_rl;
+    const priceRial = parseIranNumber(d?.p);
+    if (!Number.isFinite(priceRial) || priceRial <= 0) return tgjuLiveDollarCache;
+    const highRial = parseIranNumber(d?.h);
+    const lowRial = parseIranNumber(d?.l);
+    const priceTmn = Math.round(priceRial / 10);
+    const highTmn =
+      Number.isFinite(highRial) && highRial > 0 ? Math.max(Math.round(highRial / 10), priceTmn) : priceTmn;
+    const lowTmn =
+      Number.isFinite(lowRial) && lowRial > 0 ? Math.min(Math.round(lowRial / 10), priceTmn) : priceTmn;
+    let dateUtcSec = Math.floor(
+      Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), new Date().getUTCDate()) /
+        1000
+    );
+    if (typeof d?.ts === 'string') {
+      const m = d.ts.match(/^(\d{4})-(\d{2})-(\d{2})/);
+      if (m) {
+        dateUtcSec = Math.floor(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])) / 1000);
+      }
+    }
+    tgjuLiveDollarCache = {
+      fetchedAt: Date.now(),
+      priceTmn,
+      highTmn,
+      lowTmn,
+      dateUtcSec,
+    };
+    return tgjuLiveDollarCache;
+  } catch {
+    return tgjuLiveDollarCache;
+  }
+}
+
+function parseTgjuSummaryRowsToToman(rows: unknown): CandleRecord[] {
+  if (!Array.isArray(rows)) return [];
+  const out: CandleRecord[] = [];
+  for (const row of rows) {
+    if (!Array.isArray(row) || row.length < 7) continue;
+    // TGJU summary-table columns: [open, low, high, close, diff, pct, YYYY/MM/DD, jalali] in Rials
+    const oRial = parseIranNumber(row[0]);
+    const lRial = parseIranNumber(row[1]);
+    const hRial = parseIranNumber(row[2]);
+    const cRial = parseIranNumber(row[3]);
+    const dateStr = String(row[6] ?? '');
+    const m = dateStr.match(/^(\d{4})\/(\d{2})\/(\d{2})$/);
+    if (!m || !Number.isFinite(oRial) || !Number.isFinite(cRial) || cRial <= 0) continue;
+    const time = Math.floor(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])) / 1000);
+    const o = Math.round(oRial / 10);
+    const c = Math.round(cRial / 10);
+    const h = Math.round((Number.isFinite(hRial) && hRial > 0 ? hRial : cRial) / 10);
+    const l = Math.round((Number.isFinite(lRial) && lRial > 0 ? lRial : cRial) / 10);
+    out.push({
+      time,
+      open: o,
+      high: Math.max(o, h, c),
+      low: Math.min(o, l, c),
+      close: c,
+      volume: 0,
+    });
+  }
+  return out;
+}
+
+async function fetchTgjuDollarDailyToman(): Promise<CandleRecord[]> {
+  if (
+    tgjuDollarDailyCache &&
+    Date.now() - tgjuDollarDailyCache.fetchedAt < IRAN_FX_DAILY_TTL_MS &&
+    tgjuDollarDailyCache.candles.length >= 20
+  ) {
+    return tgjuDollarDailyCache.candles;
+  }
+  if (tgjuDollarDailyInFlight) {
+    return tgjuDollarDailyInFlight;
+  }
+
+  const job = (async (): Promise<CandleRecord[]> => {
+    try {
+      const page1 = (await fetchJsonWithFallback(
+        ['https://api.tgju.org/v1/market/indicator/summary-table-data/price_dollar_rl?length=1500&start=0'],
+        12_000
+      )) as { data?: string[][] } | null;
+
+      let rows = parseTgjuSummaryRowsToToman(page1?.data);
+
+      // Fetch page 2 sequentially for deeper multi-year weekly/monthly history (swallow timeout safely)
+      if (rows.length >= 1000) {
+        try {
+          const page2 = (await fetchJsonWithFallback(
+            ['https://api.tgju.org/v1/market/indicator/summary-table-data/price_dollar_rl?length=1500&start=1500'],
+            10_000
+          )) as { data?: string[][] } | null;
+          const older = parseTgjuSummaryRowsToToman(page2?.data);
+          if (older.length > 0) {
+            rows = rows.concat(older);
+          }
+        } catch {
+          // Page 1 alone already covers ~4-5+ years
+        }
+      }
+
+      const sorted = dedupeAndSort(rows);
+      const liveSpot = await fetchTgjuLiveDollarToman();
+      if (liveSpot && sorted.length > 0) {
+        const lastBar = sorted[sorted.length - 1];
+        if (liveSpot.dateUtcSec > lastBar.time) {
+          const open = lastBar.close;
+          sorted.push({
+            time: liveSpot.dateUtcSec,
+            open,
+            high: Math.max(open, liveSpot.highTmn, liveSpot.priceTmn),
+            low: Math.min(open, liveSpot.lowTmn, liveSpot.priceTmn),
+            close: liveSpot.priceTmn,
+            volume: 0,
+          });
+        } else if (liveSpot.dateUtcSec === lastBar.time) {
+          lastBar.high = Math.max(lastBar.high, liveSpot.highTmn, liveSpot.priceTmn);
+          lastBar.low = Math.min(lastBar.low, liveSpot.lowTmn, liveSpot.priceTmn);
+          lastBar.close = liveSpot.priceTmn;
+        }
+      }
+
+      if (sorted.length >= 20) {
+        tgjuDollarDailyCache = { fetchedAt: Date.now(), candles: sorted };
+        return sorted;
+      }
+      return tgjuDollarDailyCache?.candles ?? sorted;
+    } catch {
+      return tgjuDollarDailyCache?.candles ?? [];
+    }
+  })().finally(() => {
+    tgjuDollarDailyInFlight = null;
+  });
+
+  tgjuDollarDailyInFlight = job;
+  return job;
+}
+
+async function fetchWallexOhlcToman(
+  symbol: string,
+  resolution: '5' | '15' | '30' | '60' | '240' | '1D',
+  fromSec: number,
+  toSec: number
+): Promise<CandleRecord[]> {
+  try {
+    const url = `https://api.wallex.ir/v1/udf/history?symbol=${encodeURIComponent(symbol)}&resolution=${encodeURIComponent(resolution)}&from=${Math.floor(fromSec)}&to=${Math.floor(toSec)}`;
+    const data = (await fetchJsonWithFallback([url], 12_000)) as {
+      s?: string;
+      t?: Array<number | string>;
+      o?: Array<number | string>;
+      h?: Array<number | string>;
+      l?: Array<number | string>;
+      c?: Array<number | string>;
+      v?: Array<number | string>;
+    };
+    if (data?.s !== 'ok' || !Array.isArray(data.t) || !Array.isArray(data.c)) return [];
+    const out: CandleRecord[] = [];
+    for (let i = 0; i < data.t.length; i++) {
+      const rawT = Number(data.t[i]);
+      const t = rawT > 1e12 ? Math.floor(rawT / 1000) : Math.floor(rawT);
+      const o = Number(data.o?.[i] ?? data.c[i]);
+      const h = Number(data.h?.[i] ?? data.c[i]);
+      const l = Number(data.l?.[i] ?? data.c[i]);
+      const c = Number(data.c[i]);
+      const v = Number(data.v?.[i] ?? 0);
+      if (!Number.isFinite(t) || !Number.isFinite(c) || c <= 0) continue;
+      const open = Number.isFinite(o) && o > 0 ? Math.round(o) : Math.round(c);
+      const close = Math.round(c);
+      const high = Math.max(open, close, Number.isFinite(h) && h > 0 ? Math.round(h) : close);
+      const low = Math.min(open, close, Number.isFinite(l) && l > 0 ? Math.round(l) : close);
+      out.push({
+        time: t,
+        open,
+        high,
+        low,
+        close,
+        volume: Number.isFinite(v) && v >= 0 ? v : 0,
+      });
+    }
+    return dedupeAndSort(out);
+  } catch {
+    return [];
+  }
+}
+
+async function fetchBitpinOhlcToman(
+  symbol: string,
+  resolution: '5' | '15' | '30' | '60' | '240' | 'D',
+  fromSec: number,
+  toSec: number
+): Promise<CandleRecord[]> {
+  try {
+    // Bitpin enforces a strict max-bars window (< 10,000 bars per query)
+    const maxWindowSec =
+      resolution === '5'
+        ? 25 * 86400
+        : resolution === '15'
+          ? 75 * 86400
+          : resolution === '30'
+            ? 150 * 86400
+            : resolution === '60'
+              ? 300 * 86400
+              : resolution === '240'
+                ? 1200 * 86400
+                : 3000 * 86400;
+    const clampedFrom = Math.max(Math.floor(fromSec), Math.floor(toSec) - maxWindowSec);
+    const url = `https://api.bitpin.ir/v1/mkt/tv/get_bars/?symbol=${encodeURIComponent(symbol)}&resolution=${encodeURIComponent(resolution)}&from=${clampedFrom}&to=${Math.floor(toSec)}`;
+    const data = await fetchJsonWithFallback([url], 12_000);
+    if (!Array.isArray(data)) return [];
+    const out: CandleRecord[] = [];
+    for (const row of data as Array<Record<string, unknown>>) {
+      const rawT = Number(row.time);
+      const t = rawT > 1e12 ? Math.floor(rawT / 1000) : Math.floor(rawT);
+      const o = Number(row.open);
+      const h = Number(row.high);
+      const l = Number(row.low);
+      const c = Number(row.close);
+      const v = Number(row.volume ?? 0);
+      if (!Number.isFinite(t) || !Number.isFinite(c) || c <= 0) continue;
+      const open = Number.isFinite(o) && o > 0 ? Math.round(o) : Math.round(c);
+      const close = Math.round(c);
+      const high = Math.max(open, close, Number.isFinite(h) && h > 0 ? Math.round(h) : close);
+      const low = Math.min(open, close, Number.isFinite(l) && l > 0 ? Math.round(l) : close);
+      out.push({
+        time: t,
+        open,
+        high,
+        low,
+        close,
+        volume: Number.isFinite(v) && v >= 0 ? v : 0,
+      });
+    }
+    return dedupeAndSort(out);
+  } catch {
+    return [];
+  }
+}
+
+async function fetchNobitexUsdtSpotToman(): Promise<number | null> {
+  try {
+    const stats = (await fetchJsonWithFallback(
+      ['https://apiv2.nobitex.ir/market/stats?srcCurrency=usdt&dstCurrency=rls'],
+      9000
+    )) as { stats?: { 'usdt-rls'?: { latest?: string } } };
+    const rls = parseIranNumber(stats?.stats?.['usdt-rls']?.latest);
+    if (Number.isFinite(rls) && rls > 0) {
+      return Math.round(rls / 10);
+    }
+  } catch {
+    // Ignore
+  }
+  return null;
+}
+
+function resampleCandlesToStepSec(candles: CandleRecord[], stepSec: number): CandleRecord[] {
+  if (candles.length === 0 || stepSec <= 0) return candles;
+  const buckets = new Map<number, CandleRecord>();
+  for (const c of candles) {
+    const bucketTime = Math.floor(c.time / stepSec) * stepSec;
+    const existing = buckets.get(bucketTime);
+    if (!existing) {
+      buckets.set(bucketTime, {
+        time: bucketTime,
+        open: c.open,
+        high: c.high,
+        low: c.low,
+        close: c.close,
+        volume: c.volume,
+      });
+    } else {
+      existing.high = Math.max(existing.high, c.high);
+      existing.low = Math.min(existing.low, c.low);
+      existing.close = c.close;
+      existing.volume += c.volume;
+    }
+  }
+  return [...buckets.values()].sort((a, b) => a.time - b.time);
+}
+
+async function fetchIranFxTomanCandles(
+  symbolId: 'USDTTMN' | 'USDTMN',
+  interval: string
+): Promise<{ candles: CandleRecord[]; source: string }> {
+  if (interval === '1w' || interval === '1M') {
+    const daily = await fetchIranFxTomanCandles(symbolId, '1d');
+    return {
+      candles: aggregateDailyCandles(daily.candles, interval),
+      source: daily.source,
+    };
+  }
+
+  const cacheKey = `${symbolId}-${interval}`;
+  const ttl = interval === '1d' ? IRAN_FX_DAILY_TTL_MS : IRAN_FX_INTRADAY_TTL_MS;
+  const cached = iranFxSeriesCache.get(cacheKey);
+  if (cached && Date.now() - cached.fetchedAt < ttl && cached.candles.length >= 20) {
+    return { candles: cached.candles, source: cached.source };
+  }
+
+  const existingInFlight = iranFxSeriesInFlight.get(cacheKey);
+  if (existingInFlight) {
+    return existingInFlight;
+  }
+
+  const job = (async (): Promise<{ candles: CandleRecord[]; source: string }> => {
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    if (interval === '1d') {
+      if (symbolId === 'USDTMN') {
+        const tgjuBars = await fetchTgjuDollarDailyToman();
+        if (tgjuBars.length >= 20) {
+          const result = { candles: tgjuBars, source: 'tgju-usd-tmn-live' };
+          iranFxSeriesCache.set(cacheKey, { fetchedAt: Date.now(), ...result });
+          return result;
+        }
+        // Fallback to Wallex / Bitpin USDT/TMN if TGJU is momentarily unreachable
+        const fromSec = nowSec - 6 * 365 * 86400;
+        let fallbackBars = await fetchWallexOhlcToman('USDTTMN', '1D', fromSec, nowSec);
+        let source = 'wallex-usdt-tmn-fallback';
+        if (fallbackBars.length < 20) {
+          fallbackBars = await fetchBitpinOhlcToman('USDT_IRT', 'D', fromSec, nowSec);
+          source = 'bitpin-usdt-tmn-fallback';
+        }
+        if (fallbackBars.length >= 20) {
+          const result = { candles: fallbackBars, source };
+          iranFxSeriesCache.set(cacheKey, { fetchedAt: Date.now(), ...result });
+          return result;
+        }
+        if (cached && cached.candles.length > 0) {
+          return { candles: cached.candles, source: cached.source };
+        }
+        throw new Error('Unable to load daily USD/TMN series.');
+      }
+
+      // USDTTMN 1d: Real Iranian USDT/TMN exchange OHLCV (Wallex primary, Bitpin fallback)
+      // prepended with historical TGJU USD/TMN daily curve for deep pre-exchange multi-year history.
+      const fromSec = nowSec - 7 * 365 * 86400;
+      let exBars = await fetchWallexOhlcToman('USDTTMN', '1D', fromSec, nowSec);
+      let source = 'wallex-usdt-tmn-live';
+      if (exBars.length < 20) {
+        exBars = await fetchBitpinOhlcToman('USDT_IRT', 'D', fromSec, nowSec);
+        source = 'bitpin-usdt-tmn-live';
+      }
+
+      const tgjuBars = await fetchTgjuDollarDailyToman();
+      let combined: CandleRecord[] = exBars;
+
+      if (exBars.length >= 20 && tgjuBars.length >= 20) {
+        const firstExTime = exBars[0].time;
+        const earlierTgju = tgjuBars.filter((b) => b.time < firstExTime);
+        if (earlierTgju.length > 0) {
+          combined = dedupeAndSort([...earlierTgju, ...exBars]);
+          source = `${source}+tgju-history`;
+        }
+      } else if (exBars.length < 20 && tgjuBars.length >= 20) {
+        combined = tgjuBars;
+        source = 'tgju-usdt-tmn-fallback';
+      }
+
+      if (combined.length >= 20) {
+        const spot = await fetchNobitexUsdtSpotToman();
+        if (spot && spot > 0) {
+          const todayUtcSec = Math.floor(
+            Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), new Date().getUTCDate()) /
+              1000
+          );
+          const last = combined[combined.length - 1];
+          if (todayUtcSec > last.time) {
+            combined.push({
+              time: todayUtcSec,
+              open: last.close,
+              high: Math.max(last.close, spot),
+              low: Math.min(last.close, spot),
+              close: spot,
+              volume: 0,
+            });
+          } else if (todayUtcSec === last.time) {
+            last.high = Math.max(last.high, spot);
+            last.low = Math.min(last.low, spot);
+            last.close = spot;
+          }
+        }
+        const result = { candles: combined, source };
+        iranFxSeriesCache.set(cacheKey, { fetchedAt: Date.now(), ...result });
+        return result;
+      }
+
+      if (cached && cached.candles.length > 0) {
+        return { candles: cached.candles, source: cached.source };
+      }
+      throw new Error('Unable to load daily USDT/TMN series.');
+    }
+
+    // Intraday (4h, 30m, 15m, 5m)
+    const stepSec = Math.max(300, Math.floor((INTERVAL_MS[interval] ?? 900_000) / 1000));
+    const lookbackBars =
+      interval === '4h' ? 1500 : interval === '30m' ? 1200 : interval === '15m' ? 1000 : 900;
+    const fromSec = nowSec - lookbackBars * stepSec;
+    const wallexRes: '5' | '15' | '30' | '240' =
+      interval === '4h' ? '240' : interval === '30m' ? '30' : interval === '15m' ? '15' : '5';
+
+    // Always build USDTTMN intraday first so USDTMN intraday & all 20 Nobitex Rial coins reuse one cached series
+    let baseBars: CandleRecord[] = [];
+    let baseSource = 'wallex-usdt-tmn-live';
+
+    const usdtCacheKey = `USDTTMN-${interval}`;
+    const usdtCached = iranFxSeriesCache.get(usdtCacheKey);
+    if (
+      symbolId === 'USDTMN' &&
+      usdtCached &&
+      Date.now() - usdtCached.fetchedAt < IRAN_FX_INTRADAY_TTL_MS &&
+      usdtCached.candles.length >= 20
+    ) {
+      baseBars = usdtCached.candles;
+      baseSource = usdtCached.source;
+    } else {
+      // Wallex UDF returns 1m bars for '15' and 1h bars for '240'; resample cleanly to exact target stepSec
+      const wallexQueryRes: '15' | '60' | '240' =
+        interval === '4h' ? '240' : interval === '30m' ? '15' : '15';
+      const rawWallex = await fetchWallexOhlcToman('USDTTMN', wallexQueryRes, fromSec, nowSec);
+      baseBars = resampleCandlesToStepSec(rawWallex, stepSec);
+      if (baseBars.length < 20) {
+        const rawBitpin = await fetchBitpinOhlcToman('USDT_IRT', wallexRes, fromSec, nowSec);
+        baseBars = resampleCandlesToStepSec(rawBitpin, stepSec);
+        baseSource = 'bitpin-usdt-tmn-live';
+      }
+      if (baseBars.length >= 20) {
+        iranFxSeriesCache.set(usdtCacheKey, {
+          fetchedAt: Date.now(),
+          source: baseSource,
+          candles: baseBars,
+        });
+      }
+    }
+
+    if (baseBars.length < 20) {
+      if (cached && cached.candles.length > 0) {
+        return { candles: cached.candles, source: cached.source };
+      }
+      throw new Error(`Unable to load ${interval} Iranian FX candles for ${symbolId}.`);
+    }
+
+    if (symbolId === 'USDTTMN') {
+      const result = { candles: baseBars, source: baseSource };
+      iranFxSeriesCache.set(cacheKey, { fetchedAt: Date.now(), ...result });
+      return result;
+    }
+
+    // USDTMN intraday: calibrate live 24/7 Tehran USDT/TMN tape to TGJU Free Dollar spot ratio
+    const liveDollar = await fetchTgjuLiveDollarToman();
+    const lastUsdt = baseBars[baseBars.length - 1].close;
+    const ratio =
+      liveDollar && lastUsdt > 0
+        ? Math.max(0.88, Math.min(1.12, liveDollar.priceTmn / lastUsdt))
+        : 1.0;
+
+    const calibrated: CandleRecord[] = baseBars.map((b) => {
+      const o = Math.round(b.open * ratio);
+      const h = Math.round(b.high * ratio);
+      const l = Math.round(b.low * ratio);
+      const c = Math.round(b.close * ratio);
+      return {
+        time: b.time,
+        open: o,
+        high: Math.max(o, h, c),
+        low: Math.min(o, l, c),
+        close: c,
+        volume: b.volume,
+      };
+    });
+
+    const result = { candles: calibrated, source: `tgju-usd-tmn-${baseSource}` };
+    iranFxSeriesCache.set(cacheKey, { fetchedAt: Date.now(), ...result });
+    return result;
+  })().finally(() => {
+    if (iranFxSeriesInFlight.get(cacheKey) === job) {
+      iranFxSeriesInFlight.delete(cacheKey);
+    }
+  });
+
+  iranFxSeriesInFlight.set(cacheKey, job);
+  return job;
+}
+
+async function fetchIranCryptoRialCandles(
+  symDef: SymbolDefinition,
+  interval: string,
+  mode: 'full' | 'scanner'
+): Promise<{ candles: CandleRecord[]; source: string }> {
+  const upstreamUsdt = symDef.upstreamSymbol;
+  if (!upstreamUsdt) {
+    throw new Error(`Missing upstream USDT symbol for ${symDef.id}`);
+  }
+
+  // 1. Load liquid Binance USDT candles (reusing chart/scanner cache with zero duplicate calls)
+  const loadUsdtBars = async (): Promise<CandleRecord[]> => {
+    if (mode === 'scanner') {
+      const coinDef = SYMBOL_MAP[upstreamUsdt];
+      if (coinDef) {
+        return fetchScannerCandles(coinDef, interval as TimeframeId);
+      }
+    }
+    const cached = klineCache.get(`${upstreamUsdt}-${interval}`);
+    if (cached && Date.now() - cached.fetchedAt < CACHE_TTL_MS && cached.candles.length >= 20) {
+      return cached.candles;
+    }
+    const res = await fetchBinanceSymbolCandles(upstreamUsdt, interval);
+    if (res.candles.length >= 20) {
+      setKlineCache(`${upstreamUsdt}-${interval}`, {
+        fetchedAt: Date.now(),
+        source: res.source,
+        candles: res.candles,
+      });
+    }
+    return res.candles;
+  };
+
+  // 2. Load shared cached Iranian USDT/Toman FX curve (coalesced across all 20 Nobitex coins)
+  const loadFxTomanBars = async (): Promise<{ candles: CandleRecord[]; source: string }> => {
+    try {
+      return await fetchIranFxTomanCandles('USDTTMN', interval);
+    } catch {
+      // Fallback to daily USDT/TMN or daily USD/TMN if intraday FX momentarily fails
+      try {
+        return await fetchIranFxTomanCandles('USDTTMN', '1d');
+      } catch {
+        return fetchIranFxTomanCandles('USDTMN', '1d');
+      }
+    }
+  };
+
+  const [coinBars, fxRes] = await Promise.all([loadUsdtBars(), loadFxTomanBars()]);
+  if (coinBars.length === 0) {
+    throw new Error(`Unable to load ${upstreamUsdt} reference candles for ${symDef.id}.`);
+  }
+
+  let fxBars = fxRes.candles;
+  // For intraday, if FX bars don't reach as far back as coinBars, prepend daily FX for seamless coverage
+  if (
+    fxBars.length > 0 &&
+    coinBars[0].time < fxBars[0].time - 86400 &&
+    interval !== '1d' &&
+    interval !== '1w' &&
+    interval !== '1M'
+  ) {
+    try {
+      const dailyFx = await fetchIranFxTomanCandles('USDTTMN', '1d');
+      const earlier = dailyFx.candles.filter((b) => b.time < fxBars[0].time);
+      if (earlier.length > 0) {
+        fxBars = dedupeAndSort([...earlier, ...fxBars]);
+      }
+    } catch {
+      // Keep available intraday FX bars
+    }
+  }
+
+  if (fxBars.length === 0) {
+    throw new Error(`Unable to load Iranian USDT/IRR rate for ${symDef.id}.`);
+  }
+
+  const minMove = symDef.minMove > 0 ? symDef.minMove : 1;
+  const roundIrr = (v: number): number =>
+    minMove >= 1 ? Math.round(v / minMove) * minMove : Math.round(v);
+
+  // Align each coin candle with the historical/live USDT/IRR rate (toman * 10)
+  // Avoid distorting pre-FX history by starting from the earliest known FX timestamp (-32d tolerance for monthly bars)
+  const earliestFxTime = fxBars[0].time - (interval === '1M' ? 32 * 86400 : interval === '1w' ? 8 * 86400 : 86400);
+  let fxIdx = 0;
+  const out: CandleRecord[] = [];
+
+  for (const bar of coinBars) {
+    if (bar.time < earliestFxTime) continue;
+    while (fxIdx + 1 < fxBars.length && fxBars[fxIdx + 1].time <= bar.time) {
+      fxIdx++;
+    }
+    const rialPerUsdt = fxBars[fxIdx].close * 10;
+    const o = roundIrr(bar.open * rialPerUsdt);
+    const h = roundIrr(bar.high * rialPerUsdt);
+    const l = roundIrr(bar.low * rialPerUsdt);
+    const c = roundIrr(bar.close * rialPerUsdt);
+    if (!Number.isFinite(c) || c <= 0) continue;
+    out.push({
+      time: bar.time,
+      open: o,
+      high: Math.max(o, h, c),
+      low: Math.min(o, l, c),
+      close: c,
+      volume: bar.volume,
+    });
+  }
+
+  return {
+    candles: out,
+    source: `nobitex-usdtirr-${fxRes.source}`,
+  };
 }
 
 // ─── Iranian Stock Market (TSE / بورس ایران) Adjusted Daily OHLCV Engine via BrsApi.ir ───
@@ -1855,10 +2896,80 @@ async function fetchIranStockDailyCandles(
   return job;
 }
 
+// Dynamic symbols & timeframes catalog for web & iOS clients (includes exact price unit & timeframe IDs)
+app.get(['/api/symbols', '/api/v1/symbols'], (req, res) => {
+  const categoryFilter = String(req.query.category ?? '').trim();
+  const queryFilter = String(req.query.q ?? '').trim().toLowerCase();
+
+  const categoryCounts = new Map<string, number>();
+  for (const s of SYMBOL_CATALOG) {
+    categoryCounts.set(s.category, (categoryCounts.get(s.category) ?? 0) + 1);
+  }
+
+  const filtered = SYMBOL_CATALOG.filter((s) => {
+    if (categoryFilter && s.category !== categoryFilter) return false;
+    if (queryFilter) {
+      const hay = `${s.id} ${s.ticker} ${s.name} ${s.faName} ${s.exchange} ${s.quote}`.toLowerCase();
+      if (!hay.includes(queryFilter)) return false;
+    }
+    return true;
+  });
+
+  const symbols = filtered.map((s) => {
+    const unitMeta = getPriceUnitMeta(s);
+    const supportedTimeframes = (
+      s.supportedTimeframes && s.supportedTimeframes.length > 0
+        ? s.supportedTimeframes
+        : CANONICAL_TIMEFRAME_IDS
+    ).map((tf) => tf);
+
+    return {
+      id: s.id,
+      ticker: s.ticker,
+      name: s.name,
+      faName: s.faName,
+      category: s.category,
+      exchange: s.exchange,
+      provider: s.provider,
+      quote: unitMeta.quote,
+      currency: unitMeta.currency,
+      unit: unitMeta.unit,
+      unitLabel: unitMeta.unitLabel,
+      precision: unitMeta.precision,
+      minMove: unitMeta.minMove,
+      supportedTimeframes,
+    };
+  });
+
+  const timeframes = CANONICAL_TIMEFRAME_IDS.map((id) => ({
+    id,
+    label: TIMEFRAME_SHORT_LABELS[id],
+    faLabel: TIMEFRAME_LABELS[id],
+    seconds: TIMEFRAME_SECONDS[id],
+  }));
+
+  const categories = SYMBOL_CATEGORIES.map((c) => ({
+    id: c.id,
+    label: c.label,
+    count: c.id === 'all' ? SYMBOL_CATALOG.length : (categoryCounts.get(c.id) ?? 0),
+  }));
+
+  res.json({
+    ok: true,
+    schemaVersion: '1.0',
+    updatedAtMs: Date.now(),
+    defaultTimeframe: '1d' satisfies TimeframeId,
+    timeframes,
+    categories,
+    count: symbols.length,
+    symbols,
+  });
+});
+
 // Proxy real historical + live OHLCV candles for all allowlisted symbols across supported timeframes
 app.get('/api/klines', async (req, res) => {
   const rawSymbol = normalizeSymbolId(String(req.query.symbol ?? 'BTCUSDT'));
-  const rawInterval = String(req.query.interval ?? '1d').trim().toLowerCase();
+  const rawInterval = normalizeInterval(req.query.interval, '1d');
 
   let symDef: SymbolDefinition | undefined = SYMBOL_MAP[rawSymbol];
   if (!symDef && rawInterval === '1d') {
@@ -1919,18 +3030,32 @@ app.get('/api/klines', async (req, res) => {
 
   const forceRefresh = req.query.refresh === '1';
   const cacheKey = `${symDef.id}-${rawInterval}`;
+  const isHigherTf = rawInterval === '1d' || rawInterval === '1w' || rawInterval === '1M';
   const ttl =
     symDef.provider === 'brsapi' || symDef.category === 'iran_stocks'
       ? IRAN_STOCK_CACHE_TTL_MS
-      : symDef.provider === 'index'
-        ? INDEX_CACHE_TTL_MS
-        : CACHE_TTL_MS;
+      : symDef.provider === 'iran_fx' || symDef.provider === 'iran_crypto'
+        ? isHigherTf
+          ? IRAN_FX_DAILY_TTL_MS
+          : IRAN_FX_INTRADAY_TTL_MS
+        : symDef.provider === 'index'
+          ? INDEX_CACHE_TTL_MS
+          : CACHE_TTL_MS;
+  const unitMeta = getPriceUnitMeta(symDef);
   const cached = klineCache.get(cacheKey);
   const canUseCache = !forceRefresh;
   if (canUseCache && cached && Date.now() - cached.fetchedAt < ttl) {
     res.json({
       symbol: symDef.id,
+      ticker: symDef.ticker,
       interval: rawInterval,
+      timeframe: rawInterval,
+      quote: unitMeta.quote,
+      currency: unitMeta.currency,
+      unit: unitMeta.unit,
+      unitLabel: unitMeta.unitLabel,
+      precision: unitMeta.precision,
+      minMove: unitMeta.minMove,
       source: cached.source,
       candles: limit ? cached.candles.slice(-limit) : cached.candles,
     });
@@ -1967,6 +3092,15 @@ app.get('/api/klines', async (req, res) => {
       const goldRes = await fetchIranGold18Candles(rawInterval);
       candles = goldRes.candles;
       source = goldRes.source;
+    } else if (symDef.provider === 'iran_fx') {
+      const fxId = symDef.id === 'USDTMN' ? 'USDTMN' : 'USDTTMN';
+      const fxRes = await fetchIranFxTomanCandles(fxId, rawInterval);
+      candles = fxRes.candles;
+      source = fxRes.source;
+    } else if (symDef.provider === 'iran_crypto') {
+      const irrRes = await fetchIranCryptoRialCandles(symDef, rawInterval, 'full');
+      candles = irrRes.candles;
+      source = irrRes.source;
     } else if (symDef.provider === 'brsapi' || symDef.category === 'iran_stocks') {
       const iranRes = await fetchIranStockDailyCandles(symDef.id, { forceRefresh });
       candles = iranRes.candles;
@@ -1981,7 +3115,15 @@ app.get('/api/klines', async (req, res) => {
 
     res.json({
       symbol: symDef.id,
+      ticker: symDef.ticker,
       interval: rawInterval,
+      timeframe: rawInterval,
+      quote: unitMeta.quote,
+      currency: unitMeta.currency,
+      unit: unitMeta.unit,
+      unitLabel: unitMeta.unitLabel,
+      precision: unitMeta.precision,
+      minMove: unitMeta.minMove,
       source,
       candles: limit ? candles.slice(-limit) : candles,
     });
@@ -2253,6 +3395,8 @@ Apply the three structural pillars rigorously: major swings vs minor noise, stri
 
 const ALL_SCAN_TIMEFRAMES: TimeframeId[] = ['1d', '4h', '30m', '15m', '5m'];
 const TF_PRIORITY: Record<TimeframeId, number> = {
+  '1M': 7,
+  '1w': 6,
   '1d': 5,
   '4h': 4,
   '30m': 3,
@@ -3107,8 +4251,9 @@ function rescheduleCallbackPoller() {
 const CATEGORY_FA_LABEL: Record<OteScanHit['category'], string> = {
   crypto: 'کریپتو (USDT)',
   crypto_btc: 'کریپتو (BTC)',
+  crypto_irr: 'کریپتو نوبیتکس (ریال)',
   stocks: 'سهام / شاخص آمریکا',
-  forex: 'طلا و فارکس',
+  forex: 'طلا، فارکس و ارز ایران',
   indices: 'شاخص بازار',
   iran_stocks: 'بورس ایران',
 };
@@ -3320,6 +4465,13 @@ async function fetchScannerCandles(symDef: SymbolDefinition, interval: Timeframe
     } else if (symDef.provider === 'iran_gold') {
       const goldRes = await fetchIranGold18Candles(interval);
       candles = goldRes.candles;
+    } else if (symDef.provider === 'iran_fx') {
+      const fxId = symDef.id === 'USDTMN' ? 'USDTMN' : 'USDTTMN';
+      const fxRes = await fetchIranFxTomanCandles(fxId, interval);
+      candles = fxRes.candles;
+    } else if (symDef.provider === 'iran_crypto') {
+      const irrRes = await fetchIranCryptoRialCandles(symDef, interval, 'scanner');
+      candles = irrRes.candles;
     } else if (
       (symDef.provider === 'brsapi' || symDef.category === 'iran_stocks') &&
       interval === '1d'
@@ -3368,10 +4520,20 @@ async function runMarketOteScan(options?: { sendAlerts?: boolean }): Promise<{
           ? SYMBOL_CATALOG
           : SYMBOL_CATALOG.filter((s) => s.category === 'crypto' || s.category === 'crypto_btc');
 
-      // Schedule USDT/BTCUSDT Binance series before btc_cross pairs so cross pairs reuse warm cache (0 extra requests)
+      // Schedule USDT/BTCUSDT Binance & iran_fx series before cross/rial pairs so derived pairs reuse warm cache (0 extra requests)
       const targetSymbols = [...rawTargets].sort((a, b) => {
         const rank = (s: SymbolDefinition) =>
-          s.id === 'BTCUSDT' ? 0 : s.provider === 'binance' ? 1 : s.provider === 'btc_cross' ? 3 : 2;
+          s.id === 'BTCUSDT'
+            ? 0
+            : s.provider === 'binance'
+              ? 1
+              : s.provider === 'iran_fx'
+                ? 2
+                : s.provider === 'btc_cross'
+                  ? 4
+                  : s.provider === 'iran_crypto'
+                    ? 5
+                    : 3;
         return rank(a) - rank(b);
       });
 
@@ -4067,9 +5229,9 @@ function rescheduleAutoScan() {
 // GET live complementary witness & market-leader confluence for any crypto/index chart
 app.get('/api/confluence', async (req, res) => {
   try {
-    const symbol = String(req.query.symbol ?? 'BTCUSDT').trim();
-    const rawInterval = String(req.query.interval ?? '15m').trim() as TimeframeId;
-    const tf: TimeframeId = ALL_SCAN_TIMEFRAMES.includes(rawInterval) ? rawInterval : '15m';
+    const symbol = normalizeSymbolId(String(req.query.symbol ?? 'BTCUSDT'));
+    const rawInterval = normalizeInterval(req.query.interval, '15m') as TimeframeId;
+    const tf: TimeframeId = VALID_INTERVALS.has(rawInterval) ? rawInterval : '15m';
     const rawSens = String(req.query.sensitivity ?? 'balanced').trim();
     const sens: SensitivityMode =
       rawSens === 'strict' || rawSens === 'internal' ? rawSens : 'balanced';
@@ -4305,7 +5467,7 @@ app.post('/api/telegram/config', (req, res) => {
 
   if (Array.isArray(body.timeframes)) {
     const filtered = body.timeframes.filter(
-      (tf): tf is TimeframeId => typeof tf === 'string' && VALID_INTERVALS.has(tf)
+      (tf): tf is TimeframeId => typeof tf === 'string' && ALL_SCAN_TIMEFRAMES.includes(tf as TimeframeId)
     );
     if (filtered.length > 0) {
       telegramState.timeframes = Array.from(new Set(filtered));
@@ -5568,7 +6730,7 @@ app.get(
       }
 
       const rawInterval = String(req.query.interval ?? req.query.timeframe ?? '15m').trim() as TimeframeId;
-      const tf: TimeframeId = ALL_SCAN_TIMEFRAMES.includes(rawInterval) ? rawInterval : '15m';
+      const tf: TimeframeId = VALID_INTERVALS.has(rawInterval) ? rawInterval : '15m';
       const includeZone =
         req.query.includeZone !== '0' &&
         req.query.includeZone !== 'false' &&
@@ -6054,7 +7216,7 @@ async function fetchDeeperChartCandles(
       return cached.candles;
     }
 
-    if (interval === '1d') {
+    if (interval === '1d' || interval === '1w' || interval === '1M') {
       const full = await fetchBinanceSymbolCandles(symDef.id, interval);
       if (full.candles.length > 0) {
         setKlineCache(cacheKey, { fetchedAt: Date.now(), source: full.source, candles: full.candles });
@@ -6093,6 +7255,17 @@ async function fetchDeeperChartCandles(
   if (symDef.provider === 'iran_gold') {
     const goldRes = await fetchIranGold18Candles(interval);
     return goldRes.candles;
+  }
+
+  if (symDef.provider === 'iran_fx') {
+    const fxId = symDef.id === 'USDTMN' ? 'USDTMN' : 'USDTTMN';
+    const fxRes = await fetchIranFxTomanCandles(fxId, interval);
+    return fxRes.candles;
+  }
+
+  if (symDef.provider === 'iran_crypto') {
+    const irrRes = await fetchIranCryptoRialCandles(symDef, interval, 'full');
+    return irrRes.candles;
   }
 
   if ((symDef.provider === 'brsapi' || symDef.category === 'iran_stocks') && interval === '1d') {

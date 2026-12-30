@@ -74,7 +74,7 @@ const DEFAULT_SCANNER_CONFIG: TelegramScannerConfig = {
   lastTelegramError: null,
 };
 
-const TIMEFRAMES_TOOLBAR: TimeframeId[] = ['5m', '15m', '30m', '4h', '1d'];
+const TIMEFRAMES_TOOLBAR: TimeframeId[] = ['5m', '15m', '30m', '4h', '1d', '1w', '1M'];
 
 const TIMEFRAME_FA_LABELS: Record<TimeframeId, string> = {
   '5m': '۵ دقیقه',
@@ -82,6 +82,8 @@ const TIMEFRAME_FA_LABELS: Record<TimeframeId, string> = {
   '30m': '۳۰ دقیقه',
   '4h': '۴ ساعته',
   '1d': 'روزانه',
+  '1w': 'هفتگی',
+  '1M': 'ماهانه',
 };
 
 export default function App() {

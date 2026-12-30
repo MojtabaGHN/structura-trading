@@ -27,7 +27,7 @@ test('a fresh reclaimed wick can return after the first reaction, but a broken o
 test('4h chart retains its own breaks and the 30m analysis without projecting 30m labels', () => {
   const lower: Candle[] = JSON.parse(readFileSync(new URL('./fixtures/btc-hunt-bos-30m.json', import.meta.url), 'utf8'));
   const active = lower.filter((_, i) => i % 8 === 0);
-  const ctx = buildMultiTimeframeContext({ '1d': [], '4h': active, '30m': lower, '15m': [], '5m': [] }, '4h', 'balanced');
+  const ctx = buildMultiTimeframeContext({ '1M': [], '1w': [], '1d': [], '4h': active, '30m': lower, '15m': [], '5m': [] }, '4h', 'balanced');
   assert.ok(ctx.analyses['30m'].breaks.length > 0);
   assert.ok(ctx.overlayBreaks.length > 0);
   assert.ok(ctx.overlayBreaks.every(b => !b.isLowerTfOverlay && b.sourceTf === '4h'));

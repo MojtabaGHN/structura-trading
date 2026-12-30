@@ -671,7 +671,7 @@ nonisolated final class BinanceWebSocketProvider: NSObject, @unchecked Sendable 
 /// Emits complete `Candle` snapshots so the chart updates open/high/low/close/volume
 /// and rolls over to a new bar immediately when `k.t` advances.
 nonisolated final class BinanceKlineWebSocket: NSObject, @unchecked Sendable {
-    static let supportedIntervals: Set<String> = ["1m", "5m", "15m", "30m", "1h", "4h", "1d"]
+    static let supportedIntervals: Set<String> = ["1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w", "1M"]
 
     private let lock = NSLock()
     private let session: URLSession
@@ -715,12 +715,12 @@ nonisolated final class BinanceKlineWebSocket: NSObject, @unchecked Sendable {
     }
 
     static func canStream(symbol: String, interval: String) -> Bool {
-        MarketDataService.isBinanceStreamable(symbol) && supportedIntervals.contains(interval.lowercased())
+        MarketDataService.isBinanceStreamable(symbol) && supportedIntervals.contains(interval == "1M" ? "1M" : interval.lowercased())
     }
 
     func klineStream(symbol: String, interval: String) -> AsyncStream<Candle> {
         let normalizedSym = MarketDataService.normalize(symbol).lowercased()
-        let normalizedTF = interval.lowercased()
+        let normalizedTF = interval == "1M" ? "1M" : interval.lowercased()
         let nextStream = Self.canStream(symbol: symbol, interval: interval)
             ? "\(normalizedSym)@kline_\(normalizedTF)"
             : ""
@@ -1764,16 +1764,16 @@ final class MarketDataService: ObservableObject {
     func cachedCandles(symbol: String, interval: String) -> (candles: [Candle], savedAt: Date)? {
         let targetSym = Self.normalize(symbol)
         let targetPrefix = targetSym + "|"
-        let targetTF = interval.lowercased()
+        let targetTF = interval == "1M" ? "1M" : interval.lowercased()
         var best: CachedSeries?
         for (key, entry) in candleCache where key.hasPrefix(targetPrefix) && !entry.candles.isEmpty {
             let parts = key.split(separator: "|", omittingEmptySubsequences: false)
             guard parts.count >= 2 else { continue }
             let keyTF: String
             if parts.count >= 3 && parts[2] == "full" {
-                keyTF = String(parts[1]).lowercased()
+                keyTF = String(parts[1])
             } else if let range = MarketTimeRange(rawValue: String(parts[1])) {
-                keyTF = Self.interval(for: symbol, range: range).lowercased()
+                keyTF = Self.interval(for: symbol, range: range)
             } else {
                 continue
             }

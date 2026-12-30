@@ -627,6 +627,7 @@ struct ForwardTradeChartView: View {
     }
 
     private func supportedInterval(_ timeframe: String) -> String {
+        if timeframe == "1M" || timeframe == "1w" { return timeframe }
         let interval = timeframe.lowercased()
         return ["5m", "15m", "30m", "4h", "1d"].contains(interval) ? interval : "5m"
     }
@@ -637,6 +638,8 @@ struct ForwardTradeChartView: View {
         case "30m": 1800
         case "4h": 14400
         case "1d": 86400
+        case "1w": 604800
+        case "1M": 2592000
         default: 300
         }
         let exitPrice: Double? = switch trade.status {
@@ -674,6 +677,8 @@ struct ForwardTradeChartView: View {
         case "30m": 1800
         case "4h": 14400
         case "1d": 86400
+        case "1w": 604800
+        case "1M": 2592000
         default: 300
         }
         let age = Date().timeIntervalSince(trade.confirmedAt)

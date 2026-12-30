@@ -60,7 +60,8 @@ function formatAxisTime(sec: number, tf: TimeframeId): string {
   const day = String(d.getUTCDate()).padStart(2, '0');
   const hh = String(d.getUTCHours()).padStart(2, '0');
   const mm = String(d.getUTCMinutes()).padStart(2, '0');
-  if (tf === '1d') return `${mo} ${day}`;
+  if (tf === '1M') return `${mo} ${String(d.getUTCFullYear()).slice(-2)}`;
+  if (tf === '1d' || tf === '1w') return `${mo} ${day}`;
   if (tf === '4h') return `${day} ${hh}:00`;
   return `${day} ${hh}:${mm}`;
 }

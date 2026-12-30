@@ -66,6 +66,7 @@ nonisolated func chartIntervalLabel(_ interval: String) -> String {
     switch interval {
     case "4h": return "4H"
     case "1d": return "1D"
+    case "1w": return "1W"
     default: return interval
     }
 }
@@ -161,6 +162,7 @@ final class CandleFeed: ObservableObject {
         case "h": return value * 3600
         case "d": return value * 86400
         case "w": return value * 604800
+        case "M": return value * 2592000
         default: return nil
         }
     }
@@ -191,13 +193,13 @@ final class CandleFeed: ObservableObject {
     /// Share fresh in-memory candles with the Watchlist/Market detail chart to avoid duplicate fetches.
     static func cachedCandlesForMarket(symbol: String, interval: String) -> (candles: [MarketCandle], savedAt: Date)? {
         let targetSym = MarketDataService.normalize(symbol)
-        let targetTF = interval.lowercased()
+        let targetTF = interval
         var best: CachedCandles?
         for (key, entry) in recentCandles {
             let parts = key.split(separator: "|", omittingEmptySubsequences: false)
             guard parts.count >= 4,
                   MarketDataService.normalize(String(parts[1])) == targetSym,
-                  String(parts[2]).lowercased() == targetTF,
+                  String(parts[2]) == targetTF,
                   !entry.candles.isEmpty else { continue }
             if best == nil || entry.savedAt > best!.savedAt {
                 best = entry
@@ -4053,7 +4055,7 @@ struct CandleChartCanvas: View {
     }
 
     private var intervalDuration: Double {
-        switch interval.lowercased() {
+        switch interval {
         case "1m": 60
         case "5m": 300
         case "15m": 900
@@ -4061,6 +4063,8 @@ struct CandleChartCanvas: View {
         case "1h": 3600
         case "4h": 14400
         case "1d": 86400
+        case "1w": 604800
+        case "1M": 2592000
         default: 300
         }
     }
@@ -4074,7 +4078,7 @@ struct CandleChartCanvas: View {
     private func timeText(_ t: Double) -> String {
         let bucket = Int64(t.rounded())
         let styleTag = serverStyle ? "S" : "L"
-        let mode = (interval == "1d") ? "D" : ((interval == "4h" && !serverStyle) ? "4" : "I")
+        let mode = ["1d", "1w", "1M"].contains(interval) ? "D" : ((interval == "4h" && !serverStyle) ? "4" : "I")
         let key = "\(styleTag)\(mode)|\(bucket)" as NSString
         if let cached = Self.timeTextCache.object(forKey: key) {
             return cached as String
@@ -4082,12 +4086,12 @@ struct CandleChartCanvas: View {
         let date = Date(timeIntervalSince1970: t)
         let formatted: String
         if serverStyle {
-            formatted = (interval == "1d")
+            formatted = ["1d", "1w", "1M"].contains(interval)
                 ? Self.serverDailyFormatter.string(from: date)
                 : Self.serverIntradayFormatter.string(from: date)
         } else {
             switch interval {
-            case "1d":
+            case "1d", "1w", "1M":
                 formatted = Self.dailyFormatter.string(from: date)
             case "4h":
                 formatted = Self.fourHourFormatter.string(from: date)
@@ -4169,6 +4173,8 @@ struct LiveChartPanel: View {
         case "1h": 3600
         case "4h": 14400
         case "1d": 86400
+        case "1w": 604800
+        case "1M": 2592000
         default: 300
         }
         return ForwardChartPosition(
@@ -4214,6 +4220,8 @@ struct LiveChartPanel: View {
         case "1h": return 3600
         case "4h": return 14400
         case "1d": return 86400
+        case "1w": return 604800
+        case "1M": return 2592000
         default: return 300
         }
     }
@@ -4600,6 +4608,7 @@ private struct ServerLiveChart: View {
 nonisolated enum ChartMarketCategory: String, CaseIterable, Identifiable, Hashable {
     case all
     case crypto
+    case rial
     case forex
     case iranStocks
 
@@ -4608,6 +4617,7 @@ nonisolated enum ChartMarketCategory: String, CaseIterable, Identifiable, Hashab
     var title: String {
         switch self {
         case .all: return "همه"
+        case .rial: return "ریالی"
         case .crypto: return "کریپتو"
         case .forex: return "فارکس و طلا"
         case .iranStocks: return "بورس ایران"
@@ -4617,6 +4627,7 @@ nonisolated enum ChartMarketCategory: String, CaseIterable, Identifiable, Hashab
     var systemImage: String {
         switch self {
         case .all: return "square.grid.2x2"
+        case .rial: return "banknote"
         case .crypto: return "bitcoinsign.circle"
         case .forex: return "globe"
         case .iranStocks: return "building.columns"
@@ -4817,11 +4828,36 @@ nonisolated enum ChartSymbolCatalog {
         ChartSymbolEntry(id: "شتاب", ticker: "شتاب", name: "Shetab Leveraged ETF", faName: "صندوق اهرمی شتاب آگاه", category: .iranStocks)
     ]
 
+    static let rialSymbols: [ChartSymbolEntry] = [
+        ChartSymbolEntry(id: "USDTTMN", ticker: "USDT/TMN", name: "Tether / Iranian Toman", faName: "تتر / تومان", category: .rial),
+        ChartSymbolEntry(id: "USDTMN", ticker: "USD/TMN", name: "US Dollar / Iranian Toman", faName: "دلار آزاد / تومان", category: .rial),
+        ChartSymbolEntry(id: "BTCIRR", ticker: "BTC/IRR", name: "Bitcoin / Rial", faName: "بیت‌کوین (ریال محاسباتی)", category: .rial),
+        ChartSymbolEntry(id: "ETHIRR", ticker: "ETH/IRR", name: "Ethereum / Rial", faName: "اتریوم (ریال محاسباتی)", category: .rial),
+        ChartSymbolEntry(id: "SOLIRR", ticker: "SOL/IRR", name: "Solana / Rial", faName: "سولانا (ریال محاسباتی)", category: .rial),
+        ChartSymbolEntry(id: "XRPIRR", ticker: "XRP/IRR", name: "XRP / Rial", faName: "ریپل (ریال محاسباتی)", category: .rial),
+        ChartSymbolEntry(id: "BNBIRR", ticker: "BNB/IRR", name: "BNB / Rial", faName: "بایننس کوین (ریال محاسباتی)", category: .rial),
+        ChartSymbolEntry(id: "TRXIRR", ticker: "TRX/IRR", name: "TRON / Rial", faName: "ترون (ریال محاسباتی)", category: .rial),
+        ChartSymbolEntry(id: "DOGEIRR", ticker: "DOGE/IRR", name: "Dogecoin / Rial", faName: "دوج‌کوین (ریال محاسباتی)", category: .rial),
+        ChartSymbolEntry(id: "ADAIRR", ticker: "ADA/IRR", name: "Cardano / Rial", faName: "کاردانو (ریال محاسباتی)", category: .rial),
+        ChartSymbolEntry(id: "TONIRR", ticker: "TON/IRR", name: "Toncoin / Rial", faName: "تون‌کوین (ریال محاسباتی)", category: .rial),
+        ChartSymbolEntry(id: "SHIBIRR", ticker: "SHIB/IRR", name: "Shiba Inu / Rial", faName: "شیبا اینو (ریال محاسباتی)", category: .rial),
+        ChartSymbolEntry(id: "LTCIRR", ticker: "LTC/IRR", name: "Litecoin / Rial", faName: "لایت‌کوین (ریال محاسباتی)", category: .rial),
+        ChartSymbolEntry(id: "BCHIRR", ticker: "BCH/IRR", name: "Bitcoin Cash / Rial", faName: "بیت‌کوین کش (ریال محاسباتی)", category: .rial),
+        ChartSymbolEntry(id: "LINKIRR", ticker: "LINK/IRR", name: "Chainlink / Rial", faName: "چین‌لینک (ریال محاسباتی)", category: .rial),
+        ChartSymbolEntry(id: "AVAXIRR", ticker: "AVAX/IRR", name: "Avalanche / Rial", faName: "آوالانچ (ریال محاسباتی)", category: .rial),
+        ChartSymbolEntry(id: "DOTIRR", ticker: "DOT/IRR", name: "Polkadot / Rial", faName: "پولکادات (ریال محاسباتی)", category: .rial),
+        ChartSymbolEntry(id: "XLMIRR", ticker: "XLM/IRR", name: "Stellar / Rial", faName: "استلار (ریال محاسباتی)", category: .rial),
+        ChartSymbolEntry(id: "SUIIRR", ticker: "SUI/IRR", name: "Sui / Rial", faName: "سویی (ریال محاسباتی)", category: .rial),
+        ChartSymbolEntry(id: "NEARIRR", ticker: "NEAR/IRR", name: "NEAR Protocol / Rial", faName: "نیر پروتکل (ریال محاسباتی)", category: .rial),
+        ChartSymbolEntry(id: "UNIIRR", ticker: "UNI/IRR", name: "Uniswap / Rial", faName: "یونی‌سواپ (ریال محاسباتی)", category: .rial),
+        ChartSymbolEntry(id: "AAVEIRR", ticker: "AAVE/IRR", name: "Aave / Rial", faName: "آوه (ریال محاسباتی)", category: .rial),
+    ]
+
     static let cryptoAllSymbols: [ChartSymbolEntry] = cryptoUSDTSymbols + indexSymbols + cryptoBTCSymbols
     static let forexAllSymbols: [ChartSymbolEntry] = forexSymbols + usStockSymbols
 
     static let allSymbols: [ChartSymbolEntry] =
-        cryptoAllSymbols + forexAllSymbols + iranStockSymbols
+        cryptoAllSymbols + forexAllSymbols + iranStockSymbols + rialSymbols
 
     private static let byID: [String: ChartSymbolEntry] = Dictionary(
         uniqueKeysWithValues: allSymbols.map { ($0.id.uppercased(), $0) }
@@ -4830,6 +4866,7 @@ nonisolated enum ChartSymbolCatalog {
     static func entries(for category: ChartMarketCategory) -> [ChartSymbolEntry] {
         switch category {
         case .all: return allSymbols
+        case .rial: return rialSymbols
         case .crypto: return cryptoAllSymbols
         case .forex: return forexAllSymbols
         case .iranStocks: return iranStockSymbols
@@ -4859,6 +4896,7 @@ nonisolated enum ChartSymbolCatalog {
         if let known = entry(for: symbol) { return known.category }
         if isIranStock(symbol) { return .iranStocks }
         let upper = symbol.uppercased()
+        if upper.hasSuffix("IRR") || upper.hasSuffix("TMN") { return .rial }
         if upper.hasSuffix("BTC") || upper.hasSuffix("USDT") || upper.hasSuffix("USDC")
             || upper.contains("TOTAL") || upper.hasSuffix(".D") || upper == "OTHERS" {
             return .crypto
@@ -4946,7 +4984,7 @@ private struct NativeChartsView: View {
     @State private var cachedQuickStripEntries: [ChartSymbolEntry] = []
 
     private let intervals: [(id: String, label: String)] = [
-        ("5m", "5m"), ("15m", "15m"), ("30m", "30m"), ("4h", "4H"), ("1d", "1D")
+        ("5m", "5m"), ("15m", "15m"), ("30m", "30m"), ("4h", "4H"), ("1d", "1D"), ("1w", "1W"), ("1M", "1M")
     ]
 
     private var currentEntry: ChartSymbolEntry? {
@@ -5038,6 +5076,7 @@ private struct NativeChartsView: View {
 
     private func signalCategory(for signal: OteSignal) -> ChartMarketCategory {
         if signal.isIranStock { return .iranStocks }
+        if ChartSymbolCatalog.category(for: signal.symbol) == .rial { return .rial }
         if let cat = signal.category?.lowercased(),
            ["forex", "indices", "index", "commodities", "stocks"].contains(cat) {
             return .forex
@@ -6113,6 +6152,7 @@ private struct ChartSymbolPickerSheet: View {
     private var searchPrompt: String {
         switch selectedCategory {
         case .all: return "جست‌وجوی تمام نمادها (کریپتو، طلا، فارکس، بورس)"
+        case .rial: return "جست‌وجوی تتر، دلار و رمزارز ریالی"
         case .crypto: return "جست‌وجوی کریپتو (مثلاً BTC، DOGEBTC، USDT.D)"
         case .forex: return "جست‌وجوی فارکس، طلا و سهام (مثلاً XAUUSD، AAPL)"
         case .iranStocks: return "جست‌وجوی نماد بورس ایران (مثلاً فولاد، فارس)"
@@ -6125,10 +6165,36 @@ private struct ChartSymbolPickerSheet: View {
         return entries.filter { $0.matches(query) }
     }
 
+    @State private var regional = ChartSymbolCatalog.rialSymbols
+
+    private struct Catalog: Decodable {
+        struct Item: Decodable {
+            let id, ticker, name, faName, provider: String
+        }
+        let symbols: [Item]
+    }
+
+    private func refreshRegionalSymbols() async {
+        guard let url = URL(string: vm.cleanedBaseURL + "/api/v1/symbols"),
+              let (data, _) = try? await AppNetwork.session.data(from: url),
+              let list = try? JSONDecoder().decode(Catalog.self, from: data) else { return }
+        let entries = list.symbols.filter { ["iran_crypto", "iran_fx"].contains($0.provider) }.map {
+            ChartSymbolEntry(id: $0.id, ticker: $0.ticker, name: $0.name,
+                faName: $0.faName.replacingOccurrences(of: "ریال نوبیتکس", with: "ریال محاسباتی"), category: .rial)
+        }
+        if !entries.isEmpty { regional = entries }
+    }
+
     private var groupedSections: [(title: String, entries: [ChartSymbolEntry])] {
         switch selectedCategory {
+        case .rial:
+            return [
+                ("تتر و دلار به تومان", filtered(regional.filter { $0.id.hasSuffix("TMN") })),
+                ("رمزارزها به ریال محاسباتی", filtered(regional.filter { $0.id.hasSuffix("IRR") }))
+            ].filter { !$0.entries.isEmpty }
         case .all:
             return [
+                ("بازار ریال و تومان", filtered(regional)),
                 ("جفت‌های دلاری (USDT)", filtered(ChartSymbolCatalog.cryptoUSDTSymbols)),
                 ("فارکس، طلا و کالاها", filtered(ChartSymbolCatalog.forexSymbols)),
                 ("سهام و شاخص‌های جهانی", filtered(ChartSymbolCatalog.usStockSymbols)),
@@ -6283,6 +6349,7 @@ private struct ChartSymbolPickerSheet: View {
                 .listStyle(.insetGrouped)
             }
             .searchable(text: $searchText, prompt: searchPrompt)
+            .task(id: vm.cleanedBaseURL) { await refreshRegionalSymbols() }
             .navigationTitle("انتخاب نماد چارت")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
