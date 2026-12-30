@@ -74,8 +74,8 @@ struct MarketCandleChartView: View {
     }
 
     private let axisWidth: CGFloat = 68
-    private let timeAxisHeight: CGFloat = 24
-    private let rightCandleMargin: CGFloat = 10
+    private let timeAxisHeight: CGFloat = 32
+    private let rightCandleMargin: CGFloat = 48
 
     // Cached language-neutral DateFormatters so Canvas never allocates formatters per frame.
     private static let timeFormatHM: DateFormatter = makeFormatter("HH:mm")
@@ -100,6 +100,7 @@ struct MarketCandleChartView: View {
                 Color.clear
             } else {
                 chartCanvas
+                    .padding(.top, 42)
                     .transition(.opacity)
             }
 
@@ -264,7 +265,8 @@ struct MarketCandleChartView: View {
             let size = proxy.size
             let plotX: CGFloat = priceAxisOnLeading ? axisWidth : 0
             let plotRect = CGRect(x: plotX, y: 0, width: max(size.width - axisWidth, 10), height: max(size.height - timeAxisHeight, 10))
-            let candlePlotRect = CGRect(x: plotRect.minX, y: plotRect.minY, width: max(plotRect.width - rightCandleMargin, 10), height: plotRect.height)
+            let inset: CGFloat = priceAxisOnLeading ? 14 : 0
+            let candlePlotRect = CGRect(x: plotRect.minX + inset, y: plotRect.minY, width: max(plotRect.width - rightCandleMargin - inset, 10), height: plotRect.height)
 
             ZStack(alignment: .topLeading) {
                 Canvas { context, _ in
@@ -489,10 +491,10 @@ struct MarketCandleChartView: View {
                 labelString = formatted
             }
             let text = Text(labelString)
-                .font(.system(size: 10.5, weight: .medium))
+                .font(.system(size: 11.5, weight: .medium))
                 .monospacedDigit()
                 .foregroundColor(MarketTheme.secondaryText)
-            context.draw(text, at: CGPoint(x: clampedX, y: plotRect.maxY + 12), anchor: anchor)
+            context.draw(text, at: CGPoint(x: clampedX, y: plotRect.maxY + timeAxisHeight / 2), anchor: anchor)
         }
     }
 

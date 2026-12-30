@@ -2402,7 +2402,12 @@ nonisolated struct SignalEvidenceSummary {
     let leadersText: String?
     let leadersAligned: Bool
 
-    var scoreText: String { "تأییدیه \(alignedCount)/\(totalCount)" }
+    var scoreText: String {
+        guard totalCount > 0 else { return "—" }
+        let ratio = Double(alignedCount) / Double(totalCount)
+        let percent = ratio.formatted(.percent.precision(.fractionLength(0)).rounded(rule: .toNearestOrAwayFromZero))
+        return String(localized: "هم‌سویی \(alignedCount)/\(totalCount) · \(percent)")
+    }
 
     private static func shortPairLabel(pairSymbol: String?, pairTicker: String?) -> String {
         let sym = (pairSymbol ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
@@ -3667,15 +3672,29 @@ private struct SignalDetailHeroHeaderCard: View {
     let decision: String
     let pairedLiveSignal: OteSignal?
 
+    @State private var expanded = false
     private var accent: Color { signal.isBuy ? SignalPalette.green : SignalPalette.red }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
+        VStack(alignment: .leading, spacing: 4) {
             SignalHeroPrimaryRow(signal: signal, decision: decision)
             SignalHeroStrategyRow(signal: signal)
-            OriginHuntLabel(signal: signal, detailed: true, pairedLiveSignal: pairedLiveSignal)
+            Button {
+                expanded.toggle()
+            } label: {
+                HStack {
+                    OriginHuntLabel(signal: signal, detailed: expanded, pairedLiveSignal: pairedLiveSignal)
+                    Spacer(minLength: 2)
+                    Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("نمایش یا جمع کردن جزئیات هانت")
         }
-        .padding(12)
+        .padding(8)
+        .onChange(of: signal.id) { expanded = false }
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             LinearGradient(

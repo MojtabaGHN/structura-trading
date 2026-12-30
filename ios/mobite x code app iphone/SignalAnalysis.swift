@@ -197,9 +197,13 @@ nonisolated struct AnalysisGeometry: Codable {
     var trendlineBreak: AnalysisTrendlineBreak? = nil
 
     nonisolated func resolvedTrendlineBreak(in candles: [Candle], intervalSeconds: Double = 300) -> AnalysisTrendlineBreak? {
-        if let trendlineBreak { return trendlineBreak }
-        guard candles.count >= 12 else { return nil }
         let tol = max(intervalSeconds, 1) * 0.5
+        // Keep the server result when its origin matches or the wave is outside local history.
+        if let trendlineBreak {
+            guard let wave, abs(trendlineBreak.startTime - wave.extreme.time) > tol,
+                  let first = candles.first, first.time <= wave.origin.time + tol else { return trendlineBreak }
+        }
+        guard candles.count >= 12 else { return trendlineBreak }
         if let wave = self.wave,
            let oriIdx = candles.firstIndex(where: { abs($0.time - wave.origin.time) <= tol }),
            let extIdx = candles.firstIndex(where: { abs($0.time - wave.extreme.time) <= tol }) {
@@ -213,7 +217,7 @@ nonisolated struct AnalysisGeometry: Codable {
                 extremePrice: wave.extreme.price
             )
         }
-        return nil
+        return trendlineBreak
     }
 }
 
@@ -918,6 +922,9 @@ enum SignalAnalysisService {
         }
 
         func markUnsupported(_ baseURL: String) {
+            if unsupportedBases.count >= 128 {
+                unsupportedBases = unsupportedBases.filter { Date().timeIntervalSince($0.value) < 300 }
+            }
             unsupportedBases[baseURL] = Date()
         }
 
@@ -973,10 +980,8 @@ enum SignalAnalysisService {
     ) async -> AnalysisGeometry? {
         let trimmedBase = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedBase.isEmpty else { return nil }
-        if await structureCache.isUnsupported(trimmedBase) {
-            return nil
-        }
         let key = "\(trimmedBase)|\(symbol)|\(timeframe)|\(allowActiveOte ? 1 : 0)"
+        if await structureCache.isUnsupported(key) { return nil }
         if !bypassCache, let hit = await structureCache.get(key) {
             return hit
         }
@@ -998,7 +1003,7 @@ enum SignalAnalysisService {
                 return nil
             }
             if http.statusCode == 404 || http.statusCode == 405 {
-                await structureCache.markUnsupported(trimmedBase)
+                await structureCache.markUnsupported(key)
                 return nil
             }
             guard (200...299).contains(http.statusCode),
@@ -1293,7 +1298,7 @@ enum LocalStructureOverlay {
     ) -> AnalysisTrendlineBreak? {
         let n = candles.count
         let latestIdx = n - 1
-        guard n >= 10, extremeIndex >= 0, latestIdx - extremeIndex >= 4 else { return nil }
+        guard n >= 10, originIndex >= 0, originIndex < extremeIndex, extremeIndex < n, latestIdx - extremeIndex >= 4 else { return nil }
         let isBull = direction == "bullish"
         let waveSpanPrice = abs(extremePrice - originPrice)
         guard waveSpanPrice > 0 else { return nil }
@@ -1309,148 +1314,125 @@ enum LocalStructureOverlay {
         let medianRange = ranges.isEmpty ? waveSpanPrice * 0.04 : ranges[ranges.count / 2]
         let localAtr = max(medianRange, waveSpanPrice * 0.015)
 
-        let pullbackLen = latestIdx - extremeIndex
-        var startCandidates: [Int] = [extremeIndex]
-        let earlyLimit = min(latestIdx - 4, extremeIndex + max(2, Int(Double(pullbackLen) * 0.35)))
-        if earlyLimit >= extremeIndex + 1 {
-            for i in (extremeIndex + 1)...earlyLimit {
-                if isBull {
-                    if candles[i].high >= candles[i - 1].high && candles[i].high >= candles[i + 1].high &&
-                        candles[i].high <= candles[extremeIndex].high + localAtr * 0.25 {
-                        startCandidates.append(i)
-                    }
-                } else {
-                    if candles[i].low <= candles[i - 1].low && candles[i].low <= candles[i + 1].low &&
-                        candles[i].low >= candles[extremeIndex].low - localAtr * 0.25 {
-                        startCandidates.append(i)
-                    }
-                }
-            }
-        }
-
+        // The corrective leg starts at the impulse extreme, never at a later convenient wick.
+        let a = extremeIndex
         let closeTol = localAtr * 0.16
         let wickTol = localAtr * 0.42
         let touchBand = localAtr * 0.34
         var bestScore: Double = -Double.infinity
         var bestResult: AnalysisTrendlineBreak? = nil
 
-        for a in startCandidates {
-            let pA = isBull ? candles[a].high : candles[a].low
-            guard pA.isFinite, pA > 0, a + 2 <= latestIdx - 1 else { continue }
+        let pA = isBull ? candles[a].high : candles[a].low
+        guard pA.isFinite, pA > 0, a + 2 <= latestIdx - 1 else { return nil }
 
-            var anchor2Candidates: [Int] = []
-            for j in (a + 2)...(latestIdx - 1) {
-                let bar = candles[j]
+        var anchor2Candidates: [Int] = []
+        for j in (a + 2)...(latestIdx - 1) {
+            let bar = candles[j]
+            if isBull {
+                let isPeak = bar.high >= candles[j - 1].high && bar.high >= candles[j + 1].high
+                if bar.high < pA && isPeak { anchor2Candidates.append(j) }
+            } else {
+                let isTrough = bar.low <= candles[j - 1].low && bar.low <= candles[j + 1].low
+                if bar.low > pA && isTrough { anchor2Candidates.append(j) }
+            }
+        }
+
+        for j in anchor2Candidates {
+            let pJ = isBull ? candles[j].high : candles[j].low
+            guard pJ.isFinite, pJ > 0 else { continue }
+            let slope = (pJ - pA) / Double(j - a)
+            if isBull ? (slope >= 0) : (slope <= 0) { continue }
+            guard abs(pJ - pA) >= max(waveSpanPrice * 0.10, localAtr * 0.45) else { continue }
+
+            var validBeforeJ = true
+            if j > a + 1 {
+                for k in (a + 1)..<j {
+                    let lineK = pA + slope * Double(k - a)
+                    let c = candles[k]
+                    if isBull {
+                        if c.close > lineK + closeTol || c.high > lineK + wickTol { validBeforeJ = false; break }
+                    } else {
+                        if c.close < lineK - closeTol || c.low < lineK - wickTol { validBeforeJ = false; break }
+                    }
+                }
+            }
+            guard validBeforeJ else { continue }
+
+            var breakIdx = -1
+            for t in (j + 1)...latestIdx {
+                let lineT = pA + slope * Double(t - a)
+                guard lineT.isFinite, lineT > 0 else { break }
+                let c = candles[t]
+                let margin = max(c.close * 0.0003, localAtr * 0.06)
+                let broke = isBull
+                    ? (c.close > lineT + margin && (c.close > c.open || c.close > lineT + localAtr * 0.18))
+                    : (c.close < lineT - margin && (c.close < c.open || c.close < lineT - localAtr * 0.18))
+                if broke { breakIdx = t; break }
                 if isBull {
-                    let isPeak = bar.high >= candles[j - 1].high && bar.high >= candles[j + 1].high
-                    if bar.high < pA && (isPeak || j - a >= 3) { anchor2Candidates.append(j) }
+                    if c.close > lineT + closeTol || c.high > lineT + wickTol { breakIdx = -1; break }
                 } else {
-                    let isTrough = bar.low <= candles[j - 1].low && bar.low <= candles[j + 1].low
-                    if bar.low > pA && (isTrough || j - a >= 3) { anchor2Candidates.append(j) }
+                    if c.close < lineT - closeTol || c.low < lineT - wickTol { breakIdx = -1; break }
+                }
+            }
+            guard breakIdx >= 0 else { continue }
+
+            let lineAtBreak = pA + slope * Double(breakIdx - a)
+            guard lineAtBreak.isFinite, lineAtBreak > 0,
+                  abs(lineAtBreak - pA) >= max(waveSpanPrice * 0.14, localAtr * 0.6) else { continue }
+
+            var negatedOrigin = false
+            for k in max(originIndex + 1, a)...breakIdx {
+                if isBull ? (candles[k].close < originPrice) : (candles[k].close > originPrice) {
+                    negatedOrigin = true; break
+                }
+            }
+            guard !negatedOrigin else { continue }
+
+            var touchIndices: [Int] = [a]
+            var lastTouch = a
+            if breakIdx > a + 1 {
+                for k in (a + 1)..<breakIdx {
+                    let lineK = pA + slope * Double(k - a)
+                    let edge = isBull ? candles[k].high : candles[k].low
+                    // Count separate contacts, not every other bar riding the line.
+                    let previousEdge = isBull ? candles[k - 1].high : candles[k - 1].low
+                    let separated = abs(previousEdge - (lineK - slope)) > touchBand
+                    if abs(edge - lineK) <= touchBand && separated && k - lastTouch >= 2 {
+                        touchIndices.append(k)
+                        lastTouch = k
+                    }
                 }
             }
 
-            for j in anchor2Candidates {
-                let pJ = isBull ? candles[j].high : candles[j].low
-                guard pJ.isFinite, pJ > 0 else { continue }
-                let slope = (pJ - pA) / Double(j - a)
-                if isBull ? (slope >= 0) : (slope <= 0) { continue }
-                guard abs(pJ - pA) >= max(waveSpanPrice * 0.10, localAtr * 0.45) else { continue }
+            guard touchIndices.count >= 2 else { continue }
 
-                var validBeforeJ = true
-                if j > a + 1 {
-                    for k in (a + 1)..<j {
-                        let lineK = pA + slope * Double(k - a)
-                        let c = candles[k]
-                        if isBull {
-                            if c.close > lineK + closeTol || c.high > lineK + wickTol { validBeforeJ = false; break }
-                        } else {
-                            if c.close < lineK - closeTol || c.low < lineK - wickTol { validBeforeJ = false; break }
-                        }
-                    }
-                }
-                guard validBeforeJ else { continue }
+            let secondTouchIdx = j
+            let secondTouchPrice = pA + slope * Double(secondTouchIdx - a)
+            let endIdx = min(latestIdx, breakIdx + 3)
+            let endPrice = max(1e-12, pA + slope * Double(endIdx - a))
 
-                var breakIdx = -1
-                for t in (j + 1)...latestIdx {
-                    let lineT = pA + slope * Double(t - a)
-                    guard lineT.isFinite, lineT > 0 else { break }
-                    let c = candles[t]
-                    let margin = max(c.close * 0.0003, localAtr * 0.06)
-                    let broke = isBull
-                        ? (c.close > lineT + margin && (c.close > c.open || c.close > lineT + localAtr * 0.18))
-                        : (c.close < lineT - margin && (c.close < c.open || c.close < lineT - localAtr * 0.18))
-                    if broke { breakIdx = t; break }
-                    if isBull {
-                        if c.close > lineT + closeTol || c.high > lineT + wickTol { breakIdx = -1; break }
-                    } else {
-                        if c.close < lineT - closeTol || c.low < lineT - wickTol { breakIdx = -1; break }
-                    }
-                }
-                guard breakIdx >= 0 else { continue }
-
-                let lineAtBreak = pA + slope * Double(breakIdx - a)
-                guard lineAtBreak.isFinite, lineAtBreak > 0,
-                      abs(lineAtBreak - pA) >= max(waveSpanPrice * 0.14, localAtr * 0.6) else { continue }
-
-                var negatedOrigin = false
-                for k in max(originIndex + 1, a)...breakIdx {
-                    if isBull ? (candles[k].close < originPrice) : (candles[k].close > originPrice) {
-                        negatedOrigin = true; break
-                    }
-                }
-                guard !negatedOrigin else { continue }
-
-                var touchIndices: [Int] = [a]
-                var lastTouch = a
-                if breakIdx > a + 1 {
-                    for k in (a + 1)..<breakIdx {
-                        let lineK = pA + slope * Double(k - a)
-                        let edge = isBull ? candles[k].high : candles[k].low
-                        // Count separate contacts, not every other bar riding the line.
-                        let previousEdge = isBull ? candles[k - 1].high : candles[k - 1].low
-                        let separated = abs(previousEdge - (lineK - slope)) > touchBand
-                        if abs(edge - lineK) <= touchBand && separated && k - lastTouch >= 2 {
-                            touchIndices.append(k)
-                            lastTouch = k
-                        }
-                    }
-                }
-
-                guard touchIndices.count >= 2 else { continue }
-
-                let secondTouchIdx = touchIndices[1]
-                let secondTouchPrice = pA + slope * Double(secondTouchIdx - a)
-                let endIdx = min(latestIdx, breakIdx + 3)
-                let endPrice = max(1e-12, pA + slope * Double(endIdx - a))
-
-                let touches = touchIndices.count
-                let recencyBonus = Double(max(0, 12 - (latestIdx - breakIdx))) * 0.8
-                let extremeBonus = (a == extremeIndex) ? 6.0 : 0.0
-                let spanBonus = min(6.0, Double(breakIdx - a) * 0.35)
-                let isRealPivot = isBull
-                    ? (candles[j].high >= candles[j - 1].high && candles[j].high >= candles[j + 1].high)
-                    : (candles[j].low <= candles[j - 1].low && candles[j].low <= candles[j + 1].low)
-                let score = Double(touches * 14) + extremeBonus + recencyBonus + spanBonus + (isRealPivot ? 6.0 : 0.0)
-                if score > bestScore {
-                    bestScore = score
-                    bestResult = AnalysisTrendlineBreak(
-                        direction: direction,
-                        startTime: candles[a].time,
-                        startPrice: pA,
-                        touchTime: candles[secondTouchIdx].time,
-                        touchPrice: secondTouchPrice,
-                        breakTime: candles[breakIdx].time,
-                        breakPrice: lineAtBreak,
-                        endTime: candles[endIdx].time,
-                        endPrice: endPrice,
-                        touches: touches,
-                        bodyConfirmed: true,
-                        label: isBull ? "TL ↗" : "TL ↘",
-                        badgeTextFa: "شکست خط روند اصلاحی (\(touches) برخورد)",
-                        colorHex: "#0284C7"
-                    )
-                }
+            let touches = touchIndices.count
+            let recencyBonus = Double(max(0, 12 - (latestIdx - breakIdx))) * 0.8
+            let spanBonus = min(6.0, Double(breakIdx - a) * 0.35)
+            let score = Double(touches * 14) + recencyBonus + spanBonus
+            if score > bestScore {
+                bestScore = score
+                bestResult = AnalysisTrendlineBreak(
+                    direction: direction,
+                    startTime: candles[a].time,
+                    startPrice: pA,
+                    touchTime: candles[secondTouchIdx].time,
+                    touchPrice: secondTouchPrice,
+                    breakTime: candles[breakIdx].time,
+                    breakPrice: lineAtBreak,
+                    endTime: candles[endIdx].time,
+                    endPrice: endPrice,
+                    touches: touches,
+                    bodyConfirmed: true,
+                    label: isBull ? "TL ↗" : "TL ↘",
+                    badgeTextFa: "شکست خط روند اصلاحی (\(touches) برخورد)",
+                    colorHex: "#0284C7"
+                )
             }
         }
         return bestResult
@@ -1984,14 +1966,14 @@ nonisolated func drawSignalAnalysis(_ context: inout GraphicsContext, geometry: 
 
         // Axis price tags for the 0.618 and 0.786 levels, drawn over the price axis.
         let lastY = priceY(layout.lastPrice)
-        let tagHeight: CGFloat = serverStyle ? 16 : 10
-        let tagWidth: CGFloat = layout.compactAxis ? (serverStyle ? 80 : 46) : (serverStyle ? 108 : 50)
+        let tagWidth: CGFloat = serverStyle ? max(1, 1264 - plot.width - 4) : (layout.compactAxis ? 46 : 50)
+        let tagHeight: CGFloat = serverStyle ? max(16, tagWidth * 0.20) : 10
         var drawnTagYs: [CGFloat] = []
         for price in [zone.fib618, zone.fib786] where price.isFinite {
             let y = priceY(price)
             guard y >= tagHeight / 2 + 1, y <= plot.height - tagHeight / 2 - 1 else { continue }
-            if abs(y - lastY) < (serverStyle ? 18 : 13) { continue }
-            if !serverStyle, drawnTagYs.contains(where: { abs($0 - y) < tagHeight + 1 }) { continue }
+            if abs(y - lastY) < (serverStyle ? tagHeight * 1.25 : 13) { continue }
+            if drawnTagYs.contains(where: { abs($0 - y) < tagHeight + 1 }) { continue }
             drawnTagYs.append(y)
             let isHit = levels.contains { $0.isHitLevel == true && abs($0.price - price) < abs(price) * 1e-9 + 1e-15 }
             let tagRect = CGRect(x: plot.maxX + 1, y: y - tagHeight / 2, width: tagWidth, height: tagHeight)
@@ -2001,7 +1983,9 @@ nonisolated func drawSignalAnalysis(_ context: inout GraphicsContext, geometry: 
             }
             context.fill(tag, with: .color(isHit ? tint : tint.opacity(serverStyle ? 0.1 : 0.14)))
             context.stroke(tag, with: .color(tint.opacity(0.6)), lineWidth: serverStyle ? 1 : 0.7)
-            context.draw(Text(layout.axisText(price)).font(ServerChartFonts.mono(serverStyle ? 9 : 6.0, bold: true))
+            let tagLabel = layout.axisText(price)
+            let size = min(tagHeight * 0.65, (tagWidth - 8) / (0.63 * CGFloat(max(1, tagLabel.count))))
+            context.draw(Text(tagLabel).font(ServerChartFonts.mono(serverStyle ? size : 6.0, bold: true))
                             .foregroundColor(isHit ? .white : purpleText),
                          at: CGPoint(x: serverStyle ? plot.maxX + 7 : tagRect.midX, y: y),
                          anchor: serverStyle ? .leading : .center)

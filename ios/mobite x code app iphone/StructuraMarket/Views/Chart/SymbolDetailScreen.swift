@@ -98,8 +98,13 @@ struct MarketSymbolDetailScreen: View {
                         .padding(.bottom, 10)
                         .contentShape(Rectangle())
                         .gesture(
-                            DragGesture(minimumDistance: 24)
+                            DragGesture(minimumDistance: 16)
                                 .onEnded { value in
+                                    if value.translation.height > 44,
+                                       value.translation.height > abs(value.translation.width) * 1.25 {
+                                        dismiss()
+                                        return
+                                    }
                                     guard abs(value.translation.width) > abs(value.translation.height) * 1.3,
                                           abs(value.translation.width) > 45 else { return }
                                     let delta = value.translation.width < 0 ? 1 : -1
@@ -241,7 +246,8 @@ struct MarketSymbolDetailScreen: View {
                         Image(systemName: "chevron.up")
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(MarketTheme.secondaryText)
-                            .frame(width: 28, height: 30)
+                            .frame(width: 36, height: 42)
+                            .contentShape(Rectangle())
                     }
                     .accessibilityLabel("نماد قبلی")
 
@@ -251,7 +257,8 @@ struct MarketSymbolDetailScreen: View {
                         Image(systemName: "chevron.down")
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(MarketTheme.secondaryText)
-                            .frame(width: 28, height: 30)
+                            .frame(width: 36, height: 42)
+                            .contentShape(Rectangle())
                     }
                     .accessibilityLabel("نماد بعدی")
                 }
@@ -372,17 +379,17 @@ private struct ChartSectionView: View {
 
     var body: some View {
         MarketCandleChartView(
-            candles: chart.candles,
+            candles: chart.loadedKey == MarketDataService.chartKey(symbol: symbol.id, range: range) ? chart.candles : [],
             symbol: symbol,
             isLoading: chart.isTransitioning || chart.isLoading,
             resetKey: "\(symbol.id)|\(range.rawValue)",
             initialVisibleBars: range.fetchLimit,
-            priceAxisOnLeading: true,
+            priceAxisOnLeading: false,
             onExpand: onExpand,
             onInteractionChange: onInteractionChange
         )
         .frame(height: 330)
-        // Keep LTR so candles flow left→right; overview places the price axis on the left like TradingView.
+        // Keep LTR so candles flow left→right; keep the price scale on the right in both chart sizes.
         .environment(\.layoutDirection, .leftToRight)
         .padding(.horizontal, 4)
         .overlay(alignment: .center) {
@@ -454,9 +461,11 @@ private struct PriceHeaderView: View {
                         .lineLimit(1)
                         .minimumScaleFactor(0.7)
                         .marketPriceFlash(token: cell.flashToken, direction: cell.lastTickDirection)
-                    Text(symbol.unit)
-                        .font(.marketText(14.5, weight: .semibold))
-                        .foregroundStyle(MarketTheme.secondaryText)
+                    if !symbol.isDominanceIndex {
+                        Text(symbol.unit)
+                            .font(.marketText(14.5, weight: .semibold))
+                            .foregroundStyle(MarketTheme.secondaryText)
+                    }
                 }
                 .environment(\.layoutDirection, .leftToRight)
 
@@ -528,7 +537,7 @@ struct MarketFullscreenChartScreen: View {
             .padding(.top, 8)
             Divider().overlay(MarketTheme.hairline)
             MarketCandleChartView(
-                candles: chart.candles,
+                candles: chart.loadedKey == MarketDataService.chartKey(symbol: symbol.id, range: range) ? chart.candles : [],
                 symbol: symbol,
                 isLoading: chart.isTransitioning || chart.isLoading,
                 initialVisibleBars: range.fetchLimit

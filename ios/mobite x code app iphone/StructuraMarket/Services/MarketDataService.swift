@@ -226,7 +226,7 @@ nonisolated final class RESTMarketDataProvider: MarketDataProvider {
         // Synthetic crypto indices (BTC.D, USDT.D, TOTAL/TOTAL2/TOTAL3): the backend's
         // `1d` endpoint intermittently computes from a partial/corrupt coin basket
         // (causing flat bars or bogus +1000% daily deltas). Prefer a 24h `15m` window
-        // that matches the live `5m` tick basket, and guard against >35% anomalies.
+        // that matches the live index tick basket, and guard against >35% anomalies.
         if Self.isSyntheticCryptoIndex(symbol) {
             if let intraday = try? await fetchCandles(symbol: symbol, interval: "15m", limit: 97),
                intraday.count >= 2,
@@ -382,7 +382,8 @@ nonisolated final class RESTMarketDataProvider: MarketDataProvider {
                         let results: [(String, Double)] = await withTaskGroup(of: (String, Double)?.self) { group in
                             for sym in chunk {
                                 group.addTask {
-                                    guard let candles = try? await provider.fetchCandles(symbol: sym, interval: "5m", limit: 1),
+                                    let interval = RESTMarketDataProvider.isSyntheticCryptoIndex(sym) ? "15m" : "5m"
+                                    guard let candles = try? await provider.fetchCandles(symbol: sym, interval: interval, limit: 1),
                                           let last = candles.last else { return nil }
                                     return (sym, last.close)
                                 }
@@ -1791,7 +1792,9 @@ final class MarketDataService: ObservableObject {
 
     func loadChart(symbol: String, range: MarketTimeRange, clearExisting: Bool = true) {
         let chartKey = Self.chartKey(symbol: symbol, range: range)
-        if chart.loadedKey == chartKey, !chart.candles.isEmpty { return }
+        if chart.loadedKey == chartKey, !chart.candles.isEmpty, !chart.isTransitioning,
+           chart.errorMessage == nil, let cached = candleCache[Self.cacheKey(symbol: symbol, range: range)],
+           Date().timeIntervalSince(cached.cachedAt) <= Self.staleness(for: range) { return }
 
         chartTask?.cancel()
         backgroundRefreshTask?.cancel()
@@ -1817,18 +1820,17 @@ final class MarketDataService: ObservableObject {
         }
 
         // Reuse fresh candles already downloaded by the Live Chart / Signals tab.
-        if !range.wantsFullHistory,
+        if clearExisting, !range.wantsFullHistory, !RESTMarketDataProvider.isSyntheticCryptoIndex(symbol),
            let shared = CandleFeed.cachedCandlesForMarket(symbol: symbol, interval: interval),
-           shared.candles.count >= 20 {
-            store(shared.candles, for: cacheKey)
-            chart.candles = shared.candles
+           shared.candles.count >= range.requestLimit,
+           Date().timeIntervalSince(shared.savedAt) <= Self.staleness(for: range) {
+            let window = Array(shared.candles.suffix(range.requestLimit))
+            store(window, for: cacheKey, savedAt: shared.savedAt)
+            chart.candles = window
             chart.loadedKey = chartKey
             chart.errorMessage = nil
             chart.isTransitioning = false
             chart.isLoading = false
-            if Date().timeIntervalSince(shared.savedAt) > Self.staleness(for: range) {
-                refreshInBackground(symbol: symbol, range: range, interval: interval, cacheKey: cacheKey, chartKey: chartKey, requestID: requestID)
-            }
             return
         }
 
@@ -1836,6 +1838,7 @@ final class MarketDataService: ObservableObject {
         chart.isLoading = clearExisting || chart.candles.isEmpty
         chart.errorMessage = nil
         if clearExisting {
+            chart.loadedKey = ""
             chart.candles = []
         }
 
@@ -1893,9 +1896,9 @@ final class MarketDataService: ObservableObject {
         }
     }
 
-    private func store(_ candles: [MarketCandle], for key: String) {
+    private func store(_ candles: [MarketCandle], for key: String, savedAt: Date = Date()) {
         let trimmed = candles.count > maxCacheCount ? Array(candles.suffix(maxCacheCount)) : candles
-        candleCache[key] = CachedSeries(candles: trimmed, cachedAt: Date())
+        candleCache[key] = CachedSeries(candles: trimmed, cachedAt: savedAt)
         cacheOrder.removeAll { $0 == key }
         cacheOrder.append(key)
         while cacheOrder.count > maxCacheEntries {

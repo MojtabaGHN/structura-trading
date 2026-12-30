@@ -14,6 +14,7 @@ struct MarketWatchlistTab: View {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var watchlistVM = WatchlistViewModel()
     @State private var selectedSymbol: MarketSymbol?
+    @State private var switcherSymbols: [MarketSymbol] = []
     @State private var showSettings = false
     /// Only updated when the set of symbols with live signals actually changes,
     /// so periodic signal polling does not re-render the whole watchlist.
@@ -35,7 +36,12 @@ struct MarketWatchlistTab: View {
                 vm: watchlistVM,
                 signalSymbols: signalSymbols,
                 isActive: isActive,
-                onOpenSymbol: { symbol in selectedSymbol = symbol },
+                onOpenSymbol: { symbol in
+                    // Freeze the visible order while browsing, even when a signal arrives.
+                    let visible = watchlistVM.sections(signalSymbols: signalSymbols).flatMap(\.items)
+                    switcherSymbols = visible.contains(where: { $0.id == symbol.id }) ? visible : [symbol] + visible
+                    selectedSymbol = symbol
+                },
                 onOpenSettings: { showSettings = true }
             )
             .toolbar(.hidden, for: .navigationBar)
@@ -47,8 +53,12 @@ struct MarketWatchlistTab: View {
                 MarketSymbolDetailScreen(
                     symbol: symbol,
                     service: watchlistVM.service,
-                    switcherSymbols: watchlistVM.symbols,
-                    onSwitchSymbol: { next in selectedSymbol = next },
+                    switcherSymbols: switcherSymbols,
+                    onSwitchSymbol: { next in
+                        var transaction = Transaction()
+                        transaction.disablesAnimations = true
+                        withTransaction(transaction) { selectedSymbol = next }
+                    },
                     onOpenFullscreenChart: nil,
                     onTrade: { target in
                         vm.openChart(symbol: target.id, timeframe: vm.preferredChartTimeframe(for: target.id))

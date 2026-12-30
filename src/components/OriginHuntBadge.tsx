@@ -32,7 +32,7 @@ export function OriginHuntBadge({ hit }: { hit: WitnessInput }) {
           title={`تعداد گواه‌های هم‌سو: ${summary.alignedCount} از ${summary.totalCount}`}
           className={`inline-flex items-center px-1.5 py-0.5 rounded-full border font-mono text-[9px] font-bold tabular-nums ${scoreTone}`}
         >
-          تأییدیه {summary.alignedCount}/{summary.totalCount}
+          هم‌سویی {summary.alignedCount}/{summary.totalCount} · {Math.round(100 * summary.alignedCount / summary.totalCount)}%
         </span>
       )}
 

@@ -207,6 +207,9 @@ nonisolated struct MarketSymbol: Codable, Hashable, Identifiable, Sendable {
                 assetClass = .metals; unit = upper.contains("IRR") ? "IRR" : "USD"
             } else if upper.hasSuffix(".D") || ["TOTAL", "TOTAL1", "TOTAL2", "TOTAL3", "OTHERS"].contains(upper) {
                 assetClass = .index; unit = upper.hasSuffix(".D") ? "%" : "USD"
+            } else if entry.category == .rial {
+                assetClass = .crypto
+                unit = entry.id.hasSuffix("TMN") ? "تومان" : "ریال"
             } else if entry.category == .forex {
                 assetClass = .forex; unit = upper.hasSuffix("USD") ? "USD" : ""
             } else {
@@ -222,7 +225,7 @@ nonisolated struct MarketSymbol: Codable, Hashable, Identifiable, Sendable {
                 faName: entry.faName,
                 assetClass: assetClass,
                 unit: unit,
-                exchange: assetClass.exchangeLabel
+                exchange: entry.category == .rial ? "بازار ایران" : assetClass.exchangeLabel
             )
         }
         let assetClass: MarketAssetClass
@@ -400,7 +403,7 @@ nonisolated enum MarketFormat {
         if a >= 1 { return threeDecimalGrouped.format(value) }
         if a >= 0.01 { return String(format: "%.4f", value) }
         if a >= 0.0001 { return String(format: "%.5f", value) }
-        return String(format: "%.7f", value)
+        return a > 0 && a < 0.000001 ? String(format: "%.4g", value) : String(format: "%.7f", value)
     }
 
     /// Compact volume label (e.g. 1.2B, 45.3M, 12.4K).

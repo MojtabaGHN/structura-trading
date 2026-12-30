@@ -1,5 +1,12 @@
 # Structura iOS App — Project & Chat Handoff
 
+## بیلد آزمایشی آیفون ۱٫۳ (۲۹) · ۳۱ دسامبر ۲۰۲۶
+
+- [گزارش تغییرها و چک‌لیست](docs/RELEASE-1.3-29.md) و [سه نمونهٔ تعاملی](docs/signal-views-fa.html) را ببینید. پایهٔ تغییرات `3a84094` است. قبل از ادامه، شمارهٔ بیلد و وضعیت گیت روی سیستم شرکت بررسی شود.
+- سرور در زمان بررسی به درخواست ساختار ۱۵ دقیقهٔ THETABTC، BONKBTC و FLOKIBTC روی `/api/v1/chart/structure` پاسخ ۴۰۴ داد، با اینکه خوراک سیگنال‌ها و سلامت سرور در دسترس بودند. نسخهٔ سرور منتشرشده را با سورس و خروجی Studio تطبیق دهید. در آیفون خطای یک نماد دیگر تمام نمادها را مسدود نمی‌کند. کلید «فیبوی محلی» روی نمودار بدون سیگنال با موج قابل محاسبه فعال می‌شود و به‌تنهایی نشانهٔ ورود نیست.
+- نسخهٔ آزمایشی را روی گوشی با بازه‌های زمانی مختلف، جابه‌جایی افقی و تغییر سریع نماد بررسی کنید. هیچ انتشار سرور یا بازیابی دیتابیس در این مرحله انجام نشد.
+
+
 ## تحویل شرکت، ۳۱ دسامبر ۲۰۲۶
 
 روی سیستم شرکت شاخهٔ `main` از مخزن [structura-trading](https://github.com/MojtabaGHN/structura-trading) را با `git pull --ff-only origin main` به‌روز کنید. اگر تغییر محلی دارید ابتدا `git status` را بررسی کنید.
@@ -61,3 +68,9 @@
    (یا اگر قبلاً کلون شده: `git pull`)
 2. پس از تنظیم حساب محلی، فایل `Xcoodok.xcworkspace` را در Xcode باز کرده و `Cmd + R` بزنید.
 3. در چت جدید دستیار Xcode بنویسید: **«فایل HANDOFF.md را بخوان و از همین‌جا ادامه بده»**.
+
+### 2026-12-31 — iOS 1.3 (29)
+- Signal badges show aligned witnesses / total and rounded percentage on iOS and web. This is evidence alignment, not a calibrated win probability.
+- npm run lint, npm run build, 3 chart framing tests, 34 iOS ForwardServer tests and Xcode BuildProject passed.
+- Run node scripts/check-structura-health.mjs and node scripts/check-chart-structure.mjs separately. Public health passed while the chart endpoint returned HTTP 404. Studio export lacked the server handler and geometry builder. Check the published URL again after Studio deployment.
+- .github/workflows/operations.yml schedules checks every 10 minutes and a verified Git source bundle daily (14 days). Check Actions runs and notification settings. This does not back up databases, runtime journals or credentials.
