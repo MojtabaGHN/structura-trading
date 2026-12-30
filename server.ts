@@ -2898,6 +2898,13 @@ async function fetchIranStockDailyCandles(
 
 // Dynamic symbols & timeframes catalog for web & iOS clients (includes exact price unit & timeframe IDs)
 app.get(['/api/symbols', '/api/v1/symbols'], (req, res) => {
+  if (req.query.scope === 'regional') {
+    const symbols = SYMBOL_CATALOG
+      .filter(s => s.provider === 'iran_crypto' || s.provider === 'iran_fx')
+      .map(({ id, ticker, name, faName, provider, unit }) => ({ id, ticker, name, faName, provider, unit }));
+    res.json({ ok: true, symbols });
+    return;
+  }
   const categoryFilter = String(req.query.category ?? '').trim();
   const queryFilter = String(req.query.q ?? '').trim().toLowerCase();
 

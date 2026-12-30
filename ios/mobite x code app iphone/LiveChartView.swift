@@ -4637,7 +4637,20 @@ nonisolated enum ChartMarketCategory: String, CaseIterable, Identifiable, Hashab
 
 nonisolated struct ChartSymbolEntry: Identifiable, Hashable {
     let id: String
-    let ticker: String
+    private let originalTicker: String
+    var ticker: String {
+        if id.hasSuffix("TMN") || id.hasSuffix("IRR") {
+            return String(id.dropLast(3)) + "IR"
+        }
+        return originalTicker
+    }
+    init(id: String, ticker: String, name: String, faName: String, category: ChartMarketCategory) {
+        self.id = id
+        originalTicker = ticker
+        self.name = name
+        self.faName = faName
+        self.category = category
+    }
     let name: String
     let faName: String
     let category: ChartMarketCategory
@@ -4650,7 +4663,8 @@ nonisolated struct ChartSymbolEntry: Identifiable, Hashable {
         let normalizedQuery = trimmed.replacingOccurrences(of: "/", with: "").replacingOccurrences(of: " ", with: "")
         let normalizedID = id.replacingOccurrences(of: "/", with: "").replacingOccurrences(of: " ", with: "")
         return id.localizedCaseInsensitiveContains(trimmed)
-            || ticker.localizedCaseInsensitiveContains(trimmed)
+            || ticker.localizedCaseInsensitiveContains(normalizedQuery)
+            || originalTicker.localizedCaseInsensitiveContains(trimmed)
             || normalizedID.localizedCaseInsensitiveContains(normalizedQuery)
             || name.localizedCaseInsensitiveContains(trimmed)
             || faName.localizedCaseInsensitiveContains(trimmed)
@@ -4877,7 +4891,9 @@ nonisolated enum ChartSymbolCatalog {
         let key = symbol.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "/", with: "")
             .uppercased()
-        return byID[key]
+        if let entry = byID[key] { return entry }
+        guard key.hasSuffix("IR") else { return nil }
+        return byID[key + "R"] ?? byID[String(key.dropLast(2)) + "TMN"]
     }
 
     static func displayTicker(for symbol: String) -> String {
@@ -6174,15 +6190,25 @@ private struct ChartSymbolPickerSheet: View {
         let symbols: [Item]
     }
 
+    private static var regionalCache: (base: String, date: Date, entries: [ChartSymbolEntry])?
+
     private func refreshRegionalSymbols() async {
-        guard let url = URL(string: vm.cleanedBaseURL + "/api/v1/symbols"),
+        let base = vm.cleanedBaseURL
+        if let cached = Self.regionalCache, cached.base == base,
+           Date().timeIntervalSince(cached.date) < 300 {
+            regional = cached.entries
+            return
+        }
+        guard let url = URL(string: base + "/api/v1/symbols?scope=regional"),
               let (data, _) = try? await AppNetwork.session.data(from: url),
               let list = try? JSONDecoder().decode(Catalog.self, from: data) else { return }
         let entries = list.symbols.filter { ["iran_crypto", "iran_fx"].contains($0.provider) }.map {
             ChartSymbolEntry(id: $0.id, ticker: $0.ticker, name: $0.name,
                 faName: $0.faName.replacingOccurrences(of: "ریال نوبیتکس", with: "ریال محاسباتی"), category: .rial)
         }
-        if !entries.isEmpty { regional = entries }
+        guard !Task.isCancelled, !entries.isEmpty, base == vm.cleanedBaseURL else { return }
+        Self.regionalCache = (base, Date(), entries)
+        regional = entries
     }
 
     private var groupedSections: [(title: String, entries: [ChartSymbolEntry])] {

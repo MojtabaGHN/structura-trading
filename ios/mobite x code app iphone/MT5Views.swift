@@ -40,7 +40,6 @@ struct MT5SettingsView: View {
         }
         .navigationTitle("متاتریدر ۵")
         .environment(\.layoutDirection, .rightToLeft)
-        .task(id: store.paired) { await store.watch() }
     }
 }
 
@@ -131,7 +130,6 @@ struct MT5Journal: View {
         }
         .navigationTitle("ژورنال دموی متاتریدر")
         .environment(\.layoutDirection, .rightToLeft)
-        .task { await store.watch() }
         .refreshable { await store.refresh() }
     }
 }
@@ -204,7 +202,6 @@ private struct MT5TradeCard: View {
             }.frame(maxWidth: .infinity, alignment: .leading)
         }
         .environment(\.layoutDirection, .rightToLeft)
-        .task { if !orderID.hasPrefix("manual:") { await store.watch() } }
         .alert(item: $confirm) { plan in
             let side = plan.buy ? "خرید" : "فروش"
             let details = "\(side) \(plan.symbol) • \(mtNumber(plan.lots, digits: 5)) لات\nریسک هدف \(mtNumber(plan.risk)) دلار\nحد ضرر \(mtNumber(plan.sl)) • حد سود \(mtNumber(plan.tp))\nحجم نهایی با قیمت بروکر بررسی می‌شود. کارمزد و لغزش ممکن است زیان را بیشتر کنند."
@@ -287,7 +284,6 @@ struct ManualDemoSheet: View {
         }
         .interactiveDismissDisabled(store.sending)
         .environment(\.layoutDirection, .rightToLeft)
-        .task { await store.watch() }
     }
 }
 

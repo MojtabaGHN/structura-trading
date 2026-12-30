@@ -160,7 +160,7 @@ export const SYMBOL_CATALOG: SymbolDefinition[] = [
   },
   {
     id: 'GOLD18IRR',
-    ticker: 'GOLD18/IRR',
+    ticker: 'GOLD18IR',
     name: 'Iran 18K Gold Gram (Rial)',
     faName: 'گرم طلای ۱۸ عیار (ریال)',
     category: 'forex',
@@ -173,7 +173,7 @@ export const SYMBOL_CATALOG: SymbolDefinition[] = [
   },
   {
     id: 'USDTTMN',
-    ticker: 'USDT/TMN',
+    ticker: 'USDTIR',
     name: 'Tether / Iranian Toman',
     faName: 'تتر / تومان',
     category: 'forex',
@@ -186,7 +186,7 @@ export const SYMBOL_CATALOG: SymbolDefinition[] = [
   },
   {
     id: 'USDTMN',
-    ticker: 'USD/TMN',
+    ticker: 'USDIR',
     name: 'US Dollar / Iranian Toman',
     faName: 'دلار آزاد / تومان',
     category: 'forex',
@@ -598,7 +598,7 @@ const NOBITEX_RIAL_SPECS: Array<{
 
 const NOBITEX_RIAL_PAIRS: SymbolDefinition[] = NOBITEX_RIAL_SPECS.map((spec) => ({
   id: `${spec.base}IRR`,
-  ticker: `${spec.base}/IRR`,
+  ticker: `${spec.base}IR`,
   name: `${spec.name} / Rial`,
   faName: `${spec.faName} (ریال نوبیتکس)`,
   category: 'crypto_irr' as const,
@@ -778,6 +778,12 @@ export function normalizeSymbolId(raw: string): string {
   if (SYMBOL_MAP[upperStripped]) return upperStripped;
   const compactUpper = upperStripped.replace(/[/\-\s_]/g, '');
   if (SYMBOL_MAP[compactUpper]) return compactUpper;
+  if (compactUpper.endsWith('IR')) {
+    const alias = compactUpper + 'R';
+    if (SYMBOL_MAP[alias]) return alias;
+    const toman = compactUpper.slice(0, -2) + 'TMN';
+    if (SYMBOL_MAP[toman]) return toman;
+  }
   if (compactUpper === 'USDTIRT' || compactUpper === 'USDTIRR' || compactUpper === 'TETHER') {
     return 'USDTTMN';
   }
