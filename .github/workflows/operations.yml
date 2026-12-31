@@ -1,0 +1,39 @@
+name: Structura monitoring and source backup
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '*/10 * * * *'
+    - cron: '17 2 * * *'
+permissions:
+  contents: read
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: node scripts/check-structura-health.mjs || (sleep 20 && node scripts/check-structura-health.mjs)
+      - name: Verify chart structure response
+        run: node scripts/check-chart-structure.mjs
+  backup:
+    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '17 2 * * *'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - run: |
+          git bundle create source.bundle --all
+          git bundle verify source.bundle
+          shasum -a 256 source.bundle > source.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: structura-source-${{ github.run_id }}
+          path: |
+            source.bundle
+            source.sha256
+          retention-days: 14
+          compression-level: 0
