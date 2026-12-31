@@ -1,5 +1,26 @@
 # Structura iOS App — Project & Chat Handoff
 
+## تحویل ۳۱ دسامبر ۲۰۲۶، راه‌اندازی نوبیتکس واقعی + آماده‌سازی Vittaverse دمو
+
+- **بیلد و امضا:** گواهی معتبر `Apple Development: mojtabaniazi3040@gmail.com (QQNKAY42PY)` (`D2261D31...`، معتبر تا ۳۱ دسامبر ۲۰۲۷) فعال است. آخرین `BuildProject` روی `iPhone 13 Pro Max` واقعی با **۰ خطا** و **۰ ایراد Navigator** موفق شد (`15.107s`).
+- **حذف کامل Hyperliquid:** پنج فایل `Hyperliquid*.swift` از `ios/` حذف شدند.
+- **نوبیتکس (معاملات تعهدی واقعی USDT):**
+  - فایل جدید `ios/mobite x code app iphone/NobitexService.swift` + به‌روزرسانی `MT5Views.swift` و `MyApp.swift`:
+    - ارسال سفارش واقعی `/margin/orders/add` همراه `exitOrders` (`TP`، `SL`، `SL Limit`) و تأیید دومرحله‌ای.
+    - **تارگت (`TP`) و استاپ‌لاس (`SL`) الزامی:** در فرم دستی (`NobitexManualOrderSheet`) در شروع و با تغییر جهت خالی می‌مانند تا کاربر حتماً مقدار وارد کند یا یکی از دکمه‌های سریع (`SL 0.5%/TP 1.5%`, `1%/2%`, `2%/4%`) را بزند؛ `SL Limit` اختیاری است (پیش‌فرض خودکار `±0.2%`). سود/ضرر تخمینی و `R:R` نمایش داده می‌شود. در `NobitexSignalTradeCard` هم `TP`/`SL` قابل ویرایش و الزامی هستند.
+    - **ذخیره امن `Secret Key` در iOS Keychain** (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`، بدون بکاپ iCloud). با رفتن برنامه به پس‌زمینه پاک نمی‌شود؛ فقط با «قطع اتصال و حذف کلید» پاک می‌شود. در خطای موقت IP/VPN کلید نگهداری می‌شود و دکمه «اتصال مجدد با کلید ذخیره‌شده» نمایش داده می‌شود.
+    - **خواندن مقاوم موجودی:** `POST /users/wallets/list` (`type: "margin"`) با fallback به `GET /v2/wallets?currencies=usdt&type=margin` + نمایش موجودی کل/آزاد/درگیر `USDT`، سایر ارزهای تعهدی غیرصفر، موجودی اسپات `USDT` و خطاهای جداگانه `walletError`/`positionsError`.
+  - اتصال واقعی روی `iPhone 13 Pro Max` قبلاً تأیید شده (`0.0070159982 USDT`) و کاربر **۵۰ تتر** به کیف‌پول تعهدی منتقل کرده است.
+- **MetaTrader 5 (دمو Vittaverse / WM Markets):**
+  - `mt5/StructuraDemo.mq5` و `mt5/StructuraScan.mq5` (v2.00)، `mt5/bridge.mjs`، `configure.py`، `install.py` و اپ iOS برای چندنمادی (کریپتو، طلا/نقره، فارکس) و چندبروکری آماده و با `0 errors, 0 warnings` کامپایل شده‌اند. بریج `com.structura.mt5demo` روی مک در حال اجراست (فعلاً قفل‌شده روی دمو `20222144` با مجوز خودکار برای `wmmarkets-demo` یا `vittaverse`+`demo`).
+  - تست‌های `node --test mt5/bridge.test.mjs nobitex-margin.test.mjs`: **13/13 pass**.
+- **اصلاحات چارت:** باگ کندل‌های صفر-open/low در `XAU/USD` و `XAG/USD` و ایرادهای ثبت‌شده در ضبط صفحه (`BTC.D 1D`، `SymbolDetailScreen`، حاشیه‌های محور، حذف `MKR`، بنر OTE در `BONK/BTC` و `THETA/BTC`، `SignalDetailSheet`، خط روند `UNI/BTC 1D`، برخورد برچسب‌های `CH M`/`BOS`) اصلاح شدند. طبق درخواست کاربر کار بهینه‌سازی زوم متوقف است.
+- **گام‌های بعدی:**
+  1. اجرای آخرین بیلد (`Cmd+R`) روی `iPhone 13 Pro Max`، بررسی ذخیره‌سازی Keychain و موجودی `50 USDT` (آزاد/کل/اسپات).
+  2. ثبت یک سفارش تست **۱۰ تتر / اهرم ۱×** روی `BTCUSDT` با `TP`/`SL` مشخص و بررسی آن در سایت/اپ نوبیتکس (`exitOrders`).
+  3. ساخت حساب دمو **Vittaverse** و ارسال Login + نام دقیق Server برای تنظیم `STRUCTURA_LOGIN`/`STRUCTURA_SERVER`، کامپایل مجدد `StructuraDemo.ex5` و اجرای `StructuraScan` برای تحلیل CSV نمادها و اسپردها.
+  4. پاسخ‌ها کوتاه و به فارسی باشند؛ هیچ‌گاه کلید خصوصی یا رمز بروکر درخواست/ذخیره نشود.
+
 ## تحویل ۳۱ دسامبر ۲۰۲۶، پس از تست آیفون و ادغام استودیو
 
 - نسخهٔ آیفون ۱٫۳ بیلد ۲۹ روی iPhone 13 Pro Max اجرا شد. تغییرات کسری تعداد کندل هنگام زوم حذف شد. در تست شبیه‌سازی ۱۰۰ کندلی ۱۰۶ تغییر به‌جای ۲۴۰ ثبت شد. در ضبط واقعی نهایی ۵۵ ثانیه‌ای، میانگین CPU برابر ۳٫۷٪، اوج حافظه ۸۰٫۳ MiB و یک مکث ۳۳٫۳۴ میلی‌ثانیه‌ای ثبت شد. بهبود سرعت واقعی اثبات نشد. طبق درخواست کاربر فعلاً زوم را ادامه ندهید.

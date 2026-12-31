@@ -24,6 +24,7 @@ test('authenticated encryption rejects modified data',()=>{
 test('account, risk, spread and position checks',t=>{
     const {s}=setup(t)
     assert.throws(()=>s.poll({...snapshot,server:'WMMarkets-Real1'}))
+    assert.throws(()=>s.poll({...snapshot,server:'Vittaverse-Live'}))
     assert.throws(()=>s.poll({...snapshot,login:1}))
     assert.throws(()=>s.phone(order),/offline/)
     s.poll(snapshot)
@@ -33,6 +34,17 @@ test('account, risk, spread and position checks',t=>{
     assert.throws(()=>s.phone(order),/price/)
     s.poll({...snapshot,positions:[{symbol:'BTCUSD'}]})
     assert.throws(()=>s.phone(order),/busy/)
+})
+test('vittaverse demo server and multi-symbol quotes work dynamically',t=>{
+    const {s}=setup(t)
+    const vittaSnapshot={...snapshot,server:'vittaverse-demo',
+        quotes:[{symbol:'SOLUSD',bid:60.0,ask:60.05},{symbol:'XAUUSD',bid:3580.0,ask:3581.0}]}
+    s.poll(vittaSnapshot)
+    const solOrder={kind:'order',signal:'sol-1',requestID:'uuid-sol',symbol:'SOLUSD',buy:true,priceCap:60.08,sl:59.2,tp:61.5,risk:5}
+    assert.throws(()=>s.phone({...solOrder,requestID:'uuid-2',signal:'doge-1',symbol:'DOGEUSD'}),/price/)
+    const res=s.phone(solOrder)
+    assert.equal(res.records[0].symbol,'SOLUSD')
+    assert.equal(s.poll(vittaSnapshot),res.records[0].id+'|SOLUSD|B|59.2|61.5|5|60.08|112')
 })
 test('single dispatch, restart recovery, partial close and final net PnL',t=>{
     const {s,create}=setup(t)

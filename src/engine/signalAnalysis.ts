@@ -853,23 +853,8 @@ export function detectPullbackTrendlineBreak(params: {
     waveSpanPrice * 0.015
   );
 
-  // Pullback candidate anchors start near wave extreme (extremeIndex..+2 if flat double top) or early pullback pivot
-  const pullbackLen = latestIdx - extremeIndex;
+  // Anchor strictly at the impulse extreme (extremeIndex), never shifting forward to a later pullback bounce
   const startCandidates: number[] = [extremeIndex];
-  const earlyLimit = Math.min(latestIdx - 4, extremeIndex + Math.max(2, Math.floor(pullbackLen * 0.35)));
-  for (let i = extremeIndex + 1; i <= earlyLimit; i++) {
-    if (isBull) {
-      if (candles[i].high >= candles[i - 1].high && candles[i].high >= candles[i + 1].high &&
-          candles[i].high <= candles[extremeIndex].high + localAtr * 0.25) {
-        startCandidates.push(i);
-      }
-    } else {
-      if (candles[i].low <= candles[i - 1].low && candles[i].low <= candles[i + 1].low &&
-          candles[i].low >= candles[extremeIndex].low - localAtr * 0.25) {
-        startCandidates.push(i);
-      }
-    }
-  }
 
   let best: { score: number; result: AnalysisTrendlineBreak } | null = null;
   const closeTol = localAtr * 0.16;

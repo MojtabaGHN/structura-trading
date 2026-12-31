@@ -12,13 +12,19 @@ home = Path.home()
 folder = home / "Library/Application Support/StructuraDemo"
 terminal = home / "Library/Application Support/net.metaquotes.wine.metatrader5/drive_c/Program Files/MetaTrader 5/MQL5"
 assert (terminal / "Experts/StructuraDemo.ex5").is_file(), "Compile StructuraDemo first"
-login = (Path(__file__).resolve().parent.parent / "ios/mobite x code app iphone/StructuraDemoAccount.txt").read_text().strip()
+lines = (Path(__file__).resolve().parent.parent / "ios/mobite x code app iphone/StructuraDemoAccount.txt").read_text().splitlines()
+login = lines[0].strip() if lines else ""
+server = lines[1].strip().lower() if len(lines) > 1 else ""
 assert login.isascii() and login.isdigit() and 0 < int(login) < 2**53
 node = shutil.which("node")
 assert node, "Node is required"
 folder.mkdir(mode=0o700, exist_ok=True)
 folder.chmod(0o700)
 (folder / "login").write_text(login)
+if server:
+    (folder / "server").write_text(server)
+elif (folder / "server").exists():
+    (folder / "server").unlink()
 for name in ("key", "ea"):
     if not (folder / name).exists():
         (folder / name).write_text(base64.b64encode(secrets.token_bytes(32)).decode())

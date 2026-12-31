@@ -74,7 +74,7 @@ struct MarketCandleChartView: View {
     }
 
     private let axisWidth: CGFloat = 68
-    private let timeAxisHeight: CGFloat = 32
+    private let timeAxisHeight: CGFloat = 44
     private let rightCandleMargin: CGFloat = 48
 
     // Cached language-neutral DateFormatters so Canvas never allocates formatters per frame.
@@ -266,7 +266,8 @@ struct MarketCandleChartView: View {
             let plotX: CGFloat = priceAxisOnLeading ? axisWidth : 0
             let plotRect = CGRect(x: plotX, y: 0, width: max(size.width - axisWidth, 10), height: max(size.height - timeAxisHeight, 10))
             let inset: CGFloat = priceAxisOnLeading ? 14 : 0
-            let candlePlotRect = CGRect(x: plotRect.minX + inset, y: plotRect.minY, width: max(plotRect.width - rightCandleMargin - inset, 10), height: plotRect.height)
+            let effectiveRightMargin: CGFloat = onExpand != nil ? 66 : rightCandleMargin
+            let candlePlotRect = CGRect(x: plotRect.minX + inset, y: plotRect.minY, width: max(plotRect.width - effectiveRightMargin - inset, 10), height: plotRect.height)
 
             ZStack(alignment: .topLeading) {
                 Canvas { context, _ in
@@ -365,6 +366,33 @@ struct MarketCandleChartView: View {
             let c = candles[i]
             if c.low < hMin { hMin = c.low }
             if c.high > hMax { hMax = c.high }
+        }
+        if symbol.isDominanceIndex && shown >= 8 && hMin > 0 && (hMax - hMin) / max(hMin, 1e-6) > 0.12 {
+            var closes: [Double] = []
+            closes.reserveCapacity(shown)
+            for i in startIdx..<endIdx where candles[i].close.isFinite && candles[i].close > 0 {
+                closes.append(candles[i].close)
+            }
+            if closes.count >= 8 {
+                closes.sort()
+                let median = closes[closes.count / 2]
+                var cleanMin = Double.infinity
+                var cleanMax = -Double.infinity
+                var outlierCount = 0
+                for i in startIdx..<endIdx {
+                    let c = candles[i]
+                    if abs(c.close - median) / median > 0.12 || abs(c.high - median) / median > 0.18 || abs(c.low - median) / median > 0.18 {
+                        outlierCount += 1
+                    } else {
+                        if c.low < cleanMin { cleanMin = c.low }
+                        if c.high > cleanMax { cleanMax = c.high }
+                    }
+                }
+                if outlierCount > 0 && outlierCount <= max(2, shown / 10) && cleanMax > cleanMin {
+                    hMin = cleanMin
+                    hMax = cleanMax
+                }
+            }
         }
         let axis = PriceAxisScale.make(
             minLow: hMin,

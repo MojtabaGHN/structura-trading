@@ -3676,7 +3676,7 @@ private struct SignalDetailHeroHeaderCard: View {
     private var accent: Color { signal.isBuy ? SignalPalette.green : SignalPalette.red }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 3) {
             SignalHeroPrimaryRow(signal: signal, decision: decision)
             SignalHeroStrategyRow(signal: signal)
             Button {
@@ -3693,7 +3693,8 @@ private struct SignalDetailHeroHeaderCard: View {
             .buttonStyle(.plain)
             .accessibilityHint("نمایش یا جمع کردن جزئیات هانت")
         }
-        .padding(8)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
         .onChange(of: signal.id) { expanded = false }
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
@@ -3774,7 +3775,7 @@ private struct SignalDetailActionButtonsRow: View {
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
                         .padding(.horizontal, 11)
-                        .padding(.vertical, 8)
+                        .padding(.vertical, 6)
                         .background(
                             showChartComparison ? SignalPalette.redBg : SignalPalette.blueBg,
                             in: RoundedRectangle(cornerRadius: 10)
@@ -3796,7 +3797,7 @@ private struct SignalDetailActionButtonsRow: View {
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
                         .padding(.horizontal, 11)
-                        .padding(.vertical, 8)
+                        .padding(.vertical, 6)
                         .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
                         .foregroundStyle(.primary)
                 }
@@ -3808,7 +3809,7 @@ private struct SignalDetailActionButtonsRow: View {
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
                         .padding(.horizontal, 11)
-                        .padding(.vertical, 8)
+                        .padding(.vertical, 6)
                         .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
                         .foregroundStyle(.primary)
                 }
@@ -3834,7 +3835,7 @@ private struct SignalDetailActionButtonsRow: View {
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
                         .padding(.horizontal, 11)
-                        .padding(.vertical, 8)
+                        .padding(.vertical, 6)
                         .background(SignalPalette.greenBg, in: RoundedRectangle(cornerRadius: 10))
                         .overlay(RoundedRectangle(cornerRadius: 10).stroke(SignalPalette.greenBorder, lineWidth: 0.7))
                         .foregroundStyle(SignalPalette.green)
@@ -3886,7 +3887,7 @@ struct SignalDetailSheet: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 7) {
                     // Hero Header Card
                     SignalDetailHeroHeaderCard(
                         signal: signal,
@@ -3940,7 +3941,7 @@ struct SignalDetailSheet: View {
                         levels: levels,
                         trade: registeredTrade,
                         witness: $pairedAnalysis,
-                        chartHeight: showChartComparison ? (prioritizePair ? 275 : 340) : 340,
+                        chartHeight: showChartComparison ? (prioritizePair ? 260 : 305) : 305,
                         isComparing: showChartComparison,
                         onChartInteractionChange: { active in
                             if isChartInteracting != active { isChartInteracting = active }
@@ -4010,7 +4011,7 @@ struct SignalDetailSheet: View {
                             signals: vm.signals,
                             decisionForSignal: { vm.effectiveDecision(for: $0) },
                             compact: true,
-                            chartHeight: prioritizePair ? 340 : 275,
+                            chartHeight: prioritizePair ? 305 : 260,
                             onOpenLiveSignal: onSelectSignal
                         )
                         if prioritizePair {
@@ -4052,8 +4053,8 @@ struct SignalDetailSheet: View {
                     }
                 }
                 .padding(.horizontal, 12)
-                .padding(.top, 6)
-                .padding(.bottom, 12)
+                .padding(.top, 4)
+                .padding(.bottom, 10)
             }
             .scrollDisabled(isChartInteracting)
             .safeAreaInset(edge: .bottom) {
@@ -4615,13 +4616,13 @@ private struct SignalPositionChart: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 4) {
             if let levels, !isComparing {
                 TradePositionLevelsView(levels: levels, reference: signal.priceFormatted, compact: true, onReset: onResetLevels)
             }
             LiveChartPanel(
                 baseURL: baseURL, symbol: signal.symbol, interval: signal.timeframe,
-                overlay: fallbackOverlay, fixedHeight: chartHeight ?? 340, analysis: analysis,
+                overlay: fallbackOverlay, fixedHeight: chartHeight ?? 305, analysis: analysis,
                 signal: signal, tradeLevels: levels, registeredTrade: trade,
                 allowLocalStructureFallback: allowLocalStructureFallback,
                 comparisonVisibleBars: nil,
@@ -5307,7 +5308,6 @@ struct StrategySettingsView: View {
 struct SettingsSheet: View {
     @ObservedObject var vm: SignalsViewModel
     @ObservedObject private var wsConnection = MarketDataService.shared.connection
-    private let hyperliquidStore = HyperliquidExecutionStore.shared
     @AppStorage("forward_cloud_credential_revision") private var journalCredentialRevision = 0
     @State private var forwardToken = ""
     @State private var forwardSettingsError: String?
@@ -5351,35 +5351,12 @@ struct SettingsSheet: View {
                     NavigationLink {
                         MT5SettingsView()
                     } label: {
-                        Label("بروکر • متاتریدر ۵ (دمو)", systemImage: "desktopcomputer")
+                        Label("بروکر MT5 • دمو (Vittaverse / WM)", systemImage: "desktopcomputer")
                     }
                     NavigationLink {
                         NobitexPanel()
                     } label: {
-                        Label("نوبیتکس • تعهدی (فقط مشاهده)", systemImage: "chart.bar.xaxis")
-                    }
-                    NavigationLink {
-                        HyperliquidSettingsView()
-                    } label: {
-                        LabeledContent {
-                            let label: String = {
-                                if !hyperliquidStore.hasConfiguredKeys { return "تنظیم نشده" }
-                                if let ok = hyperliquidStore.isConnected {
-                                    return ok ? "متصل" : "خطای اتصال"
-                                }
-                                return "آماده تست"
-                            }()
-                            let color: Color = {
-                                if !hyperliquidStore.hasConfiguredKeys { return .secondary }
-                                if let ok = hyperliquidStore.isConnected { return ok ? .green : .red }
-                                return .orange
-                            }()
-                            Text(label)
-                                .font(.caption.bold())
-                                .foregroundStyle(color)
-                        } label: {
-                            Label("اتصال Hyperliquid (فیوچرز و تست API)", systemImage: "bolt.shield.fill")
-                        }
+                        Label("نوبیتکس • معاملات تعهدی", systemImage: "chart.bar.xaxis")
                     }
                 }
                 Section("ظاهر برنامه") {

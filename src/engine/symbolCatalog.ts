@@ -520,7 +520,6 @@ export const SYMBOL_CATALOG: SymbolDefinition[] = [
   { id: 'WIFUSDT', ticker: 'WIF/USDT', name: 'dogwifhat', faName: 'ویف', category: 'crypto', exchange: 'Binance', quote: 'USDT', provider: 'binance', precision: 4, minMove: 0.0001 },
   { id: 'LDOUSDT', ticker: 'LDO/USDT', name: 'Lido DAO', faName: 'لیدو دائو', category: 'crypto', exchange: 'Binance', quote: 'USDT', provider: 'binance', precision: 4, minMove: 0.0001 },
   { id: 'PENDLEUSDT', ticker: 'PENDLE/USDT', name: 'Pendle', faName: 'پندل', category: 'crypto', exchange: 'Binance', quote: 'USDT', provider: 'binance', precision: 3, minMove: 0.001 },
-  { id: 'MKRUSDT', ticker: 'MKR/USDT', name: 'Maker', faName: 'میکر', category: 'crypto', exchange: 'Binance', quote: 'USDT', provider: 'binance', precision: 2, minMove: 0.01 },
 ];
 
 // Native live Binance Spot *BTC pairs verified on Binance exchangeInfo
@@ -530,7 +529,7 @@ const NATIVE_BINANCE_BTC_PAIRS = new Set<string>([
   'UNIBTC', 'NEARBTC', 'FETBTC', 'ARBBTC', 'FILBTC', 'INJBTC', 'STXBTC', 'WLDBTC',
 ]);
 
-const HIGH_BTC_VALUE_BASES = new Set<string>(['ETH', 'BNB', 'BCH', 'MKR', 'TAO', 'AAVE']);
+const HIGH_BTC_VALUE_BASES = new Set<string>(['ETH', 'BNB', 'BCH', 'TAO', 'AAVE']);
 const MID_BTC_VALUE_BASES = new Set<string>(['SOL', 'LTC']);
 const MICRO_BTC_VALUE_BASES = new Set<string>(['SHIB', 'PEPE', 'BONK', 'FLOKI']);
 

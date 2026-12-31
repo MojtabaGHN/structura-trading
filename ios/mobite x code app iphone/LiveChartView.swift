@@ -202,15 +202,53 @@ final class CandleFeed: ObservableObject {
             .appending(path: "\(hex).json")
     }
 
+    nonisolated static func sanitizeCandles(_ raw: [Candle]) -> [Candle] {
+        guard !raw.isEmpty else { return [] }
+        let ordered = zip(raw, raw.dropFirst()).allSatisfy { $0.time <= $1.time }
+            ? raw
+            : raw.sorted { $0.time < $1.time }
+        var out: [Candle] = []
+        out.reserveCapacity(ordered.count)
+        for c in ordered {
+            guard c.time.isFinite, c.close.isFinite, c.close > 0 else { continue }
+            let prevClose = out.last?.close
+            var repairedOpen = (c.open.isFinite && c.open > 0) ? c.open : (prevClose ?? c.close)
+            var repairedHigh = max((c.high.isFinite && c.high > 0) ? c.high : repairedOpen, repairedOpen, c.close)
+            var repairedLow = min((c.low.isFinite && c.low > 0) ? c.low : min(repairedOpen, c.close), repairedOpen, c.close)
+            if let prevClose, prevClose > 0 {
+                if repairedOpen < prevClose * 0.15 && c.close >= prevClose * 0.5 {
+                    repairedOpen = prevClose
+                }
+                if repairedLow < prevClose * 0.15 && c.close >= prevClose * 0.5 {
+                    repairedLow = min(repairedOpen, c.close)
+                }
+                if repairedHigh > prevClose * 6.0 && c.close <= prevClose * 2.0 {
+                    repairedHigh = max(repairedOpen, c.close)
+                }
+            }
+            out.append(Candle(
+                time: c.time,
+                open: repairedOpen,
+                high: max(repairedHigh, repairedOpen, c.close),
+                low: min(repairedLow, repairedOpen, c.close),
+                close: c.close,
+                volume: c.volume
+            ))
+        }
+        return out
+    }
+
     private static func filterCached(_ entry: CachedCandles?, interval: String, requiresFreshCrypto: Bool) -> CachedCandles? {
         guard let entry, !entry.candles.isEmpty else { return nil }
-        if requiresFreshCrypto, let last = entry.candles.last, let duration = intervalSeconds(interval) {
+        let clean = sanitizeCandles(entry.candles)
+        guard !clean.isEmpty else { return nil }
+        if requiresFreshCrypto, let last = clean.last, let duration = intervalSeconds(interval) {
             let maxDisplayAge = max(duration * 4, 900)
             if Date().timeIntervalSince1970 - last.time > maxDisplayAge {
                 return nil
             }
         }
-        return entry
+        return CachedCandles(candles: clean, savedAt: entry.savedAt)
     }
 
     private static func readCachedMemory(for cacheKey: String, interval: String, requiresFreshCrypto: Bool) -> CachedCandles? {
@@ -365,8 +403,10 @@ final class CandleFeed: ObservableObject {
         guard let list = decoded.candles, !list.isEmpty else {
             return .failure(.message("داده‌ای برای این نماد/تایم‌فریم نیست."))
         }
-        let sorted = zip(list, list.dropFirst()).allSatisfy { $0.time <= $1.time }
-            ? list : list.sorted { $0.time < $1.time }
+        let sorted = sanitizeCandles(list)
+        guard !sorted.isEmpty else {
+            return .failure(.message("داده‌ای برای این نماد/تایم‌فریم نیست."))
+        }
         if requiresFreshCrypto, let last = sorted.last,
            let duration = intervalSeconds(interval),
            Date().timeIntervalSince1970 - last.time > max(duration * 2, 300) {
@@ -875,12 +915,16 @@ final class CandleFeed: ObservableObject {
         guard price.isFinite, price > 0, !candles.isEmpty else { return }
         let idx = candles.count - 1
         let last = candles[idx]
-        guard last.close != price || price > last.high || price < last.low else { return }
+        let prevClose = candles.count >= 2 ? candles[candles.count - 2].close : price
+        let safeOpen = (last.open.isFinite && last.open > 0) ? last.open : prevClose
+        let safeHigh = max((last.high.isFinite && last.high > 0) ? last.high : safeOpen, safeOpen, price)
+        let safeLow = min((last.low.isFinite && last.low > 0) ? last.low : min(safeOpen, price), safeOpen, price)
+        guard last.close != price || safeOpen != last.open || safeHigh != last.high || safeLow != last.low else { return }
         candles[idx] = Candle(
             time: last.time,
-            open: last.open,
-            high: max(last.high, price),
-            low: min(last.low, price),
+            open: safeOpen,
+            high: safeHigh,
+            low: safeLow,
             close: price,
             volume: last.volume
         )
@@ -1375,13 +1419,13 @@ private nonisolated struct CandleChartFrame {
             origin = CGPoint(x: 16, y: 68)
             self.size = CGSize(width: 1264, height: logicalHeight - 68)
             axisWidth = min(250, max(compact ? 84 : 112, (compact ? 48 : 62) / scale))
-            axisHeight = max(32, 32 / scale)
+            axisHeight = max(44, 44 / scale)
         } else {
             scale = 1
             origin = .zero
             self.size = size
             axisWidth = compact ? 48 : 58
-            axisHeight = 32
+            axisHeight = 44
         }
     }
 
@@ -3060,8 +3104,8 @@ struct CandleChartCanvas: View {
                 let coreStart = min(minIdx, maxIdx)
                 let coreEnd = max(minIdx, maxIdx)
                 let rawSpan = max(1, coreEnd - coreStart + 1)
-                let padLeft = max(5, min(22, Int((Double(rawSpan) * 0.08).rounded(.up))))
-                let padRight = max(2, min(10, Int((Double(rawSpan) * 0.05).rounded(.up))))
+                let padLeft = max(8, min(28, Int((Double(rawSpan) * 0.12).rounded(.up))))
+                let padRight = max(4, min(14, Int((Double(rawSpan) * 0.08).rounded(.up))))
                 let paddedLeft = max(0, coreStart - padLeft)
                 let paddedRight = min(lastIdx, coreEnd + padRight)
                 let targetVisible = min(1200, max(62, paddedRight - paddedLeft + 1))
@@ -3080,7 +3124,7 @@ struct CandleChartCanvas: View {
                 let coreEnd = max(minIdx, chartCandles.lastIndex(where: { $0.time <= box.maxTime }) ?? lastIdx)
                 let rightIdx = max(coreEnd, lastIdx)
                 let rawSpan = max(1, rightIdx - minIdx + 1)
-                let padLeft = max(6, Int((Double(rawSpan) * 0.10).rounded(.up)))
+                let padLeft = max(8, Int((Double(rawSpan) * 0.13).rounded(.up)))
                 let paddedLeft = max(0, minIdx - padLeft)
                 let targetVisible = min(1200, max(130, rightIdx - paddedLeft + 1))
                 visibleCount = Double(targetVisible)
@@ -4881,8 +4925,7 @@ nonisolated enum ChartSymbolCatalog {
         ChartSymbolEntry(id: "FLOKIUSDT", ticker: "FLOKI/USDT", name: "Floki", faName: "فلوکی", category: .crypto),
         ChartSymbolEntry(id: "WIFUSDT", ticker: "WIF/USDT", name: "dogwifhat", faName: "ویف", category: .crypto),
         ChartSymbolEntry(id: "LDOUSDT", ticker: "LDO/USDT", name: "Lido DAO", faName: "لیدو دائو", category: .crypto),
-        ChartSymbolEntry(id: "PENDLEUSDT", ticker: "PENDLE/USDT", name: "Pendle", faName: "پندل", category: .crypto),
-        ChartSymbolEntry(id: "MKRUSDT", ticker: "MKR/USDT", name: "Maker", faName: "میکر", category: .crypto)
+        ChartSymbolEntry(id: "PENDLEUSDT", ticker: "PENDLE/USDT", name: "Pendle", faName: "پندل", category: .crypto)
     ]
 
     static let indexSymbols: [ChartSymbolEntry] = [
@@ -5897,7 +5940,7 @@ private struct NativeChartsView: View {
                         .frame(maxWidth: .infinity)
                 }
                 Button { showNobitex = true } label: {
-                    Label("نوبیتکس • مشاهده", systemImage: "chart.bar.xaxis")
+                    Label("نوبیتکس • تعهدی", systemImage: "chart.bar.xaxis")
                         .frame(maxWidth: .infinity)
                 }
             }
@@ -6029,16 +6072,27 @@ private struct NativeChartsView: View {
     @ViewBuilder
     private var noSignalStatusBanner: some View {
         let alternative = currentSymbolSignals.first
-        let message = currentSymbolSignals.isEmpty
-            ? "تحلیل OTE فعال برای این نماد ثبت نشده"
-            : "در تایم‌فریم \(effectiveInterval.uppercased()) سیگنال فعال نیست"
+        let liveOte = showAnalysisLayers ? activeAnalysis?.oteZone : nil
+        let isBearishOte = liveOte?.direction == "bearish"
+        let hasLiveOte = liveOte != nil
+        let message: String = {
+            if let liveOte {
+                let dirLabel = liveOte.direction == "bearish" ? "شورت" : "لانگ"
+                return "محدودهٔ OTE زنده روی چارت (\(dirLabel) · خارج از صف ارسال)"
+            }
+            return currentSymbolSignals.isEmpty
+                ? "تحلیل OTE فعال برای این نماد ثبت نشده"
+                : "در تایم‌فریم \(effectiveInterval.uppercased()) سیگنال فعال نیست"
+        }()
+        let iconName = hasLiveOte ? "waveform.path.ecg" : "info.circle"
+        let tintColor: Color = hasLiveOte ? (isBearishOte ? .red : .green) : .secondary
         HStack(spacing: 8) {
-            Image(systemName: "info.circle")
+            Image(systemName: iconName)
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(tintColor)
             Text(message)
                 .font(.caption2.weight(.medium))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(hasLiveOte ? tintColor : .secondary)
                 .lineLimit(1)
             Spacer(minLength: 4)
             if let alternative, alternative.timeframe != effectiveInterval {
@@ -6068,7 +6122,7 @@ private struct NativeChartsView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
-        .background(Color.secondary.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
+        .background((hasLiveOte ? tintColor : Color.secondary).opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
     }
 
     @ViewBuilder
@@ -6205,7 +6259,7 @@ private struct NativeChartsView: View {
                     .foregroundStyle(.red)
             }
 
-            if let levels, HyperliquidRiskCalculator.normalizedFuturesSymbol(signal.symbol) != nil {
+            if let levels, !ChartSymbolCatalog.isIranStock(signal.symbol) {
                 SignalExecutionCard(
                     signal: signal,
                     entryPrice: levels.entry,

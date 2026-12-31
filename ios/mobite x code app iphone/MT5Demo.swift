@@ -7,7 +7,36 @@ import Observation
 struct MT5Quote: Codable {
     let symbol: String
     let bid, ask, lot, step, contract: Double
+    let tick: Double?
+    let digits: Int?
+    let stops: Double?
+
     var spread: Double { 200 * (ask - bid) / (ask + bid) }
+
+    var priceDigits: Int {
+        if let digits, (0...8).contains(digits) { return digits }
+        if let tick, tick > 0, tick < 1 {
+            let inferred = Int(ceil(-log10(tick)))
+            return min(max(inferred, 0), 8)
+        }
+        let ref = max(abs(bid), abs(ask))
+        if ref >= 1000 { return 2 }
+        if ref >= 10 { return 3 }
+        if ref >= 1 { return 4 }
+        return 5
+    }
+
+    var effectiveTick: Double {
+        if let tick, tick > 0 { return tick }
+        return pow(10.0, -Double(priceDigits))
+    }
+
+    func roundPrice(_ value: Double) -> Double {
+        let step = effectiveTick
+        let snapped = (value / step).rounded() * step
+        let scale = pow(10.0, Double(priceDigits))
+        return (snapped * scale).rounded() / scale
+    }
 }
 
 struct MT5Position: Codable, Identifiable {
@@ -78,17 +107,26 @@ struct MT5Plan: Codable, Identifiable {
         self.buy = buy
         self.risk = risk
         guard risk > 0, risk <= 50, rr > 0, entry > 0, loss > 0,
-              buy ? loss < entry : loss > entry else { throw MT5Error("ریسک باید بیشتر از صفر و حداکثر ۵۰ دلار باشد. جهت حد ضرر را هم بررسی کنید.") }
-        guard quote.spread >= 0, quote.spread <= 0.15 else { throw MT5Error("اسپرد بیشتر از ۰٫۱۵٪ است.") }
-        sl = (loss * 100).rounded() / 100
-        tp = ((entry + (buy ? 1 : -1) * abs(entry - loss) * rr) * 100).rounded() / 100
+              buy ? loss < entry : loss > entry else {
+            throw MT5Error("ریسک باید بیشتر از صفر و حداکثر ۵۰ دلار باشد. جهت حد ضرر را هم بررسی کنید.")
+        }
+        guard quote.spread >= 0, quote.spread <= 0.15 else {
+            throw MT5Error("اسپرد بیشتر از ۰٫۱۵٪ است.")
+        }
+        sl = quote.roundPrice(loss)
+        let rawTP = entry + (buy ? 1 : -1) * abs(entry - loss) * rr
+        tp = quote.roundPrice(rawTP)
         priceCap = buy ? quote.ask * 1.0005 : quote.bid * 0.9995
+        let minGap = quote.stops ?? 0
         guard tp.isFinite, tp > 0, sl > 0, quote.contract > 0, quote.step > 0,
-              buy ? sl < quote.bid && tp > priceCap : sl > quote.ask && tp < priceCap else {
+              buy ? (sl < quote.bid - minGap && tp > max(quote.bid + minGap, priceCap))
+                  : (sl > quote.ask + minGap && tp < min(quote.ask - minGap, priceCap)) else {
             throw MT5Error("قیمت بروکر با حدهای این سیگنال سازگار نیست.")
         }
         lots = floor(risk / (abs(priceCap - sl) * quote.contract) / quote.step) * quote.step
-        guard lots >= quote.lot else { throw MT5Error("ریسک انتخابی برای حداقل حجم بروکر کافی نیست.") }
+        guard lots >= quote.lot else {
+            throw MT5Error("ریسک انتخابی برای حداقل حجم بروکر کافی نیست.")
+        }
     }
 }
 
@@ -110,16 +148,52 @@ final class MT5Store {
     private var reading = false
     private var revision = 0
     private var refreshed = Date.distantPast
-    private let query: [String: Any] = [
+
+    private let primaryQuery: [String: Any] = [
+        kSecClass as String: kSecClassGenericPassword,
+        kSecAttrService as String: "Structura.MT5Demo",
+        kSecAttrAccount as String: "Structura-MT5Demo"
+    ]
+    private let legacyQuery: [String: Any] = [
         kSecClass as String: kSecClassGenericPassword,
         kSecAttrService as String: "Structura.MT5Demo",
         kSecAttrAccount as String: "WMMarkets-Demo"
     ]
-    static let demoLogin: Int = {
+
+    private static let accountLines: [String] = {
         guard let url = Bundle.main.url(forResource: "StructuraDemoAccount", withExtension: "txt"),
-              let value = try? String(contentsOf: url, encoding: .utf8) else { return 0 }
-        return Int(value.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+              let value = try? String(contentsOf: url, encoding: .utf8) else { return [] }
+        return value
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
     }()
+
+    static let demoLogin: Int = {
+        guard let first = accountLines.first else { return 0 }
+        return Int(first) ?? 0
+    }()
+
+    static let expectedServer: String = {
+        accountLines.count > 1 ? accountLines[1].lowercased() : ""
+    }()
+
+    static func isAllowedDemoServer(_ server: String) -> Bool {
+        let lower = server.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !expectedServer.isEmpty { return lower == expectedServer }
+        if lower == "wmmarkets-demo" { return true }
+        return lower.contains("vittaverse") && lower.contains("demo")
+    }
+
+    var brokerDisplayName: String {
+        guard let s = snapshot?.server.lowercased() else {
+            return Self.expectedServer.isEmpty ? "Vittaverse / WM Demo" : Self.expectedServer
+        }
+        if s.contains("vittaverse") { return "Vittaverse Demo" }
+        if s.contains("wmmarkets") { return "WM Markets Demo" }
+        return snapshot?.server ?? "MT5 Demo"
+    }
+
     private var cacheKey: String { "mt5.demo.records.\(Self.demoLogin)" }
     private let session = URLSession(configuration: .ephemeral)
 
@@ -130,13 +204,17 @@ final class MT5Store {
         }
     }
 
-    private func pairing() -> String? {
-        var request = query
+    private func readKeychain(_ baseQuery: [String: Any]) -> String? {
+        var request = baseQuery
         request[kSecReturnData as String] = true
         var value: CFTypeRef?
         guard SecItemCopyMatching(request as CFDictionary, &value) == errSecSuccess,
               let bytes = value as? Data else { return nil }
         return String(data: bytes, encoding: .utf8)
+    }
+
+    private func pairing() -> String? {
+        readKeychain(primaryQuery) ?? readKeychain(legacyQuery)
     }
 
     private func parse(_ text: String) throws -> (URL, SymmetricKey) {
@@ -154,11 +232,13 @@ final class MT5Store {
     func pair(_ input: String) throws {
         let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
         _ = try parse(text)
-        let values: [String: Any] = [kSecValueData as String: Data(text.utf8),
-            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly]
-        var status = SecItemUpdate(query as CFDictionary, values as CFDictionary)
+        let values: [String: Any] = [
+            kSecValueData as String: Data(text.utf8),
+            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        ]
+        var status = SecItemUpdate(primaryQuery as CFDictionary, values as CFDictionary)
         if status == errSecItemNotFound {
-            status = SecItemAdd(query.merging(values) { _, new in new } as CFDictionary, nil)
+            status = SecItemAdd(primaryQuery.merging(values) { _, new in new } as CFDictionary, nil)
         }
         guard status == errSecSuccess else { throw MT5Error("کد اتصال ذخیره نشد.") }
         revision += 1
@@ -186,8 +266,11 @@ final class MT5Store {
         let (url, key) = try parse(pairing() ?? "")
         let current = revision
         let requestID = UUID().uuidString
-        var body: [String: Any] = ["kind": plan == nil ? "status" : "order",
-            "time": Date().timeIntervalSince1970 * 1000, "requestID": requestID]
+        var body: [String: Any] = [
+            "kind": plan == nil ? "status" : "order",
+            "time": Date().timeIntervalSince1970 * 1000,
+            "requestID": requestID
+        ]
         if let telegram {
             body["kind"] = "telegram"
             body["token"] = telegram.0
@@ -220,7 +303,8 @@ final class MT5Store {
             }
         }
         if let demo = reply.snapshot {
-            guard Self.demoLogin > 0, demo.login == Self.demoLogin, demo.server == "wmmarkets-demo", demo.currency == "USD" else {
+            guard Self.demoLogin > 0, demo.login == Self.demoLogin,
+                  Self.isAllowedDemoServer(demo.server), demo.currency == "USD" else {
                 throw MT5Error("حساب دمو مطابقت ندارد.")
             }
         }

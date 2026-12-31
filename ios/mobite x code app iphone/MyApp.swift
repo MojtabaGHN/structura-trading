@@ -58,7 +58,6 @@ nonisolated enum AppNetwork {
         session.reset {}
         MarketHTTPSession.tickSession.reset {}
         ForwardServerClient.resetConnections()
-        HyperliquidAPI.resetConnections()
     }
 }
 

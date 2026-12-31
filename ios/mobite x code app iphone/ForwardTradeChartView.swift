@@ -52,8 +52,7 @@ struct ForwardTradeChartView: View {
                             ForwardTradeLivePnLCard(
                                 trade: trade,
                                 cell: MarketDataService.shared.cell(for: trade.symbol),
-                                fallbackPrice: (interval == "5m" ? verificationFeed.candles.last?.close : feed.candles.last?.close),
-                                execRecord: HyperliquidExecutionStore.shared.submittedRecord(for: trade.signalId)
+                                fallbackPrice: (interval == "5m" ? verificationFeed.candles.last?.close : feed.candles.last?.close)
                             )
                         }
                         if trade.serverStatus == "unresolved" {
@@ -499,11 +498,7 @@ struct ForwardTradeChartView: View {
             level("تارگت", color: ChartPalette.up, price: trade.takeProfit, reference: trade.priceReference)
             if trade.status == .open && trade.serverStatus != "unresolved",
                let livePrice,
-               let pnl = LiveTradePnL.compute(
-                for: trade,
-                livePrice: livePrice,
-                executionRecord: HyperliquidExecutionStore.shared.submittedRecord(for: trade.signalId)
-               ) {
+               let pnl = LiveTradePnL.compute(for: trade, livePrice: livePrice) {
                 Divider()
                 level("قیمت لحظه‌ای", color: pnl.tintColor, price: livePrice, reference: trade.priceReference)
                 LabeledContent("سود/ضرر شناور") {
@@ -726,7 +721,6 @@ private struct ForwardTradeLivePnLCard: View {
     let trade: ConfirmedTrade
     @ObservedObject var cell: MarketDataService.SymbolQuoteCell
     let fallbackPrice: Double?
-    let execRecord: HyperliquidExecutionRecord?
 
     private var effectivePrice: Double? {
         if let quotePrice = cell.quote?.price, quotePrice.isFinite, quotePrice > 0 {
@@ -740,7 +734,7 @@ private struct ForwardTradeLivePnLCard: View {
 
     var body: some View {
         if let price = effectivePrice,
-           let pnl = LiveTradePnL.compute(for: trade, livePrice: price, executionRecord: execRecord) {
+           let pnl = LiveTradePnL.compute(for: trade, livePrice: price) {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("قیمت لحظه‌ای")

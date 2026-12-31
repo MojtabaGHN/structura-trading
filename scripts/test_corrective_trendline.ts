@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import type { Candle } from '../src/types/market.ts';
 import { analyzeMarketStructure } from '../src/engine/marketStructure.ts';
+import { detectPullbackTrendlineBreak } from '../src/engine/signalAnalysis.ts';
 import {
   computeCorrectiveTrendline,
   evaluateTrendlinePrice,
@@ -453,7 +454,35 @@ runTest('7. Full analyzeMarketStructure integration: never mixes pivots across t
   assertStrictEdgeInvariants(candles, tl, 'test7-e2e-bull');
 });
 
-// 8. Live real-market multi-symbol audit across both directions
+// 8. Regression: detectPullbackTrendlineBreak must anchor strictly at extremeIndex (not a later pullback bounce)
+runTest('8. detectPullbackTrendlineBreak anchors strictly at extremeIndex (UNI/BTC 1D regression)', () => {
+  const candles = interpolateBars([
+    { idx: 0, price: 60 },
+    { idx: 5, price: 50, wickPad: -1 },   // origin
+    { idx: 12, price: 100, wickPad: 1 },  // extreme peak (must be startTime!)
+    { idx: 16, price: 84, wickPad: -1 },
+    { idx: 20, price: 92, wickPad: 1 },   // lower high 1 (previously shifted startTime forward)
+    { idx: 24, price: 78, wickPad: -1 },
+    { idx: 27, price: 88, wickPad: 1 },   // lower high 2 (touch on shifted line, not extremeIndex)
+    { idx: 31, price: 74, wickPad: -1 },
+    { idx: 35, price: 82.5 },
+    { idx: 38, price: 94 },               // decisive breakout
+  ]);
+  const res = detectPullbackTrendlineBreak({
+    candles,
+    direction: 'bullish',
+    originIndex: 5,
+    extremeIndex: 12,
+    originPrice: candles[5].low,
+    extremePrice: candles[12].high,
+  });
+  if (res) {
+    assert.equal(res.startTime, candles[12].time, 'Trendline break startTime must strictly equal wave.extreme.time');
+    assert.equal(res.startPrice, candles[12].high, 'Trendline break startPrice must strictly equal extreme high');
+  }
+});
+
+// 9. Live real-market multi-symbol audit across both directions
 async function runLiveMarketAudit() {
   const probes: Array<[string, '15m' | '4h' | '1d']> = [
     ['BTCUSDT', '15m'],

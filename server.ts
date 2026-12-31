@@ -412,18 +412,21 @@ async function fetchYahooSymbolCandles(
     const l = quote.low?.[i];
     const c = quote.close?.[i];
     const v = quote.volume?.[i] ?? 0;
-    if (o == null || h == null || l == null || c == null) continue;
-    if (!Number.isFinite(o) || !Number.isFinite(c) || c <= 0) continue;
+    if (c == null || !Number.isFinite(c) || c <= 0) continue;
+    const prevClose = rawCandles.length > 0 ? rawCandles[rawCandles.length - 1].close : c;
+    const safeO = o != null && Number.isFinite(o) && o > 0 ? o : prevClose;
+    const safeH = h != null && Number.isFinite(h) && h > 0 ? h : Math.max(safeO, c);
+    const safeL = l != null && Number.isFinite(l) && l > 0 ? l : Math.min(safeO, c);
     let time = Number(timestamps[i]);
     if (interval === '1d' || interval === '1w' || interval === '1M') {
       const d = new Date(time * 1000);
       time = Math.floor(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()) / 1000);
     }
-    const normHigh = Math.max(o, h, c);
-    const normLow = Math.min(o, l, c);
+    const normHigh = Math.max(safeO, safeH, c);
+    const normLow = Math.min(safeO, safeL, c);
     rawCandles.push({
       time,
-      open: Number(o.toFixed(dp)),
+      open: Number(safeO.toFixed(dp)),
       high: Number(normHigh.toFixed(dp)),
       low: Number(normLow.toFixed(dp)),
       close: Number(c.toFixed(dp)),
@@ -1035,6 +1038,17 @@ async function buildAndCacheAllCryptoIndices(interval: string): Promise<void> {
 
     const liveBtcSupply = meta.supplies.BTCUSDT ?? DEFAULT_SUPPLIES.BTCUSDT;
     const round2 = (v: number) => Number(v.toFixed(2));
+    // Carry forward each constituent's last known bar when a single timestamp (e.g. latest forming bar)
+    // is momentarily missing on one feed so ETH/alt cap never drops to 0 and spikes BTC.D.
+    const lastKnownConstituentBar = new Map<string, CandleRecord>();
+    const lookupOrCarry = (sym: string, t: number): CandleRecord | undefined => {
+      const exact = seriesMap.get(sym)?.get(t);
+      if (exact) {
+        lastKnownConstituentBar.set(sym, exact);
+        return exact;
+      }
+      return lastKnownConstituentBar.get(sym);
+    };
 
     for (const btcBar of btcRows) {
       const t = btcBar.time;
@@ -1044,7 +1058,7 @@ async function buildAndCacheAllCryptoIndices(interval: string): Promise<void> {
       const btcL = btcBar.low * btcSupply;
       const btcC = btcBar.close * btcSupply;
 
-      const ethBar = seriesMap.get('ETHUSDT')?.get(t);
+      const ethBar = lookupOrCarry('ETHUSDT', t);
       const ethSup = meta.supplies.ETHUSDT ?? DEFAULT_SUPPLIES.ETHUSDT;
       const ethO = ethBar ? ethBar.open * ethSup : 0;
       const ethH = ethBar ? ethBar.high * ethSup : 0;
@@ -1057,7 +1071,7 @@ async function buildAndCacheAllCryptoIndices(interval: string): Promise<void> {
       let topRestC = 0;
       for (let i = 2; i < TOP_NON_STABLE_BASKET.length; i++) {
         const sym = TOP_NON_STABLE_BASKET[i];
-        const bar = seriesMap.get(sym)?.get(t);
+        const bar = lookupOrCarry(sym, t);
         if (!bar) continue;
         const sup = meta.supplies[sym] ?? 0;
         topRestO += bar.open * sup;
@@ -1072,7 +1086,7 @@ async function buildAndCacheAllCryptoIndices(interval: string): Promise<void> {
       let rawOthersC = 0;
       let activeOthersWeight = 0;
       for (const sym of OTHERS_PROXY_BASKET) {
-        const bar = seriesMap.get(sym)?.get(t);
+        const bar = lookupOrCarry(sym, t);
         if (!bar) continue;
         const sup = meta.supplies[sym] ?? 0;
         rawOthersO += bar.open * sup;
@@ -1142,14 +1156,27 @@ async function buildAndCacheAllCryptoIndices(interval: string): Promise<void> {
       const btcdLowEst = btcL + nonBtcMid > 0 ? (100 * btcL) / (btcL + nonBtcMid) : btcdO;
       const btcdH = Math.min(99.9, Math.max(btcdO, btcdC, btcdHighEst));
       const btcdL = Math.max(1, Math.min(btcdO, btcdC, btcdLowEst));
-      btcdCandles.push({
-        time: t,
-        open: round2(btcdO),
-        high: round2(btcdH),
-        low: round2(btcdL),
-        close: round2(btcdC),
-        volume: vol,
-      });
+      const prevBtcd = btcdCandles.length > 0 ? btcdCandles[btcdCandles.length - 1] : undefined;
+      const rawBtcdClose = round2(btcdC);
+      if (prevBtcd && prevBtcd.close > 0 && Math.abs(rawBtcdClose - prevBtcd.close) / prevBtcd.close > 0.12) {
+        btcdCandles.push({
+          time: t,
+          open: prevBtcd.close,
+          high: prevBtcd.close,
+          low: prevBtcd.close,
+          close: prevBtcd.close,
+          volume: vol,
+        });
+      } else {
+        btcdCandles.push({
+          time: t,
+          open: round2(btcdO),
+          high: round2(btcdH),
+          low: round2(btcdL),
+          close: rawBtcdClose,
+          volume: vol,
+        });
+      }
 
       // USDT.D (%) — exact inverse of TOTAL
       const usdtB = usdtCap / 1e9;
@@ -1157,14 +1184,27 @@ async function buildAndCacheAllCryptoIndices(interval: string): Promise<void> {
       const usdtC = totC > 0 ? (100 * usdtB) / totC : 5;
       const usdtH = Math.min(99.9, Math.max(usdtO, usdtC, totL > 0 ? (100 * usdtB) / totL : usdtO));
       const usdtL = Math.max(0.05, Math.min(usdtO, usdtC, totH > 0 ? (100 * usdtB) / totH : usdtO));
-      usdtdCandles.push({
-        time: t,
-        open: round2(usdtO),
-        high: round2(usdtH),
-        low: round2(usdtL),
-        close: round2(usdtC),
-        volume: vol,
-      });
+      const prevUsdt = usdtdCandles.length > 0 ? usdtdCandles[usdtdCandles.length - 1] : undefined;
+      const rawUsdtClose = round2(usdtC);
+      if (prevUsdt && prevUsdt.close > 0 && Math.abs(rawUsdtClose - prevUsdt.close) / prevUsdt.close > 0.2) {
+        usdtdCandles.push({
+          time: t,
+          open: prevUsdt.close,
+          high: prevUsdt.close,
+          low: prevUsdt.close,
+          close: prevUsdt.close,
+          volume: vol,
+        });
+      } else {
+        usdtdCandles.push({
+          time: t,
+          open: round2(usdtO),
+          high: round2(usdtH),
+          low: round2(usdtL),
+          close: rawUsdtClose,
+          volume: vol,
+        });
+      }
     }
 
     const fetchedAt = Date.now();
@@ -1218,12 +1258,45 @@ async function buildAndCacheAllCryptoIndices(interval: string): Promise<void> {
   }
 }
 
+function sanitizeCandleSeries(candles: CandleRecord[]): CandleRecord[] {
+  if (candles.length === 0) return [];
+  const ordered = [...candles].sort((a, b) => a.time - b.time);
+  const out: CandleRecord[] = [];
+  for (const c of ordered) {
+    if (!Number.isFinite(c.time) || !Number.isFinite(c.close) || c.close <= 0) continue;
+    const prevClose = out.length > 0 ? out[out.length - 1].close : undefined;
+    let open = Number.isFinite(c.open) && c.open > 0 ? c.open : (prevClose ?? c.close);
+    let high = Math.max(Number.isFinite(c.high) && c.high > 0 ? c.high : open, open, c.close);
+    let low = Math.min(Number.isFinite(c.low) && c.low > 0 ? c.low : Math.min(open, c.close), open, c.close);
+    if (prevClose && prevClose > 0) {
+      if (open < prevClose * 0.15 && c.close >= prevClose * 0.5) {
+        open = prevClose;
+      }
+      if (low < prevClose * 0.15 && c.close >= prevClose * 0.5) {
+        low = Math.min(open, c.close);
+      }
+      if (high > prevClose * 6.0 && c.close <= prevClose * 2.0) {
+        high = Math.max(open, c.close);
+      }
+    }
+    out.push({
+      time: c.time,
+      open,
+      high: Math.max(high, open, c.close),
+      low: Math.min(low, open, c.close),
+      close: c.close,
+      volume: Number.isFinite(c.volume) && c.volume >= 0 ? c.volume : 0,
+    });
+  }
+  return out;
+}
+
 function dedupeAndSort(candles: CandleRecord[]): CandleRecord[] {
   const map = new Map<number, CandleRecord>();
   for (const c of candles) {
     map.set(c.time, c);
   }
-  return [...map.values()].sort((a, b) => a.time - b.time);
+  return sanitizeCandleSeries([...map.values()]);
 }
 
 // ─── Iranian 18K Gold Gram (Rial / IRR) Live OHLCV Engine (TGJU + PAXGUSDT × USDTTMN) ───
@@ -1384,11 +1457,13 @@ async function fetchIranGold18Candles(
       const lastBar = sorted[sorted.length - 1];
       if (liveSpot.dateUtcSec > lastBar.time) {
         const open = lastBar.close;
+        const spotHigh = liveSpot.high > 0 ? liveSpot.high : liveSpot.price;
+        const spotLow = liveSpot.low > 0 ? liveSpot.low : Math.min(open, liveSpot.price);
         sorted.push({
           time: liveSpot.dateUtcSec,
           open,
-          high: Math.round(Math.max(open, liveSpot.high, liveSpot.price)),
-          low: Math.round(Math.min(open, liveSpot.low, liveSpot.price)),
+          high: Math.round(Math.max(open, spotHigh, liveSpot.price)),
+          low: Math.round(Math.min(open, spotLow, liveSpot.price)),
           close: Math.round(liveSpot.price),
           volume: 0,
         });
@@ -3114,6 +3189,7 @@ app.get('/api/klines', async (req, res) => {
       source = iranRes.source;
     }
 
+    candles = sanitizeCandleSeries(candles);
     if (candles.length === 0) {
       throw new Error('Exchange returned empty candle series.');
     }

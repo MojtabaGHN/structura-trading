@@ -17,7 +17,23 @@ export function open(key, bytes) {
     return JSON.parse(Buffer.concat([cipher.update(bytes.subarray(12, -16)), cipher.final()]))
 }
 
-export function bridge(file, login, now = Date.now) {
+export function isAllowedDemoServer(server, expectedServer = '') {
+    if (typeof server !== 'string' || !server) return false
+    const s = server.trim().toLowerCase()
+    const expected = typeof expectedServer === 'string' ? expectedServer.trim().toLowerCase() : ''
+    if (expected) return s === expected
+    if (s === 'wmmarkets-demo') return true
+    return s.includes('vittaverse') && s.includes('demo')
+}
+
+function formatPrice(value) {
+    if (!Number.isFinite(value)) return '0'
+    const abs = Math.abs(value)
+    const decimals = abs >= 1000 ? 2 : abs >= 1 ? 4 : 6
+    return value.toFixed(decimals).replace(/\.?0+$/, '')
+}
+
+export function bridge(file, login, now = Date.now, expectedServer = '') {
     if (!Number.isSafeInteger(login) || login <= 0) throw Error('Demo account required')
     let state, seen = 0
     const records = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file)) : []
@@ -39,7 +55,7 @@ export function bridge(file, login, now = Date.now) {
         }
     }
     function poll(data) {
-        if (data.server !== 'wmmarkets-demo' || data.login !== login ||
+        if (!isAllowedDemoServer(data.server, expectedServer) || data.login !== login ||
             data.currency !== 'USD' || !Array.isArray(data.positions) ||
             !Array.isArray(data.deals) || !Array.isArray(data.quotes)) throw Error('account')
         state = data
@@ -97,7 +113,7 @@ export function bridge(file, login, now = Date.now) {
         if (request.kind === 'status') return response
         const {signal,symbol,buy,risk,sl,tp,priceCap} = request
         if (request.kind !== 'order' || typeof signal !== 'string' || !signal || signal.length > 512 ||
-            !['BTCUSD','ETHUSD'].includes(symbol) || typeof buy !== 'boolean' ||
+            typeof symbol !== 'string' || !/^[A-Za-z0-9._@-]{3,24}$/.test(symbol) || typeof buy !== 'boolean' ||
             ![sl,tp,risk,priceCap].every(x => Number.isFinite(x) && x>0) || risk>50) throw Error('invalid')
         if (records.some(r => r.signal === signal && !['expired','rejected'].includes(r.status))) throw Error('duplicate')
         if (records.some(r => r.requestID === request.requestID)) throw Error('duplicate')
@@ -139,7 +155,9 @@ export function start(dir, host) {
     const token = fs.readFileSync(path.join(dir,'ea'),'utf8').trim()
     if (key.length !== 32 || token.length < 32) throw Error('Missing pairing credentials')
     const login = Number(fs.readFileSync(path.join(dir,'login'),'utf8'))
-    const service = bridge(path.join(dir,'journal-'+login+'.json'),login)
+    const serverFile = path.join(dir,'server')
+    const expectedServer = fs.existsSync(serverFile) ? fs.readFileSync(serverFile,'utf8').trim() : ''
+    const service = bridge(path.join(dir,'journal-'+login+'.json'),login,Date.now,expectedServer)
     const configFile=path.join(dir,'telegram-'+login+'.bin')
     let telegram=fs.existsSync(configFile) ? open(key,fs.readFileSync(configFile)) : null
     setInterval(()=>{
@@ -147,7 +165,7 @@ export function start(dir, host) {
         service.deliver(async r=>{
             const label=r.exitReason==='target'?'✅ حد سود':'🛑 حد ضرر'
             const text=[label+' • دموی MT5',r.symbol+' • '+(r.buy?'خرید':'فروش')+' • '+r.lots+' لات',
-                'ورود '+r.price.toFixed(2)+' • خروج '+r.exitPrice.toFixed(2),
+                'ورود '+formatPrice(r.price)+' • خروج '+formatPrice(r.exitPrice),
                 'سود و زیان خالص '+r.pnl.toFixed(2)+' دلار','شماره خروج '+r.exitTicket].join('\n')
             const res=await fetch('https://api.telegram.org/bot'+telegram.token+'/sendMessage',{
                 method:'POST',headers:{'Content-Type':'application/json'},redirect:'error',

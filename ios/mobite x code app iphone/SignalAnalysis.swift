@@ -198,15 +198,16 @@ nonisolated struct AnalysisGeometry: Codable {
 
     nonisolated func resolvedTrendlineBreak(in candles: [Candle], intervalSeconds: Double = 300) -> AnalysisTrendlineBreak? {
         let tol = max(intervalSeconds, 1) * 0.5
-        // Keep the server result when its origin matches or the wave is outside local history.
+        // Keep the server result when it already starts at wave.extreme, or when wave.extreme itself is outside local history.
         if let trendlineBreak {
             guard let wave, abs(trendlineBreak.startTime - wave.extreme.time) > tol,
-                  let first = candles.first, first.time <= wave.origin.time + tol else { return trendlineBreak }
+                  let first = candles.first, first.time <= wave.extreme.time + tol else { return trendlineBreak }
         }
         guard candles.count >= 12 else { return trendlineBreak }
         if let wave = self.wave,
-           let oriIdx = candles.firstIndex(where: { abs($0.time - wave.origin.time) <= tol }),
            let extIdx = candles.firstIndex(where: { abs($0.time - wave.extreme.time) <= tol }) {
+            let oriIdx = candles.firstIndex(where: { abs($0.time - wave.origin.time) <= tol }) ?? 0
+            guard oriIdx < extIdx else { return trendlineBreak }
             let dir = self.oteZone?.direction ?? (wave.origin.price < wave.extreme.price ? "bullish" : "bearish")
             return LocalStructureOverlay.detectPullbackTrendlineBreak(
                 candles: candles,
@@ -1481,7 +1482,7 @@ private nonisolated func drawPill(_ context: inout GraphicsContext, _ text: Stri
         return CGRect(origin: origin, size: size)
     }
 
-    let spacing: CGFloat = compact ? 1.0 : -1.5
+    let spacing: CGFloat = compact ? 1.5 : 2.5
     let stepY = size.height + (compact ? 2 : 5)
     let stepX = size.width * 0.65
     let candidates: [(CGFloat, CGFloat)] = [
@@ -1489,7 +1490,9 @@ private nonisolated func drawPill(_ context: inout GraphicsContext, _ text: Stri
         (0, -stepY), (0, stepY),
         (-stepX, 0), (stepX, 0),
         (0, -stepY * 2), (0, stepY * 2),
-        (-stepX, -stepY), (stepX, -stepY)
+        (-stepX, -stepY), (stepX, -stepY),
+        (-stepX, stepY), (stepX, stepY),
+        (0, -stepY * 3), (0, stepY * 3)
     ]
     var chosenRect: CGRect? = nil
     for (dx, dy) in candidates {
@@ -2272,7 +2275,7 @@ nonisolated func drawSignalAnalysis(_ context: inout GraphicsContext, geometry: 
                 drawnSecondaryBreaks += 1
                 drawPill(&clipped, label, at: CGPoint(x: mid, y: y - (serverStyle ? 11 : 8)), textColor: color, fill: pillFill,
                          border: color.opacity(0.65), size: pillSize, compact: compact, within: plot, avoiding: &occupiedLabels,
-                         forceDraw: isImportantBreak)
+                         forceDraw: false)
             }
         }
     }

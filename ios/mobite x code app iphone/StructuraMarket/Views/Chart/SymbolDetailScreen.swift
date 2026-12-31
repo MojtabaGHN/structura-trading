@@ -136,6 +136,16 @@ struct MarketSymbolDetailScreen: View {
                         .padding(.horizontal, 12)
                         .padding(.top, 8)
                         .padding(.bottom, 10)
+                        .contentShape(Rectangle())
+                        .gesture(
+                            DragGesture(minimumDistance: 18)
+                                .onEnded { value in
+                                    guard !isChartInteracting,
+                                          value.translation.height > 44,
+                                          value.translation.height > abs(value.translation.width) * 1.25 else { return }
+                                    dismiss()
+                                }
+                        )
 
                     if onTrade != nil {
                         tradeButton
@@ -162,6 +172,15 @@ struct MarketSymbolDetailScreen: View {
             }
             .scrollDisabled(isChartInteracting)
         }
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 28)
+                .onEnded { value in
+                    guard !isChartInteracting,
+                          value.translation.height > 65,
+                          value.translation.height > abs(value.translation.width) * 1.4 else { return }
+                    dismiss()
+                }
+        )
         .background(MarketTheme.canvas)
         .background(InteractivePopGestureEnabler(isEnabled: !isChartInteracting))
         .sensoryFeedback(.selection, trigger: vm.range)
@@ -482,7 +501,7 @@ private struct PriceHeaderView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .environment(\.layoutDirection, symbol.isIranStock ? .rightToLeft : .leftToRight)
+        .environment(\.layoutDirection, .rightToLeft)
     }
 
     private func changeLine(delta: Double, percent: Double, label: String, primary: Bool) -> some View {

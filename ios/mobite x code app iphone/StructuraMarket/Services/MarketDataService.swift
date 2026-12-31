@@ -177,7 +177,8 @@ nonisolated final class RESTMarketDataProvider: MarketDataProvider {
                 prevTime = c.time
                 mapped.append(MarketCandle(time: c.time, open: c.open, high: c.high, low: c.low, close: c.close, volume: c.volume))
             }
-            return isSorted ? mapped : mapped.sorted { $0.time < $1.time }
+            let ordered = isSorted ? mapped : mapped.sorted { $0.time < $1.time }
+            return MarketDataService.sanitizeCandles(ordered)
         }.value
     }
 
@@ -237,6 +238,9 @@ nonisolated final class RESTMarketDataProvider: MarketDataProvider {
                 let prev = first.close
                 let change = last.close - prev
                 let pct = change / prev * 100
+                let now = Date()
+                let barDate = Date(timeIntervalSince1970: last.time)
+                let quoteTimestamp = now.timeIntervalSince(barDate) <= 6 * 3600 ? now : barDate
                 return MarketQuote(
                     symbol: symbol,
                     price: last.close,
@@ -244,7 +248,7 @@ nonisolated final class RESTMarketDataProvider: MarketDataProvider {
                     changePercent: pct,
                     previousClose: prev,
                     sparkline: Self.sampleSparkline(from: intraday, points: 7),
-                    updatedAt: Date(timeIntervalSince1970: last.time)
+                    updatedAt: quoteTimestamp
                 )
             }
             let daily = try await fetchCandles(symbol: symbol, interval: "1d", limit: 8)
@@ -254,6 +258,9 @@ nonisolated final class RESTMarketDataProvider: MarketDataProvider {
             let prev = sane ? rawPrev : last.close
             let change = sane ? (last.close - rawPrev) : 0
             let pct = sane ? (change / rawPrev * 100) : 0
+            let now = Date()
+            let barDate = Date(timeIntervalSince1970: last.time)
+            let quoteTimestamp = now.timeIntervalSince(barDate) <= 48 * 3600 ? now : barDate
             return MarketQuote(
                 symbol: symbol,
                 price: last.close,
@@ -261,7 +268,7 @@ nonisolated final class RESTMarketDataProvider: MarketDataProvider {
                 changePercent: pct,
                 previousClose: sane ? prev : nil,
                 sparkline: sane ? daily.suffix(7).map(\.close) : [last.close],
-                updatedAt: Date(timeIntervalSince1970: last.time)
+                updatedAt: quoteTimestamp
             )
         }
 
@@ -1896,8 +1903,48 @@ final class MarketDataService: ObservableObject {
         }
     }
 
+    /// Drop invalid zero-close bars and repair partial upstream bars (e.g. Yahoo futures `open == 0` / `low == 0`
+    /// on newly opened daily candles) so charts never render a giant bar from zero.
+    nonisolated static func sanitizeCandles(_ raw: [MarketCandle]) -> [MarketCandle] {
+        guard !raw.isEmpty else { return [] }
+        let ordered = zip(raw, raw.dropFirst()).allSatisfy { $0.time <= $1.time }
+            ? raw
+            : raw.sorted { $0.time < $1.time }
+        var out: [MarketCandle] = []
+        out.reserveCapacity(ordered.count)
+        for c in ordered {
+            guard c.time.isFinite, c.close.isFinite, c.close > 0 else { continue }
+            let prevClose = out.last?.close
+            let refOpen = (c.open.isFinite && c.open > 0) ? c.open : (prevClose ?? c.close)
+            var repairedOpen = refOpen
+            var repairedHigh = max((c.high.isFinite && c.high > 0) ? c.high : repairedOpen, repairedOpen, c.close)
+            var repairedLow = min((c.low.isFinite && c.low > 0) ? c.low : min(repairedOpen, c.close), repairedOpen, c.close)
+            if let prevClose, prevClose > 0 {
+                if repairedOpen < prevClose * 0.15 && c.close >= prevClose * 0.5 {
+                    repairedOpen = prevClose
+                }
+                if repairedLow < prevClose * 0.15 && c.close >= prevClose * 0.5 {
+                    repairedLow = min(repairedOpen, c.close)
+                }
+                if repairedHigh > prevClose * 6.0 && c.close <= prevClose * 2.0 {
+                    repairedHigh = max(repairedOpen, c.close)
+                }
+            }
+            out.append(MarketCandle(
+                time: c.time,
+                open: repairedOpen,
+                high: max(repairedHigh, repairedOpen, c.close),
+                low: min(repairedLow, repairedOpen, c.close),
+                close: c.close,
+                volume: c.volume
+            ))
+        }
+        return out
+    }
+
     private func store(_ candles: [MarketCandle], for key: String, savedAt: Date = Date()) {
-        let trimmed = candles.count > maxCacheCount ? Array(candles.suffix(maxCacheCount)) : candles
+        let clean = Self.sanitizeCandles(candles)
+        let trimmed = clean.count > maxCacheCount ? Array(clean.suffix(maxCacheCount)) : clean
         candleCache[key] = CachedSeries(candles: trimmed, cachedAt: savedAt)
         cacheOrder.removeAll { $0 == key }
         cacheOrder.append(key)
