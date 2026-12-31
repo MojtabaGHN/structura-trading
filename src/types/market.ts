@@ -265,6 +265,7 @@ export interface AiStructureReport {
 
 export interface OverlayVisibility {
   swings: boolean;
+  correctiveTrendline?: boolean;
   breaks: boolean;
   liquiditySweeps: boolean;
   cycleFrames: boolean;

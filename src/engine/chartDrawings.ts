@@ -11,6 +11,7 @@ import {
 } from '../types/market';
 import { ChartAnchor, ChartDrawing, DrawingHitResult } from '../types/drawings';
 import type { AnalysisTrendlineBreak } from './signalAnalysis';
+import type { CorrectiveTrendline } from './correctiveTrendline';
 import { formatPrice } from './marketStructure';
 
 export interface PixelPoint {
@@ -1513,6 +1514,215 @@ export function renderStructureOverlay(
       ctx.restore();
     }
   }
+}
+
+/**
+ * Renders the automatic corrective trendline on the web chart canvas:
+ * - Solid outer-edge segment from anchor1 through the latest confirmed touch
+ * - Exact same slope continued forward as a dashed ray
+ * - Distinct rings on all confirmed edge touches (2+ pivots; filled highlight on 3rd+ touch)
+ * - Separate breakout marker ONLY when breakout is confirmed (decoupled from line drawing)
+ */
+export function renderCorrectiveTrendlineOverlay(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  trendline: CorrectiveTrendline | null,
+  showCorrectiveTrendline: boolean,
+  timeScale: ITimeScaleApi<Time>,
+  series: ISeriesApi<'Candlestick'>,
+  darkMode: boolean
+) {
+  if (!showCorrectiveTrendline || !trendline) return;
+
+  const rawX1 = logicalToX(timeScale, trendline.anchor1.index);
+  const rawY1 = series.priceToCoordinate(trendline.anchor1.price);
+  const rawX2 = logicalToX(timeScale, trendline.anchor2.index);
+  const rawY2 = series.priceToCoordinate(trendline.anchor2.price);
+  if (
+    rawX1 === null ||
+    rawY1 === null ||
+    rawX2 === null ||
+    rawY2 === null ||
+    !Number.isFinite(rawX1) ||
+    !Number.isFinite(rawY1) ||
+    !Number.isFinite(rawX2) ||
+    !Number.isFinite(rawY2)
+  ) {
+    return;
+  }
+
+  const x1 = Number(rawX1);
+  const y1 = Number(rawY1);
+  const x2 = Number(rawX2);
+  const y2 = Number(rawY2);
+  const dx = x2 - x1;
+  if (Math.abs(dx) < 0.5) return;
+
+  // Constant pixel slope matching the exact (anchor1 -> anchor2) line slope
+  const slopePx = (y2 - y1) / dx;
+  const yAtX = (x: number) => y1 + slopePx * (x - x1);
+
+  const rawExtX = logicalToX(timeScale, trendline.extendedEndIndex);
+  const rawTargetEndX =
+    rawExtX !== null && Number.isFinite(rawExtX) ? Number(rawExtX) : width - 6;
+  const endX = Math.min(width - 4, Math.max(x2 + 24, rawTargetEndX));
+  if (endX <= 0 || x1 >= width + 24) return;
+
+  // Last confirmed touch point along the line
+  const lastTouch =
+    trendline.touches.length > 0
+      ? trendline.touches[trendline.touches.length - 1]
+      : trendline.anchor2;
+  const rawLastTouchX = logicalToX(timeScale, lastTouch.index);
+  const solidEndX =
+    rawLastTouchX !== null && Number.isFinite(rawLastTouchX)
+      ? Math.max(x2, Number(rawLastTouchX))
+      : x2;
+
+  const isBearishCorrection = trendline.correctionDirection === 'bearish';
+  const strokeColor = isBearishCorrection
+    ? darkMode
+      ? '#38BDF8'
+      : '#0284C7'
+    : darkMode
+      ? '#FB7185'
+      : '#E11D48';
+  const haloBg = darkMode ? '#131722' : '#FFFFFF';
+  const badgeBg = isBearishCorrection
+    ? darkMode
+      ? 'rgba(14, 165, 233, 0.16)'
+      : 'rgba(224, 242, 254, 0.94)'
+    : darkMode
+      ? 'rgba(244, 63, 94, 0.16)'
+      : 'rgba(255, 228, 230, 0.94)';
+  const badgeText = isBearishCorrection
+    ? darkMode
+      ? '#7DD3FC'
+      : '#0369A1'
+    : darkMode
+      ? '#FDA4AF'
+      : '#BE123C';
+
+  // Helper to clip any segment cleanly to canvas bounds without altering slope
+  const clipToCanvas = (ax: number, bx: number): [number, number] | null => {
+    const clampedA = Math.max(-12, ax);
+    const clampedB = Math.min(width + 12, bx);
+    if (clampedB <= clampedA) return null;
+    const ya = yAtX(clampedA);
+    const yb = yAtX(clampedB);
+    if (Math.max(ya, yb) < -24 || Math.min(ya, yb) > height + 24) return null;
+    return [clampedA, clampedB];
+  };
+
+  ctx.save();
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+
+  // 1. Solid outer-edge segment from P0 (anchor1) through the latest confirmed touch
+  const solidSeg = clipToCanvas(x1, Math.min(solidEndX, endX));
+  if (solidSeg) {
+    ctx.strokeStyle = strokeColor;
+    ctx.lineWidth = trendline.hasThirdTouch ? 2.0 : 1.7;
+    ctx.setLineDash([]);
+    ctx.beginPath();
+    ctx.moveTo(solidSeg[0], yAtX(solidSeg[0]));
+    ctx.lineTo(solidSeg[1], yAtX(solidSeg[1]));
+    ctx.stroke();
+  }
+
+  // 2. Exact same slope continued forward as a dashed ray projection
+  if (endX > solidEndX + 2) {
+    const extSeg = clipToCanvas(solidEndX, endX);
+    if (extSeg) {
+      ctx.strokeStyle = hexToRgba(strokeColor, darkMode ? 0.78 : 0.72);
+      ctx.lineWidth = 1.4;
+      ctx.setLineDash([6, 4]);
+      ctx.beginPath();
+      ctx.moveTo(extSeg[0], yAtX(extSeg[0]));
+      ctx.lineTo(extSeg[1], yAtX(extSeg[1]));
+      ctx.stroke();
+    }
+  }
+
+  // 3. Pivot touch markers directly on the confirmed outer-edge touches
+  ctx.setLineDash([]);
+  trendline.touches.forEach((pt, idx) => {
+    const tx = logicalToX(timeScale, pt.index);
+    const ty = series.priceToCoordinate(pt.price);
+    if (tx === null || ty === null || !Number.isFinite(tx) || !Number.isFinite(ty)) return;
+    const px = Number(tx);
+    const py = Number(ty);
+    if (px < -8 || px > width + 8 || py < -8 || py > height + 8) return;
+
+    const isThirdOrMore = idx >= 2;
+    ctx.beginPath();
+    ctx.arc(px, py, isThirdOrMore ? 4.0 : 3.4, 0, Math.PI * 2);
+    ctx.fillStyle = isThirdOrMore ? strokeColor : haloBg;
+    ctx.fill();
+    ctx.strokeStyle = isThirdOrMore ? haloBg : strokeColor;
+    ctx.lineWidth = 1.6;
+    ctx.stroke();
+  });
+
+  // 4. Separate breakout confirmation marker (ONLY when confirmed; never modifies the drawn line)
+  if (trendline.breakout) {
+    const bxRaw = logicalToX(timeScale, trendline.breakout.index);
+    const byRaw = series.priceToCoordinate(trendline.breakout.linePriceAtBreakout);
+    if (bxRaw !== null && byRaw !== null && Number.isFinite(bxRaw) && Number.isFinite(byRaw)) {
+      const bx = Number(bxRaw);
+      const by = Number(byRaw);
+      if (bx >= 4 && bx <= width - 4 && by >= 4 && by <= height - 4) {
+        const brkColor = trendline.breakout.direction === 'bullish' ? '#089981' : '#F23645';
+        const r = 4.6;
+        ctx.beginPath();
+        ctx.moveTo(bx, by - r);
+        ctx.lineTo(bx + r, by);
+        ctx.lineTo(bx, by + r);
+        ctx.lineTo(bx - r, by);
+        ctx.closePath();
+        ctx.fillStyle = brkColor;
+        ctx.fill();
+        ctx.strokeStyle = haloBg;
+        ctx.lineWidth = 1.3;
+        ctx.stroke();
+      }
+    }
+  }
+
+  // 5. Compact label near the right tip of the projected line
+  const labelAnchorX = Math.min(width - 10, Math.max(24, endX - 6));
+  const labelAnchorY = yAtX(labelAnchorX);
+  if (labelAnchorX >= 12 && labelAnchorX <= width - 8 && labelAnchorY >= 14 && labelAnchorY <= height - 14) {
+    const tagParts = [
+      `خط روند اصلاحی`,
+      `${trendline.touchCount} برخورد`,
+      ...(trendline.breakout ? ['شکست'] : []),
+    ];
+    const tagText = tagParts.join(' · ');
+    ctx.font = '600 9.5px "Vazirmatn", "Plus Jakarta Sans", -apple-system, sans-serif';
+    const tw = ctx.measureText(tagText).width;
+    const bw = Math.ceil(tw + 12);
+    const bh = 16;
+    const bx = Math.max(6, Math.min(width - bw - 6, labelAnchorX - bw));
+    const offsetY = isBearishCorrection ? -bh - 5 : 6;
+    const by = Math.max(6, Math.min(height - bh - 6, labelAnchorY + offsetY));
+
+    ctx.fillStyle = badgeBg;
+    ctx.strokeStyle = hexToRgba(strokeColor, 0.72);
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.roundRect(bx, by, bw, bh, 3.5);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = badgeText;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(tagText, bx + bw / 2, by + bh / 2 + 0.5);
+  }
+
+  ctx.restore();
 }
 
 export function renderDrawingsOverlay(

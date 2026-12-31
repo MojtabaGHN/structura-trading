@@ -2351,10 +2351,10 @@ struct CandleChartCanvas: View {
                             viewportAdjusted = true
                             let base = timeScaleBase ?? visibleCount
                             let startSB = timeScaleScrollBackBase ?? scrollBack
-                            timeScaleBase = base
-                            timeScaleScrollBackBase = startSB
+                            if timeScaleBase == nil { timeScaleBase = base }
+                            if timeScaleScrollBackBase == nil { timeScaleScrollBackBase = startSB }
                             let factor = exp(Double(value.translation.width) / 180)
-                            let updated = min(max(base * factor, 15), visibleLimit)
+                            let updated = visibleBarsForZoom(base * factor)
                             if visibleCount != updated {
                                 visibleCount = updated
                                 if abs(startSB) > 0.5 {
@@ -2566,9 +2566,9 @@ struct CandleChartCanvas: View {
                         let base = pinchBase ?? visibleCount
                         let startSB = pinchScrollBackBase ?? scrollBack
                         let u = pinchAnchorU ?? 0.5
-                        pinchBase = base
+                        if pinchBase == nil { pinchBase = base }
                         // Spreading fingers (magnification > 1) zooms IN by showing fewer candles.
-                        let updated = min(max(base / Double(max(value.magnification, 0.05)), 15), visibleLimit)
+                        let updated = visibleBarsForZoom(base / Double(max(value.magnification, 0.05)))
                         if visibleCount != updated {
                             visibleCount = updated
                             // Keep the bar under the fingers fixed even at the live edge.
@@ -2859,6 +2859,11 @@ struct CandleChartCanvas: View {
 
     /// Upper bound for how many candles can be visible at once.
     private var visibleLimit: Double { 1500 }
+
+    // Layout uses whole candle slots. Ignore sub-slot zoom updates while keeping pan fractional.
+    private func visibleBarsForZoom(_ proposed: Double) -> Double {
+        min(max(proposed, 15), visibleLimit).rounded()
+    }
 
     private func moveViewport(to barsBack: Double) {
         // Continuous (no rounding) so panning follows the finger smoothly; the

@@ -94,13 +94,14 @@ export default function App() {
   const [darkMode, setDarkMode] = useState(false);
 
   const [overlays, setOverlays] = useState<OverlayVisibility>({
-    swings: true,
+    swings: false,
     breaks: true,
     liquiditySweeps: true,
     cycleFrames: false,
     wavePower: true,
     oteBos: true,
     oteChoch: true,
+    correctiveTrendline: true,
     htfLevels: false,
     volume: false,
   });
@@ -1617,6 +1618,7 @@ export default function App() {
                   { key: 'wavePower', label: 'Power' },
                   { key: 'oteBos', label: 'OTE BOS' },
                   { key: 'oteChoch', label: 'OTE CH' },
+                  { key: 'correctiveTrendline', label: 'Trendline' },
                   { key: 'liquiditySweeps', label: 'Sweeps' },
                   { key: 'cycleFrames', label: 'Cycles' },
                 ] as Array<{ key: keyof OverlayVisibility; label: string }>
@@ -1836,7 +1838,7 @@ export default function App() {
                             overlays={{
                               ...overlays,
                               breaks: true,
-                              swings: true,
+                              swings: overlays.swings,
                               oteBos: true,
                               oteChoch: true,
                             }}

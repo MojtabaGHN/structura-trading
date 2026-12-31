@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CandlestickSeries,
   ColorType,
@@ -11,7 +11,9 @@ import {
   ISeriesApi,
   ISeriesMarkersPluginApi,
   LineStyle,
+  PriceScaleMode,
   SeriesMarker,
+  TickMarkType,
   Time,
   UTCTimestamp,
 } from 'lightweight-charts';
@@ -49,13 +51,24 @@ import {
   hitTestDrawings,
   logicalToX,
   pixelToAnchor,
+  renderCorrectiveTrendlineOverlay,
   renderDrawingsOverlay,
   renderStructureOverlay,
 } from '../engine/chartDrawings';
+import {
+  computeCorrectiveTrendline,
+  type CorrectiveTrendline,
+} from '../engine/correctiveTrendline';
 import { DrawingToolbar } from './DrawingToolbar';
 import { CHOCH_TF_LABELS, formatPrice } from '../engine/marketStructure';
 import { AnalysisTrendlineBreak, detectPullbackTrendlineBreak } from '../engine/signalAnalysis';
 import { getSymbolInfo } from '../engine/symbolCatalog';
+import {
+  formatAxisPrice,
+  formatAxisTickmarksBatch,
+  formatReadableTimeTick,
+  NicePriceAxisPrimitive,
+} from '../engine/chartAxis';
 
 interface CandlestickChartProps {
   symbol: SymbolId;
@@ -238,8 +251,14 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   const candles = analysis.candles;
   const latestCandle = candles[candles.length - 1] ?? null;
   const [hoveredCandle, setHoveredCandle] = useState<Candle | null>(latestCandle);
+  const hoveredCandleTimeRef = useRef<number | null>(latestCandle?.time ?? null);
   const [isAwayFromLive, setIsAwayFromLive] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [isLogScale, setIsLogScale] = useState(false);
+  const isLogScaleRef = useRef<boolean>(false);
+  const priceAxisPrimitiveRef = useRef<NicePriceAxisPrimitive | null>(null);
+  const activePriceStepRef = useRef<number | undefined>(undefined);
+  const lastSyncViewportKeyRef = useRef<string>('');
   const isAwayFromLiveRef = useRef<boolean>(false);
 
   // Interactive TradingView-style Drawing State
@@ -267,6 +286,11 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     value: string;
     editingId?: string;
   } | null>(null);
+
+  const correctiveTrendline = useMemo<CorrectiveTrendline | null>(
+    () => computeCorrectiveTrendline(candles, analysis),
+    [candles, analysis]
+  );
 
   // Refs synced for 60fps overlay redraws inside Lightweight Charts callbacks
   const drawingsRef = useRef<ChartDrawing[]>(drawings);
@@ -329,6 +353,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     });
   }, [candles, analysis.oteZones, analysis.breaks]);
   const trendlineBreakRef = useRef<AnalysisTrendlineBreak | null>(activeTrendlineBreak);
+  const correctiveTrendlineRef = useRef<CorrectiveTrendline | null>(correctiveTrendline);
   const lastCandleIdxRef = useRef<number>(candles.length - 1);
   const showBreaksRef = useRef<boolean>(overlays.breaks);
   const showSwingsRef = useRef<boolean>(overlays.swings);
@@ -337,6 +362,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   const showWavePowerRef = useRef<boolean>(overlays.wavePower);
   const showOteBosRef = useRef<boolean>(overlays.oteBos);
   const showOteChochRef = useRef<boolean>(overlays.oteChoch);
+  const showCorrectiveTrendlineRef = useRef<boolean>(overlays.correctiveTrendline ?? true);
   const focusedBreakIdRef = useRef<string | null>(focusedBreakId);
   const dragCreateStartPxRef = useRef<{ x: number; y: number } | null>(null);
   const lastBrushPxRef = useRef<{ x: number; y: number } | null>(null);
@@ -366,6 +392,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   waveLegsRef.current = analysis.waveLegs;
   oteZonesRef.current = analysis.oteZones;
   trendlineBreakRef.current = activeTrendlineBreak;
+  correctiveTrendlineRef.current = correctiveTrendline;
   lastCandleIdxRef.current = candles.length - 1;
   showBreaksRef.current = overlays.breaks;
   showSwingsRef.current = overlays.swings;
@@ -374,7 +401,9 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   showWavePowerRef.current = overlays.wavePower;
   showOteBosRef.current = overlays.oteBos;
   showOteChochRef.current = overlays.oteChoch;
+  showCorrectiveTrendlineRef.current = overlays.correctiveTrendline ?? true;
   focusedBreakIdRef.current = focusedBreakId;
+  isLogScaleRef.current = isLogScale;
 
   // Load persisted drawings per symbol + timeframe
   useEffect(() => {
@@ -459,7 +488,18 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
         timeframeRef.current === '1d' ||
         timeframeRef.current === '1w' ||
         timeframeRef.current === '1M',
-      trendlineBreakRef.current
+      showCorrectiveTrendlineRef.current && !correctiveTrendlineRef.current ? trendlineBreakRef.current : null
+    );
+
+    renderCorrectiveTrendlineOverlay(
+      ctx,
+      w,
+      h,
+      correctiveTrendlineRef.current,
+      showCorrectiveTrendlineRef.current,
+      chart.timeScale(),
+      series,
+      darkModeRef.current
     );
 
     renderDrawingsOverlay(
@@ -522,13 +562,26 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     }
     if (isContinuousSyncActiveRef.current) return;
     isContinuousSyncActiveRef.current = true;
+    lastSyncViewportKeyRef.current = '';
 
     const tick = () => {
       if (!isContinuousSyncActiveRef.current) {
         axisSyncRafRef.current = null;
         return;
       }
-      drawNow();
+      const chart = chartRef.current;
+      const series = candleSeriesRef.current;
+      if (chart && series) {
+        const range = chart.timeScale().getVisibleLogicalRange();
+        const ps = chart.paneSize();
+        const topP = series.coordinateToPrice(0);
+        const botP = series.coordinateToPrice(Math.max(1, ps.height - 1));
+        const vpKey = `${range ? `${range.from.toFixed(2)}:${range.to.toFixed(2)}` : ''}|${topP ?? ''}|${botP ?? ''}|${Math.floor(ps.width)}x${Math.floor(ps.height)}`;
+        if (vpKey !== lastSyncViewportKeyRef.current) {
+          lastSyncViewportKeyRef.current = vpKey;
+          drawNow();
+        }
+      }
       axisSyncRafRef.current = window.requestAnimationFrame(tick);
     };
     axisSyncRafRef.current = window.requestAnimationFrame(tick);
@@ -562,6 +615,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     analysis.cycles,
     analysis.waveLegs,
     analysis.oteZones,
+    correctiveTrendline,
     overlays.breaks,
     overlays.swings,
     overlays.liquiditySweeps,
@@ -569,6 +623,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     overlays.wavePower,
     overlays.oteBos,
     overlays.oteChoch,
+    overlays.correctiveTrendline,
     focusedBreakId,
     scheduleRedraw,
   ]);
@@ -633,7 +688,9 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
 
   // Sync hovered candle fallback when symbol/timeframe/data updates
   useEffect(() => {
-    setHoveredCandle(candles[candles.length - 1] ?? null);
+    const latest = candles[candles.length - 1] ?? null;
+    hoveredCandleTimeRef.current = latest?.time ?? null;
+    setHoveredCandle(latest);
     const map = new Map<number, Candle>();
     for (const c of candles) {
       map.set(c.time, c);
@@ -646,19 +703,21 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     const el = containerRef.current;
     if (!el) return;
 
+    const initialSymInfo = getSymbolInfo(symbolRef.current);
+
     const chart = createChart(el, {
       width: el.clientWidth || 960,
       height: el.clientHeight || 540,
       layout: {
         background: { type: ColorType.Solid, color: darkMode ? '#131722' : '#FFFFFF' },
-        textColor: darkMode ? '#D1D4DC' : '#131722',
-        fontFamily: '"Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif',
-        fontSize: 11,
+        textColor: darkMode ? '#94A3B8' : '#475569',
+        fontFamily: '"JetBrains Mono", "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif',
+        fontSize: 10.5,
         attributionLogo: false,
       },
       grid: {
         vertLines: { color: darkMode ? 'rgba(42, 46, 57, 0.55)' : '#F0F3FA' },
-        horzLines: { color: darkMode ? 'rgba(42, 46, 57, 0.55)' : '#F0F3FA' },
+        horzLines: { visible: false },
       },
       crosshair: {
         mode: CrosshairMode.Normal,
@@ -675,7 +734,12 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
         borderColor: darkMode ? '#2A2E39' : '#E0E3EB',
         scaleMargins: { top: 0.1, bottom: 0.12 },
         autoScale: true,
-        minimumWidth: 58,
+        mode: isLogScaleRef.current ? PriceScaleMode.Logarithmic : PriceScaleMode.Normal,
+        alignLabels: true,
+        entireTextOnly: true,
+        ticksVisible: false,
+        textColor: 'rgba(0, 0, 0, 0)',
+        minimumWidth: 44,
       },
       timeScale: {
         borderColor: darkMode ? '#2A2E39' : '#E0E3EB',
@@ -684,6 +748,11 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
         rightOffset: 12,
         barSpacing: 7,
         minBarSpacing: 0.5,
+        minimumHeight: 24,
+        tickMarkMaxCharacterLength: 8,
+        uniformDistribution: true,
+        tickMarkFormatter: (time: Time, tickMarkType: TickMarkType) =>
+          formatReadableTimeTick(time, tickMarkType, timeframeRef.current),
       },
       handleScroll: {
         mouseWheel: true,
@@ -706,15 +775,31 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       wickUpColor: '#089981',
       wickDownColor: '#F23645',
       priceFormat: {
-        type: 'price',
-        precision: 2,
-        minMove: 0.01,
+        type: 'custom',
+        minMove: initialSymInfo.minMove,
+        formatter: (p: number) =>
+          formatAxisPrice(p, getSymbolInfo(symbolRef.current), {
+            step: activePriceStepRef.current,
+            isSideTag: true,
+          }),
+        tickmarksFormatter: (prices: readonly number[]) =>
+          formatAxisTickmarksBatch(prices, getSymbolInfo(symbolRef.current)),
       },
       priceLineVisible: true,
       priceLineColor: '#089981',
       priceLineStyle: LineStyle.Dotted,
       lastValueVisible: true,
     });
+
+    const niceAxisPrimitive = new NicePriceAxisPrimitive(
+      initialSymInfo,
+      darkModeRef.current,
+      (step) => {
+        activePriceStepRef.current = step;
+      }
+    );
+    candleSeries.attachPrimitive(niceAxisPrimitive);
+    priceAxisPrimitiveRef.current = niceAxisPrimitive;
 
     const volumeSeries = chart.addSeries(HistogramSeries, {
       priceFormat: { type: 'volume' },
@@ -751,14 +836,19 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     chart.timeScale().subscribeVisibleLogicalRangeChange(handleRangeChange);
 
     chart.subscribeCrosshairMove((param) => {
-      scheduleRedraw();
       if (!param.time || typeof param.time !== 'number') {
-        const list = Array.from(candleMapRef.current.values());
-        setHoveredCandle(list[list.length - 1] ?? null);
+        const latest = candlesRef.current[candlesRef.current.length - 1] ?? null;
+        const latestTime = latest?.time ?? null;
+        if (hoveredCandleTimeRef.current !== latestTime) {
+          hoveredCandleTimeRef.current = latestTime;
+          setHoveredCandle(latest);
+        }
         return;
       }
+      if (hoveredCandleTimeRef.current === param.time) return;
       const match = candleMapRef.current.get(param.time);
       if (match) {
+        hoveredCandleTimeRef.current = match.time;
         setHoveredCandle(match);
       }
     });
@@ -776,6 +866,14 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
 
     return () => {
       chart.timeScale().unsubscribeVisibleLogicalRangeChange(handleRangeChange);
+      if (priceAxisPrimitiveRef.current) {
+        try {
+          candleSeries.detachPrimitive(priceAxisPrimitiveRef.current);
+        } catch {
+          // Ignore detach on teardown
+        }
+        priceAxisPrimitiveRef.current = null;
+      }
       if (rafIdRef.current !== null) {
         cancelAnimationFrame(rafIdRef.current);
         rafIdRef.current = null;
@@ -801,7 +899,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // 2. Sync Light / Dark theme & Timeframe axis formatting cleanly without destroying chart
+  // 2. Sync Light / Dark theme, Logarithmic mode & Timeframe axis formatting cleanly without destroying chart
   useEffect(() => {
     const chart = chartRef.current;
     if (!chart) return;
@@ -809,11 +907,11 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     chart.applyOptions({
       layout: {
         background: { type: ColorType.Solid, color: darkMode ? '#131722' : '#FFFFFF' },
-        textColor: darkMode ? '#D1D4DC' : '#131722',
+        textColor: darkMode ? '#94A3B8' : '#475569',
       },
       grid: {
         vertLines: { color: darkMode ? 'rgba(42, 46, 57, 0.55)' : '#F0F3FA' },
-        horzLines: { color: darkMode ? 'rgba(42, 46, 57, 0.55)' : '#F0F3FA' },
+        horzLines: { visible: false },
       },
       crosshair: {
         vertLine: {
@@ -827,6 +925,9 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
       },
       rightPriceScale: {
         borderColor: darkMode ? '#2A2E39' : '#E0E3EB',
+        mode: isLogScale ? PriceScaleMode.Logarithmic : PriceScaleMode.Normal,
+        textColor: 'rgba(0, 0, 0, 0)',
+        ticksVisible: false,
       },
       timeScale: {
         borderColor: darkMode ? '#2A2E39' : '#E0E3EB',
@@ -834,7 +935,11 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
         secondsVisible: false,
       },
     });
-  }, [darkMode, timeframe]);
+
+    priceAxisPrimitiveRef.current?.setConfig(getSymbolInfo(symbol), darkMode);
+    priceAxisPrimitiveRef.current?.invalidate();
+    scheduleRedraw();
+  }, [darkMode, timeframe, isLogScale, symbol, scheduleRedraw]);
 
   // 3. Feed OHLCV candles & reset to crisp default exchange zoom (~150 candles) on symbol/tf switch
   useEffect(() => {
@@ -852,38 +957,21 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
     }));
 
     const symInfo = getSymbolInfo(symbol);
+    activePriceStepRef.current = undefined;
+    priceAxisPrimitiveRef.current?.setConfig(symInfo, darkModeRef.current);
+
     candleSeries.applyOptions({
-      priceFormat:
-        symInfo.unit === 'percent'
-          ? {
-              type: 'custom',
-              minMove: 0.01,
-              formatter: (p: number) => `${p.toFixed(2)}%`,
-            }
-          : symInfo.unit === 'billions'
-            ? {
-                type: 'custom',
-                minMove: 0.01,
-                formatter: (p: number) =>
-                  Math.abs(p) >= 1000 ? `${(p / 1000).toFixed(2)}T` : `${p.toFixed(2)}B`,
-              }
-            : symInfo.unit === 'irr' || symInfo.unit === 'tmn' || symInfo.category === 'iran_stocks'
-              ? {
-                  type: 'custom',
-                  minMove: symInfo.minMove,
-                  formatter: (p: number) => Math.round(p).toLocaleString('en-US'),
-                }
-              : symInfo.precision > 8
-                ? {
-                    type: 'custom',
-                    minMove: symInfo.minMove,
-                    formatter: (p: number) => p.toFixed(symInfo.precision),
-                  }
-                : {
-                    type: 'price',
-                    precision: symInfo.precision,
-                    minMove: symInfo.minMove,
-                  },
+      priceFormat: {
+        type: 'custom',
+        minMove: symInfo.minMove,
+        formatter: (p: number) =>
+          formatAxisPrice(p, symInfo, {
+            step: activePriceStepRef.current,
+            isSideTag: true,
+          }),
+        tickmarksFormatter: (prices: readonly number[]) =>
+          formatAxisTickmarksBatch(prices, symInfo),
+      },
     });
 
     candleSeries.setData(formattedCandles);
@@ -1365,14 +1453,17 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   };
 
   const handleStagePointerMoveCapture = (e: React.PointerEvent<HTMLDivElement>) => {
-    scheduleRedraw();
+    const dragging = editDragRef.current;
+    if ((e.buttons !== 0 && !isContinuousSyncActiveRef.current) || dragging) {
+      scheduleRedraw();
+    }
     if (activeTool !== 'cursor') return;
+    if (!dragging && drawings.length === 0) return;
     const chart = chartRef.current;
     const series = candleSeriesRef.current;
     const coords = getStageCoords(e.clientX, e.clientY);
     if (!chart || !series || !coords) return;
 
-    const dragging = editDragRef.current;
     if (dragging) {
       e.stopPropagation();
       const curAnchor = pixelToAnchor(
@@ -1663,6 +1754,25 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
               className="p-0.5 text-slate-600 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 rounded transition-colors cursor-pointer"
             >
               <Maximize2 className="w-3.5 h-3.5" />
+            </button>
+            <span className="w-px h-3.5 bg-slate-200 dark:bg-slate-700 mx-0.5" />
+            <button
+              type="button"
+              onClick={() => setIsLogScale((prev) => !prev)}
+              title={
+                isLogScale
+                  ? 'مقیاس لگاریتمی فعال است (کلیک برای خطی)'
+                  : 'تغییر به مقیاس لگاریتمی (Logarithmic scale)'
+              }
+              aria-label="Toggle logarithmic price scale"
+              aria-pressed={isLogScale}
+              className={`px-1.5 py-0.5 text-[10px] font-mono font-semibold rounded transition-colors cursor-pointer ${
+                isLogScale
+                  ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-950'
+                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800'
+              }`}
+            >
+              Log
             </button>
           </div>
 
