@@ -1,53 +1,6 @@
 import SwiftUI
 import UIKit
 
-// MARK: - Native Interactive Pop Gesture Enabler (safe with hidden nav bar)
-
-private struct InteractivePopGestureEnabler: UIViewControllerRepresentable {
-    var isEnabled: Bool
-
-    func makeCoordinator() -> Coordinator { Coordinator() }
-
-    func makeUIViewController(context: Context) -> Controller {
-        let vc = Controller()
-        vc.coordinator = context.coordinator
-        vc.gestureEnabled = isEnabled
-        return vc
-    }
-
-    func updateUIViewController(_ uiViewController: Controller, context: Context) {
-        uiViewController.gestureEnabled = isEnabled
-        uiViewController.applyPopGesture()
-    }
-
-    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
-        weak var navigationController: UINavigationController?
-
-        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-            guard let nav = navigationController else { return false }
-            return nav.viewControllers.count > 1
-        }
-    }
-
-    final class Controller: UIViewController {
-        weak var coordinator: Coordinator?
-        var gestureEnabled: Bool = true
-
-        override func viewDidAppear(_ animated: Bool) {
-            super.viewDidAppear(animated)
-            applyPopGesture()
-        }
-
-        func applyPopGesture() {
-            guard let nav = navigationController,
-                  let pop = nav.interactivePopGestureRecognizer else { return }
-            coordinator?.navigationController = nav
-            pop.delegate = coordinator
-            pop.isEnabled = gestureEnabled && nav.viewControllers.count > 1
-        }
-    }
-}
-
 // MARK: - Symbol Detail & Chart Screen
 
 struct MarketSymbolDetailScreen: View {
@@ -172,17 +125,8 @@ struct MarketSymbolDetailScreen: View {
             }
             .scrollDisabled(isChartInteracting)
         }
-        .simultaneousGesture(
-            DragGesture(minimumDistance: 28)
-                .onEnded { value in
-                    guard !isChartInteracting,
-                          value.translation.height > 65,
-                          value.translation.height > abs(value.translation.width) * 1.4 else { return }
-                    dismiss()
-                }
-        )
         .background(MarketTheme.canvas)
-        .background(InteractivePopGestureEnabler(isEnabled: !isChartInteracting))
+        .interactiveDismissDisabled(isChartInteracting)
         .sensoryFeedback(.selection, trigger: vm.range)
         .environment(\.layoutDirection, .rightToLeft)
         .navigationBarBackButtonHidden(true)
@@ -212,12 +156,12 @@ struct MarketSymbolDetailScreen: View {
     private var header: some View {
         HStack(spacing: 10) {
             Button { dismiss() } label: {
-                Image(systemName: "chevron.right")
+                Image(systemName: "chevron.down")
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(MarketTheme.text)
                     .frame(width: 34, height: 34)
             }
-            .accessibilityLabel("بازگشت")
+            .accessibilityLabel("بستن نمودار")
 
             HStack(spacing: 10) {
                 WatchlistAssetLogoView(symbolID: vm.symbol.id, category: vm.symbol.assetClass.catalogCategory, size: 30)
@@ -366,7 +310,7 @@ struct MarketSymbolDetailScreen: View {
                     .foregroundStyle(MarketTheme.secondaryText)
             }
             Spacer()
-            if let price = sig.priceFormatted {
+            if let price = sig.displayPriceText ?? sig.priceFormatted {
                 Text(price)
                     .font(.marketPrice(12.5, weight: .semibold))
                     .foregroundStyle(MarketTheme.text)
@@ -559,6 +503,7 @@ struct MarketFullscreenChartScreen: View {
                 candles: chart.loadedKey == MarketDataService.chartKey(symbol: symbol.id, range: range) ? chart.candles : [],
                 symbol: symbol,
                 isLoading: chart.isTransitioning || chart.isLoading,
+                resetKey: "\(symbol.id)|\(range.rawValue)",
                 initialVisibleBars: range.fetchLimit
             )
             .environment(\.layoutDirection, .leftToRight)

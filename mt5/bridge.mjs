@@ -33,7 +33,7 @@ function formatPrice(value) {
     return value.toFixed(decimals).replace(/\.?0+$/, '')
 }
 
-export function bridge(file, login, now = Date.now, expectedServer = '') {
+export function bridge(file, login, now = Date.now, expectedServer = '', onEntry = null) {
     if (!Number.isSafeInteger(login) || login <= 0) throw Error('Demo account required')
     let state, seen = 0
     const records = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file)) : []
@@ -70,13 +70,14 @@ export function bridge(file, login, now = Date.now, expectedServer = '') {
                     changed = true
                 }
             }
+            if (r.broker && r.broker.toLowerCase() !== data.server.toLowerCase()) continue
             const history = columns[r.id]
             if (!history?.some(d => d.entry)) continue
             const entries = history.filter(d => d.entry)
             const qty = entries.reduce((v,d) => v+d.lots,0)
             const exits = history.filter(d => !d.entry)
             const closed = exits.reduce((v,d) => v+d.lots,0)
-            const result = {status:closed+1e-8 >= qty ? 'closed' : 'filled', lots:qty,
+            const result = {broker:data.server,status:closed+1e-8 >= qty ? 'closed' : 'filled', lots:qty,
                 price:entries.reduce((v,d) => v+d.price*d.lots,0)/qty,
                 pnl:history.reduce((v,d) => v+d.pnl,0), ticket:entries[0].ticket}
             const first = entries[0], last = exits.at(-1)
@@ -90,8 +91,18 @@ export function bridge(file, login, now = Date.now, expectedServer = '') {
                     result.closedAt=last.at
                     result.exitTicket=last.ticket
                     result.exitReason=last.reason
-                    if (['stop','target'].includes(last.reason) && !r.telegramState) result.telegramState='pending'
+                    if (r.status !== 'closed' && !r.telegramState) result.telegramState='pending'
                 }
+            }
+            if (onEntry && !r.entryReported && result.status==='filled' && result.openedAt && result.openedAt >= now()-86400000) {
+                try {
+                    onEntry('mt5.'+login+'.'+r.id+'.filled',[
+                        'دمو • '+data.server+' • '+r.symbol+' • باز شد',
+                        (r.buy?'خرید':'فروش')+' • '+qty+' لات • ورود '+formatPrice(result.price),
+                        'TP '+formatPrice(r.tp)+' • SL '+formatPrice(r.sl)
+                    ].join('\n'))
+                    result.entryReported=true
+                } catch { /* The next poll retries without blocking the trading journal. */ }
             }
             if (Object.entries(result).some(([k,v]) => r[k] !== v)) {
                 Object.assign(r,result)
@@ -125,7 +136,7 @@ export function bridge(file, login, now = Date.now, expectedServer = '') {
             (buy ? !(sl<q.bid && q.ask<=priceCap && priceCap<tp) : !(sl>q.ask && q.bid>=priceCap && priceCap>tp)) ||
             Math.abs(priceCap/(buy?q.ask:q.bid)-1)>0.001) throw Error('price')
         const created = now()
-        records.push({id:randomBytes(8).toString('hex'),signal,requestID:request.requestID,
+        records.push({broker:state.server,id:randomBytes(8).toString('hex'),signal,requestID:request.requestID,
             created,expires:created+12000,symbol,buy,sl,tp,risk,priceCap,status:'queued'})
         save()
         return phone({...request,kind:'status'})
@@ -150,6 +161,37 @@ export function bridge(file, login, now = Date.now, expectedServer = '') {
     return {phone,poll,deliver}
 }
 
+// Persist only authenticated app reports. Keep a bounded receipt history across restarts.
+export function reportQueue(file,key,now=Date.now) {
+    let entries=fs.existsSync(file) ? open(key,fs.readFileSync(file)) : []
+    let busy=false
+    function commit(next) {
+        fs.writeFileSync(file+'.tmp',protect(key,next),{mode:0o600})
+        fs.renameSync(file+'.tmp',file)
+        entries=next
+    }
+    function add(id,text) {
+        if (typeof id!=='string' || !/^[a-zA-Z0-9:._-]{1,150}$/.test(id) ||
+            typeof text!=='string' || !text.trim() || text.length>3000) throw Error('invalid')
+        if (entries.some(e=>e.id===id)) return
+        const pending=entries.filter(e=>e.text)
+        if (pending.length>=250) throw Error('busy')
+        commit([...entries.filter(e=>!e.text).slice(-500),...pending,{id,text}])
+    }
+    async function deliver(send) {
+        if (busy) return
+        const event=entries.find(e=>e.text && (e.retry??0)<=now())
+        if (!event) return
+        busy=true
+        try {
+            let replacement={id:event.id}
+            try { await send(event.text) } catch { replacement={...event,retry:now()+60000} }
+            commit(entries.map(e=>e.id===event.id?replacement:e))
+        } finally { busy=false }
+    }
+    return {add,deliver}
+}
+
 export function start(dir, host) {
     const key = Buffer.from(fs.readFileSync(path.join(dir,'key'),'utf8').trim(),'base64')
     const token = fs.readFileSync(path.join(dir,'ea'),'utf8').trim()
@@ -157,20 +199,29 @@ export function start(dir, host) {
     const login = Number(fs.readFileSync(path.join(dir,'login'),'utf8'))
     const serverFile = path.join(dir,'server')
     const expectedServer = fs.existsSync(serverFile) ? fs.readFileSync(serverFile,'utf8').trim() : ''
-    const service = bridge(path.join(dir,'journal-'+login+'.json'),login,Date.now,expectedServer)
     const configFile=path.join(dir,'telegram-'+login+'.bin')
     let telegram=fs.existsSync(configFile) ? open(key,fs.readFileSync(configFile)) : null
+    const reportPath=path.join(dir,'venue-alerts-'+login+'.bin')
+    const queue=reportQueue(reportPath,key)
+    const service = bridge(path.join(dir,'journal-'+login+'.json'),login,Date.now,expectedServer,queue.add)
+    async function sendText(text) {
+        const res=await fetch('https://api.telegram.org/bot'+telegram.token+'/sendMessage',{
+            method:'POST',headers:{'Content-Type':'application/json'},redirect:'error',
+            body:JSON.stringify({chat_id:telegram.chat,text}),signal:AbortSignal.timeout(10000)})
+        if (!res.ok || !(await res.json()).ok) throw Error('delivery')
+    }
+    setInterval(()=>{
+        if (telegram) queue.deliver(sendText).catch(()=>console.error('Report queue failed'))
+    },5000).unref()
     setInterval(()=>{
         if (!telegram) return
         service.deliver(async r=>{
-            const label=r.exitReason==='target'?'✅ حد سود':'🛑 حد ضرر'
-            const text=[label+' • دموی MT5',r.symbol+' • '+(r.buy?'خرید':'فروش')+' • '+r.lots+' لات',
+            const label=({target:'✅ حد سود',stop:'🛑 حد ضرر',manual:'خروج دستی',stopout:'خروج اجباری'})[r.exitReason] ?? 'بسته شد'
+            const text=[label+' • دموی MT5 • '+(r.broker || expectedServer || 'کارگزار نامشخص'),r.symbol+' • '+(r.buy?'خرید':'فروش')+' • '+r.lots+' لات',
                 'ورود '+formatPrice(r.price)+' • خروج '+formatPrice(r.exitPrice),
+                'TP '+formatPrice(r.tp)+' • SL '+formatPrice(r.sl),
                 'سود و زیان خالص '+r.pnl.toFixed(2)+' دلار','شماره خروج '+r.exitTicket].join('\n')
-            const res=await fetch('https://api.telegram.org/bot'+telegram.token+'/sendMessage',{
-                method:'POST',headers:{'Content-Type':'application/json'},redirect:'error',
-                body:JSON.stringify({chat_id:telegram.chat,text}),signal:AbortSignal.timeout(10000)})
-            if (!res.ok || !(await res.json()).ok) throw Error('delivery')
+            await sendText(text)
         }).catch(()=>console.error('Demo alert persistence failed'))
     },3000).unref()
     function listen(address, port, agent) {
@@ -193,6 +244,11 @@ export function start(dir, host) {
                     Math.abs(Date.now()-request.time)>15000) throw Error()
                 let response
                 try {
+                    if (request.kind==='venueReport') {
+                        if (!telegram) throw Error('unconfigured')
+                        queue.add(request.reportID,request.report)
+                        request.kind='status'
+                    }
                     if (request.kind==='telegram') {
                         const {token,chat}=request
                         if (typeof token!=='string' || typeof chat!=='string' ||

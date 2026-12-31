@@ -147,8 +147,13 @@ struct MT5Journal: View {
     var body: some View {
         List {
             MT5AccountSections(showAllQuotes: $showAllQuotes)
-            DemoReport(records: store.records, manual: true)
-            DemoReport(records: store.records, manual: false)
+            let groups = Dictionary(grouping: store.records) { $0.broker ?? "بروکر ثبت‌نشده • سوابق قدیمی" }
+            ForEach(groups.keys.sorted(), id: \.self) { broker in
+                let rows = groups[broker] ?? []
+                DemoReport(records: rows, manual: true, broker: broker)
+                DemoReport(records: rows, manual: false, broker: broker)
+            }
+            if !store.paired { NavigationLink("اتصال متاتریدر") { MT5SettingsView() } }
         }
         .navigationTitle("ژورنال دموی متاتریدر")
         .environment(\.layoutDirection, .rightToLeft)
@@ -604,27 +609,33 @@ private struct ManualDemoTicket: View {
 private struct DemoReport: View {
     let records: [MT5Record]
     let manual: Bool
+    let broker: String
 
     var body: some View {
         let items = records.filter { $0.signal.hasPrefix("manual:") == manual }
         let closed = items.filter { $0.status == "closed" }
         let filled = items.filter { $0.status == "filled" }
-        let net = closed.reduce(0.0) { $0 + ($1.pnl ?? 0) }
+        let amounts = closed.compactMap(\.pnl)
+        let net = amounts.reduce(0,+)
         Section {
             if items.isEmpty {
                 Text("هنوز سفارشی ثبت نشده است.").foregroundStyle(.secondary)
             } else {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("باز \(filled.count) • بسته \(closed.count) • سایر سفارش‌ها \(items.count - filled.count - closed.count)")
-                    Text("تارگت \(closed.filter { $0.exitReason == "target" }.count) • استاپ \(closed.filter { $0.exitReason == "stop" }.count)")
-                    LabeledContent("خالص معاملات بسته", value: "\(mtNumber(net)) دلار")
+                    Text("ورود ثبت‌شده بدون خروج نهایی \(filled.count) • بسته \(closed.count) • سایر سفارش‌ها \(items.count - filled.count - closed.count)")
+                    let targetCount = closed.filter { $0.exitReason == "target" }.count
+                    let stopCount = closed.filter { $0.exitReason == "stop" }.count
+                    let manualCount = closed.filter { $0.exitReason == "manual" }.count
+                    let stopoutCount = closed.filter { $0.exitReason == "stopout" }.count
+                    Text("تارگت \(targetCount) • استاپ \(stopCount) • دستی \(manualCount)\(stopoutCount > 0 ? " • اجباری \(stopoutCount)" : "")")
+                    LabeledContent("خالص معاملات بسته", value: amounts.count == closed.count ? "\(mtNumber(net)) دلار" : "اطلاعات ناقص")
                         .bold().foregroundStyle(net < 0 ? Color.red : .primary)
                 }
                 .font(.subheadline.monospacedDigit())
                 ForEach(items) { item in MT5RecordView(record: item) }
             }
         } header: {
-            Text(manual ? "معاملات دستی دمو" : "معاملات سیگنال‌های دمو")
+            Text("\(broker) • \(manual ? "دستی" : "سیگنال") • دمو")
         } footer: {
             Text("از ۳۰۰ سفارش اخیر دمو • مبالغ به دلار")
         }
@@ -639,7 +650,7 @@ private struct DemoAlertSettings: View {
     @State private var saving = false
 
     var body: some View {
-        Section("هشدار حد سود و ضرر دمو") {
+        Section("هشدار معاملات و گزارش تلگرام") {
             DisclosureGroup(store.telegramConfigured ? "تلگرام تنظیم شده • تغییر مقصد" : "تنظیم تلگرام") {
                 SecureField("توکن ربات تلگرام", text: $token)
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
@@ -846,7 +857,7 @@ struct NobitexPanel: View {
             }
 
             if !store.receipts.isEmpty {
-                Section("سفارش‌های ارسال‌شده در این نشست") {
+                Section("رسید سفارش‌های ثبت‌شده در اپ") {
                     ForEach(store.receipts) { receipt in
                         VStack(alignment: .leading, spacing: 4) {
                             HStack {
@@ -1463,5 +1474,1189 @@ struct NobitexManualOrderSheet: View {
                 .disabled(store.submitting)
             }
         }
+    }
+}
+
+struct VenueJournalSection: View {
+    var chartBaseURL: String = MarketDefaults.baseURL
+    private let nb = NobitexStore.shared
+    private let mt = MT5Store.shared
+
+    var body: some View {
+        Section("معاملات حساب‌ها") {
+            NavigationLink {
+                NobitexJournalView(chartBaseURL: chartBaseURL)
+            } label: {
+                VStack(alignment: .leading, spacing: 5) {
+                    Label("نوبیتکس • تعهدی واقعی", systemImage: "building.columns")
+                    if !nb.authenticated {
+                        Text("اتصال لازم است").font(.caption)
+                    } else if nb.journalTime == nil && nb.positions.isEmpty && nb.settled.isEmpty {
+                        Text("در انتظار تأیید وضعیت حساب").font(.caption).foregroundStyle(.orange)
+                    } else {
+                        Text("فعال \(nb.positions.count) • تسویه‌شده \(nb.settled.count)").font(.caption)
+                        VenueTotals(items: nb.positions, closed: false)
+                        if !nb.settled.isEmpty {
+                            VenueTotals(items: nb.settled, closed: true)
+                        }
+                        if !nb.journalError.isEmpty || !nb.positionsError.isEmpty {
+                            Text("آخرین به‌روزرسانی ناموفق بود؛ داده‌های ذخیره‌شده نمایش داده می‌شوند.")
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                }
+            }
+            NavigationLink {
+                MT5Journal()
+            } label: {
+                VStack(alignment: .leading, spacing: 5) {
+                    Label("متاتریدر ۵ • دمو", systemImage: "chart.bar.doc.horizontal")
+                    if let account = mt.snapshot {
+                        Text(account.server).font(.subheadline.bold())
+                        let pnl = account.positions.reduce(0) { $0 + $1.pnl }
+                        Text("باز \(account.positions.count) • شناور \(mtNumber(pnl)) USD")
+                            .font(.caption).foregroundStyle(pnl < 0 ? Color.red : .primary)
+                    } else {
+                        Text("اتصال زنده برقرار نیست • سوابق بروکرها").font(.caption)
+                    }
+                }
+            }
+            NavigationLink {
+                VenueNotificationJournal()
+            } label: {
+                Label("اعلان‌ها و گزارش تلگرام", systemImage: "bell.badge")
+            }
+        }
+        Section {
+            Text("فوروارد شبیه‌سازی‌شده").font(.headline)
+            Text("آمار زیر فقط برای سیگنال‌های شبیه‌سازی‌شده است. حساب‌های بالا جدا محاسبه می‌شوند.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+}
+
+private enum JournalDisplay {
+    static let clock: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "fa_IR")
+        formatter.calendar = Calendar(identifier: .persian)
+        formatter.timeZone = TimeZone(identifier: "Asia/Tehran")
+        formatter.dateFormat = "yyyy/MM/dd  HH:mm"
+        return formatter
+    }()
+
+    static func time(_ raw: String?) -> String {
+        guard let raw else { return "—" }
+        let date = (try? Date(raw, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)))
+            ?? (try? Date(raw, strategy: .iso8601))
+        return date.map { clock.string(from: $0) } ?? raw
+    }
+
+    static func number(_ value: Decimal, digits: Int) -> String {
+        let style = Decimal.FormatStyle(locale: Locale(identifier: "en_US"))
+        if value != 0 && abs(value) < Decimal(sign: .plus, exponent: -digits, significand: 1) {
+            return value.formatted(style.precision(.significantDigits(1...3)))
+        }
+        return value.formatted(style.precision(.fractionLength(0...digits)))
+    }
+
+    static func price(_ raw: String?) -> String {
+        guard let n = raw.flatMap(NobitexDecimal.parse) else { return "—" }
+        return number(n, digits: abs(n) >= 1000 ? 2 : 6)
+    }
+
+    static func outcome(_ n: Decimal?, currency: String) -> String {
+        guard let n else { return "نتیجه نامشخص • " + currency }
+        let label = n == 0 ? "سربه‌سر" : n > 0 ? "سود" : "زیان"
+        let rial = ["RLS", "IRR"].contains(currency)
+        let unit = rial ? "ریال" : currency == "USDT" ? "تتر" : currency
+        return "\(label)  \(number(abs(n), digits: rial ? 0 : 2)) \(unit)"
+    }
+
+    static func color(_ value: Decimal?) -> Color {
+        guard let value, value != 0 else { return .secondary }
+        return value > 0 ? .green : .red
+    }
+
+    static func exitReasonTint(_ reason: NobitexExitReason) -> Color {
+        switch reason {
+        case .takeProfit: .green
+        case .stopLoss, .liquidated: .red
+        case .combined, .expired: .orange
+        case .manual: .blue
+        case .unknown: .secondary
+        }
+    }
+
+    static func resolutionTint(_ res: NobitexOrderResolution) -> Color {
+        switch res.stage {
+        case .exitsCompletedTP, .entryFilledNoExits: .green
+        case .exitsCompletedSL, .exitsFailed, .exitsCanceled: .red
+        case .exitsCompletedCombined, .exitsPartial, .exitsArmedPending: .orange
+        case .entryPending, .entryCanceled: .secondary
+        }
+    }
+}
+
+private struct JournalPositionRow: View {
+    let p: NobitexPosition
+    let closed: Bool
+    let attribution: NobitexPositionExitAttribution
+    let onOpenChart: () -> Void
+
+    private func quote(_ title: String, price: String?, date: String?) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.caption).foregroundStyle(.secondary)
+            Text(JournalDisplay.price(price)).monospacedDigit()
+            if let date {
+                Text(JournalDisplay.time(date)).font(.caption).foregroundStyle(.secondary)
+                    .environment(\.layoutDirection, .leftToRight)
+            }
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    var body: some View {
+        let raw = closed ? p.PNL : p.unrealizedPNL
+        let result = raw.flatMap(NobitexDecimal.parse)
+        let percent = closed ? p.PNLPercent : p.unrealizedPNLPercent
+        VStack(alignment: .leading, spacing: 10) {
+            Button(action: onOpenChart) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text(p.market).bold()
+                        Text(p.direction)
+                        Spacer()
+                        if closed {
+                            let badgeText = attribution.reason == .unknown ? "علت خروج: نامشخص" : attribution.reason.title
+                            let tint = JournalDisplay.exitReasonTint(attribution.reason)
+                            Text(badgeText)
+                                .font(.caption.bold())
+                                .foregroundStyle(tint)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(tint.opacity(0.14), in: Capsule())
+                        } else {
+                            Text(p.state).font(.caption).foregroundStyle(.secondary)
+                        }
+                        Image(systemName: "chevron.forward")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                    HStack {
+                        Text(JournalDisplay.outcome(result, currency: p.dstCurrency.uppercased()))
+                        Spacer()
+                        if let ratio = percent.flatMap(NobitexDecimal.parse) {
+                            Text(verbatim: "\u{2066}\(JournalDisplay.number(ratio, digits: 2))%\u{2069}")
+                        }
+                    }.font(.headline.monospacedDigit()).foregroundStyle(JournalDisplay.color(result))
+                    HStack(alignment: .top) {
+                        quote("ورود", price: p.entryPrice, date: p.openedAt ?? p.createdAt)
+                        quote(closed ? "خروج" : "مارک", price: closed ? p.exitPrice : p.markPrice, date: closed ? p.closedAt : nil)
+                    }
+                    if !closed, let price = p.liquidationPrice {
+                        Text("قیمت لیکویید \(JournalDisplay.price(price))").foregroundStyle(.orange)
+                    }
+                    HStack(spacing: 5) {
+                        Image(systemName: "chart.xyaxis.line")
+                        Text("مشاهده چارت و نقاط خرید و فروش")
+                    }
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Color.accentColor)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            DisclosureGroup("جزئیات") {
+                LabeledContent("شناسه", value: String(p.id))
+                if closed {
+                    LabeledContent("وضعیت موقعیت", value: p.state)
+                    LabeledContent("علت خروج", value: attribution.reason.title)
+                }
+                if let raw { LabeledContent("نتیجه دقیق", value: raw + " " + p.dstCurrency.uppercased()) }
+                if let amount = p.amount { LabeledContent("حجم", value: amount) }
+                if let borrowed = p.delegatedAmount { LabeledContent("مقدار وکالت", value: borrowed) }
+                if let leverage = p.leverage { LabeledContent("اهرم", value: leverage) }
+                if let collateral = p.collateral { LabeledContent("وجه تضمین", value: collateral) }
+                if closed && attribution.hasLinkedDetails {
+                    LabeledContent("سفارش‌های خروج متصل", value: attribution.linkedOrderIDs.map(String.init).joined(separator: ", "))
+                    if attribution.tpExecutedVolume > 0 {
+                        LabeledContent("حجم خروج TP", value: NobitexExitResolver.formatVolume(attribution.tpExecutedVolume))
+                    }
+                    if attribution.slExecutedVolume > 0 {
+                        LabeledContent("حجم خروج SL", value: NobitexExitResolver.formatVolume(attribution.slExecutedVolume))
+                    }
+                    if attribution.manualExecutedVolume > 0 {
+                        LabeledContent("حجم خروج دستی", value: NobitexExitResolver.formatVolume(attribution.manualExecutedVolume))
+                    }
+                    if let avgExit = attribution.weightedExitPrice {
+                        LabeledContent("میانگین موزون خروج", value: NobitexExitResolver.formatVolume(avgExit))
+                    }
+                }
+                if let note = attribution.note, closed {
+                    Text(note).foregroundStyle(.secondary)
+                } else if closed && p.status.lowercased() == "closed" && attribution.reason == .unknown {
+                    Text("پیوند شناسه‌دار بین این موقعیت و سفارش خروج در پاسخ نوبیتکس نیست؛ علت خروج «نامشخص» ثبت شده است.")
+                        .foregroundStyle(.secondary)
+                }
+            }.font(.caption)
+        }.font(.subheadline).padding(.vertical, 5)
+    }
+}
+
+private struct VenueTotals: View {
+    let items: [NobitexPosition]
+    let closed: Bool
+    private let nb = NobitexStore.shared
+
+    private func exitBreakdownText(for group: [NobitexPosition]) -> String? {
+        guard closed, !group.isEmpty else { return nil }
+        let reasons = group.map { nb.exitAttribution(for: $0).reason }
+        let buckets: [(String, NobitexExitReason)] = [
+            ("TP", .takeProfit),
+            ("SL", .stopLoss),
+            ("ترکیبی", .combined),
+            ("دستی", .manual),
+            ("لیکویید", .liquidated),
+            ("منقضی", .expired),
+            ("نامشخص", .unknown)
+        ]
+        var parts: [String] = []
+        for (label, target) in buckets {
+            let count = reasons.filter { $0 == target }.count
+            if count > 0 { parts.append("\(label) \(count)") }
+        }
+        guard !parts.isEmpty else { return nil }
+        return "علت خروج: " + parts.joined(separator: " • ")
+    }
+
+    var body: some View {
+        let groups = Dictionary(grouping: items, by: { $0.dstCurrency.uppercased() })
+        ForEach(groups.keys.sorted(), id: \.self) { currency in
+            let group = groups[currency] ?? []
+            let values = group.compactMap { (closed ? $0.PNL : $0.unrealizedPNL).flatMap(NobitexDecimal.parse) }
+            let total = values.reduce(Decimal.zero, +)
+            let net: Decimal? = values.isEmpty ? nil : total
+            VStack(alignment: .leading, spacing: 5) {
+                Text("\(closed ? "خالص قطعی" : "خالص شناور") • \(JournalDisplay.outcome(net, currency: currency))")
+                    .font(.headline.monospacedDigit()).foregroundStyle(JournalDisplay.color(net))
+                Text("\(values.filter { $0 > 0 }.count) سودده • \(values.filter { $0 < 0 }.count) زیان‌ده • \(values.count) از \(group.count) موقعیت")
+                    .font(.caption).foregroundStyle(.secondary)
+                if let breakdown = exitBreakdownText(for: group) {
+                    Text(breakdown)
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+}
+
+private struct SelectedNobitexPosition: Identifiable, Hashable {
+    let position: NobitexPosition
+    let closed: Bool
+    var id: String { "\(closed)-\(position.id)" }
+}
+
+private struct NobitexJournalView: View {
+    let chartBaseURL: String
+    private let nb = NobitexStore.shared
+    @State private var page = 0
+    @State private var selectedPosition: SelectedNobitexPosition?
+    @State private var positionToDelete: NobitexPosition?
+    @State private var receiptToDelete: NobitexOrderReceipt?
+
+    var body: some View {
+        List {
+            if !nb.authenticated {
+                NavigationLink("اتصال نوبیتکس") { NobitexPanel() }
+            } else {
+                Section {
+                    Picker("وضعیت", selection: $page) {
+                        Text("فعال (\(nb.positions.count))").tag(0)
+                        Text("تسویه (\(nb.settled.count))").tag(1)
+                        Text("سفارش‌ها").tag(2)
+                    }.pickerStyle(.segmented)
+                    if let time = nb.journalTime {
+                        LabeledContent("آخرین دریافت (تهران)", value: JournalDisplay.clock.string(from: time))
+                    }
+                    if !nb.journalError.isEmpty { Text(nb.journalError).foregroundStyle(.orange) }
+                    if !nb.positionsError.isEmpty { Text(nb.positionsError).foregroundStyle(.orange) }
+                }
+                if page == 2 {
+                    Section("سفارش‌های ثبت‌شده با این اپ") {
+                        if nb.receipts.isEmpty { Text("رسیدی ثبت نشده است.") }
+                        ForEach(nb.receipts) { r in
+                            let res = nb.resolution(for: r.orderID)
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    Text("\(r.symbol) • \(r.buy ? "خرید" : "فروش") • #\(r.orderID)").bold()
+                                    Spacer()
+                                    if let res {
+                                        let tint = JournalDisplay.resolutionTint(res)
+                                        Text(res.badgeText)
+                                            .font(.caption.bold())
+                                            .foregroundStyle(tint)
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 2)
+                                            .background(tint.opacity(0.14), in: Capsule())
+                                    }
+                                }
+                                Text(JournalDisplay.clock.string(from: r.createdAt))
+                                    .font(.caption).foregroundStyle(.secondary)
+                                Text("حجم سفارش \(r.amount) • قیمت \(r.price) • اهرم \(r.leverage)×")
+                                Text(r.hasExits ? "TP \(r.tp) • SL \(r.sl) • قیمت سفارش استاپ \(r.slLimit)" : "بدون حد سود و ضرر")
+                                if let res {
+                                    Text(res.displayText)
+                                        .foregroundStyle(JournalDisplay.resolutionTint(res))
+                                    if res.tpExecutedVolume > 0 && res.slExecutedVolume > 0 {
+                                        Text("تفکیک خروج: TP \(NobitexExitResolver.formatVolume(res.tpExecutedVolume)) + SL \(NobitexExitResolver.formatVolume(res.slExecutedVolume))")
+                                            .font(.caption).foregroundStyle(.secondary)
+                                    }
+                                } else {
+                                    Text(nb.orderUpdates[r.orderID] ?? "سفارش ثبت شده؛ اجرا هنوز بررسی نشده")
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .font(.subheadline.monospacedDigit())
+                            .padding(.vertical, 3)
+                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                Button(role: .destructive) {
+                                    receiptToDelete = r
+                                } label: {
+                                    Label("حذف", systemImage: "trash")
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let closed = page == 1
+                    let items = closed ? nb.settled : nb.positions
+                    Section {
+                        VenueTotals(items: items, closed: closed)
+                        if items.isEmpty && nb.journalTime != nil && nb.journalError.isEmpty && nb.positionsError.isEmpty {
+                            Text("موردی در این فهرست نیست.")
+                        }
+                        ForEach(items) { p in
+                            JournalPositionRow(
+                                p: p,
+                                closed: closed,
+                                attribution: nb.exitAttribution(for: p)
+                            ) {
+                                selectedPosition = SelectedNobitexPosition(position: p, closed: closed)
+                            }
+                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                Button(role: .destructive) {
+                                    positionToDelete = p
+                                } label: {
+                                    Label("حذف", systemImage: "trash")
+                                }
+                            }
+                        }
+                    } footer: {
+                        if closed ? nb.moreSettled : nb.hasMorePositions { Text("فقط صفحهٔ اول و تسویه‌های پیگیری‌شده در جمع لحاظ شده‌اند.") }
+                        Text("برای مشاهدهٔ چارت و نقاط خرید و فروش روی هر معامله بزنید و برای حذف از فهرست به سمت چپ بکشید. نوبیتکس پیوند مستقیم positionID به orderID را در تاریخچه برنمی‌گرداند؛ مگر آنکه شناسه در پاسخ موجود باشد.")
+                    }
+                }
+            }
+        }
+        .navigationTitle("نوبیتکس • واقعی")
+        .refreshable { await nb.updateJournal() }
+        .task {
+            if nb.authenticated && (nb.journalTime == nil || !nb.journalError.isEmpty || !nb.positionsError.isEmpty) {
+                await nb.updateJournal()
+            }
+        }
+        .toolbar {
+            if nb.authenticated && nb.hiddenPositionsCount > 0 {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        Button {
+                            Task { await nb.restoreHiddenPositions() }
+                        } label: {
+                            Label("بازگردانی حذف‌شده‌ها (\(nb.hiddenPositionsCount))", systemImage: "arrow.uturn.backward")
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
+                    .accessibilityLabel("گزینه‌های فهرست")
+                }
+            }
+        }
+        .navigationDestination(item: $selectedPosition) { item in
+            NobitexPositionChartView(
+                position: item.position,
+                closed: item.closed,
+                baseURL: chartBaseURL
+            )
+        }
+        .confirmationDialog(
+            "حذف معامله از فهرست؟",
+            isPresented: Binding(
+                get: { positionToDelete != nil },
+                set: { if !$0 { positionToDelete = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let target = positionToDelete {
+                Button("حذف از فهرست", role: .destructive) {
+                    nb.hidePosition(id: target.id)
+                    positionToDelete = nil
+                }
+            }
+            Button("انصراف", role: .cancel) {
+                positionToDelete = nil
+            }
+        } message: {
+            if let target = positionToDelete {
+                Text("«\(target.market)» فقط از فهرست داخل اپ حذف می‌شود و موقعیت واقعی شما در نوبیتکس بسته یا لغو نخواهد شد.")
+            }
+        }
+        .confirmationDialog(
+            "حذف رسید سفارش؟",
+            isPresented: Binding(
+                get: { receiptToDelete != nil },
+                set: { if !$0 { receiptToDelete = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let target = receiptToDelete {
+                Button("حذف رسید", role: .destructive) {
+                    nb.deleteReceipt(id: target.id)
+                    receiptToDelete = nil
+                }
+            }
+            Button("انصراف", role: .cancel) {
+                receiptToDelete = nil
+            }
+        } message: {
+            if let target = receiptToDelete {
+                Text("رسید \(target.symbol) فقط از حافظهٔ اپ حذف می‌شود و سفارش واقعی در نوبیتکس لغو نمی‌گردد.")
+            }
+        }
+    }
+}
+
+nonisolated enum NobitexChartHelper {
+    struct ChartTarget: Equatable {
+        let symbol: String
+        let priceScale: Double
+        let scaleNote: String?
+    }
+
+    static let supportedIntervals = ["5m", "15m", "30m", "4h", "1d"]
+
+    static func parseDate(_ raw: String?) -> Date? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let date = try? Date(trimmed, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)) {
+            return date
+        }
+        return try? Date(trimmed, strategy: .iso8601)
+    }
+
+    static func parseNumber(_ raw: String?) -> Double? {
+        guard let raw else { return nil }
+        if let dec = NobitexDecimal.parse(raw) {
+            let val = (dec as NSDecimalNumber).doubleValue
+            return val.isFinite ? val : nil
+        }
+        let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let val = Double(cleaned), val.isFinite else { return nil }
+        return val
+    }
+
+    static func chartTarget(for position: NobitexPosition) -> ChartTarget {
+        let src = position.srcCurrency.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let dst = position.dstCurrency.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if dst == "USDT" {
+            return ChartTarget(symbol: src + "USDT", priceScale: 1.0, scaleNote: nil)
+        }
+        if ["RLS", "IRR", "TMN"].contains(dst) {
+            if src == "USDT" {
+                let scale = dst == "TMN" ? 1.0 : 0.1
+                let note = dst == "TMN" ? nil : "نمودار USDTTMN بر حسب تومان است؛ سطوح ریالی معامله به‌صورت خودکار به تومان تبدیل و رسم شده‌اند."
+                return ChartTarget(symbol: "USDTTMN", priceScale: scale, scaleNote: note)
+            }
+            return ChartTarget(symbol: src + "IRR", priceScale: 1.0, scaleNote: nil)
+        }
+        return ChartTarget(symbol: src + dst, priceScale: 1.0, scaleNote: nil)
+    }
+
+    static func intervalSeconds(_ interval: String) -> TimeInterval {
+        switch interval {
+        case "1m": 60
+        case "5m": 300
+        case "15m": 900
+        case "30m": 1800
+        case "1h": 3600
+        case "4h": 14400
+        case "1d": 86400
+        case "1w": 604800
+        case "1M": 2592000
+        default: 300
+        }
+    }
+
+    static func bestInitialInterval(entryDate: Date?, exitDate: Date?, now: Date = Date()) -> String {
+        let reference = entryDate ?? exitDate ?? now
+        let age = max(0, now.timeIntervalSince(reference))
+        let duration = max(0, (exitDate ?? now).timeIntervalSince(reference))
+        if age <= 850 * 300 {
+            return duration > 6 * 3600 ? "15m" : "5m"
+        }
+        if age <= 850 * 900 {
+            return "15m"
+        }
+        if age <= 850 * 1800 {
+            return "30m"
+        }
+        if age <= 850 * 14400 {
+            return "4h"
+        }
+        return "1d"
+    }
+
+    static func linkedTPSL(
+        for position: NobitexPosition,
+        receipts: [NobitexOrderReceipt],
+        linkedOrders: [NobitexLinkedOrder]
+    ) -> (tp: Double?, sl: Double?) {
+        let isBuy = position.side.lowercased() == "buy"
+        let entry = parseNumber(position.entryPrice)
+
+        var tp: Double?
+        var sl: Double?
+
+        if let entryOrderId = position.entryOrderId,
+           let receipt = receipts.first(where: { Int($0.orderID) == entryOrderId && $0.hasExits }) {
+            tp = parseNumber(receipt.tp)
+            sl = parseNumber(receipt.sl)
+        }
+
+        if tp == nil || sl == nil {
+            let orders = linkedOrders.isEmpty ? (position.orders ?? []) : linkedOrders
+            for order in orders {
+                let exec = (order.execution ?? "").lowercased()
+                let isExitOrder = order.isKnownExitLeg == true
+                    || (order.side != nil && order.side?.lowercased() != position.side.lowercased())
+                guard isExitOrder else { continue }
+                if exec.contains("stop") {
+                    if sl == nil {
+                        sl = parseNumber(order.param1) ?? parseNumber(order.price)
+                    }
+                } else {
+                    if tp == nil {
+                        tp = parseNumber(order.price)
+                    }
+                }
+            }
+        }
+
+        if let entry, entry > 0 {
+            if let t = tp, !(isBuy ? t > entry : t < entry) { tp = nil }
+            if let s = sl, !(isBuy ? s < entry : s > entry) { sl = nil }
+        }
+        return (tp, sl)
+    }
+}
+
+private struct NobitexLiveQuoteCard: View {
+    let entryPriceText: String?
+    let entryPrice: Double?
+    let isBuy: Bool
+    let dstCurrency: String
+    @ObservedObject var cell: MarketDataService.SymbolQuoteCell
+    let fallbackPrice: Double?
+    let priceScale: Double
+
+    private var liveChartPrice: Double? {
+        if let quote = cell.quote?.price, quote.isFinite, quote > 0 {
+            return quote
+        }
+        if let fallbackPrice, fallbackPrice.isFinite, fallbackPrice > 0 {
+            return fallbackPrice
+        }
+        return nil
+    }
+
+    var body: some View {
+        if let liveChartPrice {
+            let displayLive = priceScale > 0 && priceScale != 1 ? liveChartPrice / priceScale : liveChartPrice
+            let movePct: Double? = if let entryPrice, entryPrice > 0 {
+                (isBuy ? (displayLive - entryPrice) : (entryPrice - displayLive)) / entryPrice * 100
+            } else {
+                nil
+            }
+            let tint: Color = if let movePct {
+                movePct > 0 ? ChartPalette.up : movePct < 0 ? ChartPalette.down : .secondary
+            } else {
+                .primary
+            }
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("قیمت لحظه‌ای بازار")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text("\(PriceFormatterHelper.format(displayLive, reference: entryPriceText)) \(dstCurrency)")
+                        .font(.subheadline.weight(.bold).monospacedDigit())
+                        .environment(\.layoutDirection, .leftToRight)
+                }
+                Spacer()
+                if let movePct {
+                    Text(String(format: "%+.2f%%", movePct))
+                        .font(.subheadline.weight(.bold).monospacedDigit())
+                        .foregroundStyle(tint)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(tint.opacity(0.14), in: Capsule())
+                        .environment(\.layoutDirection, .leftToRight)
+                }
+            }
+            .padding(12)
+            .background(tint.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+        }
+    }
+}
+
+private struct NobitexPositionChartView: View {
+    let position: NobitexPosition
+    let closed: Bool
+    let baseURL: String
+
+    private let nb = NobitexStore.shared
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
+    @StateObject private var feed = CandleFeed()
+    @State private var interval: String
+    @State private var isChartInteracting = false
+    @State private var showDeleteConfirm = false
+
+    init(position: NobitexPosition, closed: Bool, baseURL: String) {
+        self.position = position
+        self.closed = closed
+        self.baseURL = baseURL
+        let entryDate = NobitexChartHelper.parseDate(position.openedAt ?? position.createdAt)
+        let exitDate = closed ? NobitexChartHelper.parseDate(position.closedAt) : nil
+        _interval = State(initialValue: NobitexChartHelper.bestInitialInterval(entryDate: entryDate, exitDate: exitDate))
+    }
+
+    private var isBuy: Bool {
+        position.side.lowercased() == "buy"
+    }
+
+    private var dstCurrency: String {
+        position.dstCurrency.uppercased()
+    }
+
+    private var attribution: NobitexPositionExitAttribution {
+        nb.exitAttribution(for: position)
+    }
+
+    private var entryDate: Date? {
+        NobitexChartHelper.parseDate(position.openedAt ?? position.createdAt)
+    }
+
+    private var exitDate: Date? {
+        closed ? NobitexChartHelper.parseDate(position.closedAt) : nil
+    }
+
+    private var target: NobitexChartHelper.ChartTarget {
+        NobitexChartHelper.chartTarget(for: position)
+    }
+
+    private var effectiveExitPriceString: String? {
+        if closed {
+            if let exitPrice = position.exitPrice, NobitexDecimal.parse(exitPrice) != nil {
+                return exitPrice
+            }
+            if let weighted = attribution.weightedExitPrice {
+                return NobitexExitResolver.formatVolume(weighted)
+            }
+            return nil
+        }
+        return position.markPrice
+    }
+
+    private var pnlDecimal: Decimal? {
+        (closed ? position.PNL : position.unrealizedPNL).flatMap(NobitexDecimal.parse)
+    }
+
+    private var pnlPercentDecimal: Decimal? {
+        (closed ? position.PNLPercent : position.unrealizedPNLPercent).flatMap(NobitexDecimal.parse)
+    }
+
+    private var linkedTPSL: (tp: Double?, sl: Double?) {
+        NobitexChartHelper.linkedTPSL(
+            for: position,
+            receipts: nb.receipts,
+            linkedOrders: nb.positionLinkedOrders[String(position.id)] ?? []
+        )
+    }
+
+    private var forwardPosition: ForwardChartPosition? {
+        guard let rawEntry = NobitexChartHelper.parseNumber(position.entryPrice), rawEntry > 0 else {
+            return nil
+        }
+        let scale = target.priceScale
+        let entryScaled = rawEntry * scale
+        let rawExit = closed ? (NobitexChartHelper.parseNumber(position.exitPrice) ?? attribution.weightedExitPrice) : nil
+        let exitScaled = rawExit.flatMap { $0 > 0 ? $0 * scale : nil }
+        let tpsl = linkedTPSL
+        let hasValidTPSL = tpsl.tp != nil && tpsl.sl != nil
+        let stopScaled = (tpsl.sl ?? rawEntry) * scale
+        let targetScaled = (tpsl.tp ?? rawEntry) * scale
+        let entryTime = entryDate?.timeIntervalSince1970 ?? feed.candles.first?.time ?? Date().timeIntervalSince1970
+        let exitTime = closed ? exitDate?.timeIntervalSince1970 : nil
+        let isProfit: Bool? = if let pnlDecimal {
+            pnlDecimal >= 0
+        } else if let exitScaled {
+            isBuy ? (exitScaled >= entryScaled) : (exitScaled <= entryScaled)
+        } else {
+            nil
+        }
+
+        return ForwardChartPosition(
+            entryTime: entryTime,
+            entry: entryScaled,
+            stop: stopScaled,
+            target: targetScaled,
+            exitTime: exitTime,
+            exitPrice: exitScaled,
+            candleDuration: NobitexChartHelper.intervalSeconds(interval),
+            isProjection: false,
+            reportedExitPrice: nil,
+            keepsEntryFrame: false,
+            isTargetDraggable: false,
+            isStopDraggable: false,
+            showsTPStopBands: hasValidTPSL,
+            isLongSide: isBuy,
+            entryBadgeLabel: isBuy ? "خرید" : "فروش",
+            exitBadgeLabel: closed ? (isBuy ? "فروش" : "خرید") : nil,
+            isProfitExit: isProfit,
+            drawExecutionSpan: true
+        )
+    }
+
+    private var isEntryOlderThanLoadedCandles: Bool {
+        guard let entryDate, let firstCandle = feed.candles.first else { return false }
+        return entryDate.timeIntervalSince1970 < firstCandle.time
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                headerAndOutcomeCard
+                executionPointsCard
+                if !closed {
+                    NobitexLiveQuoteCard(
+                        entryPriceText: position.entryPrice,
+                        entryPrice: NobitexChartHelper.parseNumber(position.entryPrice),
+                        isBuy: isBuy,
+                        dstCurrency: dstCurrency,
+                        cell: MarketDataService.shared.cell(for: target.symbol),
+                        fallbackPrice: feed.candles.last?.close,
+                        priceScale: target.priceScale
+                    )
+                }
+                timeframeControls
+                chartSection
+                levelsAndDetailsCard
+            }
+            .padding()
+        }
+        .scrollDisabled(isChartInteracting)
+        .navigationTitle(position.market)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button(role: .destructive) {
+                    showDeleteConfirm = true
+                } label: {
+                    Image(systemName: "trash")
+                }
+                .accessibilityLabel("حذف از فهرست")
+            }
+        }
+        .confirmationDialog("حذف معامله از فهرست؟", isPresented: $showDeleteConfirm, titleVisibility: .visible) {
+            Button("حذف از فهرست", role: .destructive) {
+                nb.hidePosition(id: position.id)
+                dismiss()
+            }
+            Button("انصراف", role: .cancel) {}
+        } message: {
+            Text("«\(position.market)» فقط از فهرست داخل اپ حذف می‌شود و موقعیت واقعی شما در نوبیتکس بسته یا لغو نخواهد شد.")
+        }
+        .onChange(of: interval) { oldValue, newValue in
+            if oldValue != newValue {
+                feed.reset()
+            }
+        }
+        .refreshable {
+            await loadCandles()
+        }
+        .task(id: "\(position.id)|\(target.symbol)|\(interval)|\(baseURL)|\(scenePhase == .active)") {
+            guard scenePhase == .active else { return }
+            feed.hydrateFromCache(baseURL: baseURL, symbol: target.symbol, interval: interval, includeHistory: true)
+            await loadCandles()
+            guard !closed else { return }
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(25)) }
+                catch { return }
+                await loadCandles()
+            }
+        }
+        .task(id: "nobitex-quote|\(position.id)|\(target.symbol)|\(baseURL)|\(scenePhase == .active)|\(closed)") {
+            guard scenePhase == .active, !closed else {
+                MarketDataService.shared.setAuxiliaryStream(owner: "nobitex_detail", symbols: [])
+                return
+            }
+            MarketDataService.shared.configure(baseURL: baseURL)
+            MarketDataService.shared.setAuxiliaryStream(owner: "nobitex_detail", symbols: [target.symbol])
+            defer {
+                MarketDataService.shared.setAuxiliaryStream(owner: "nobitex_detail", symbols: [])
+            }
+            while !Task.isCancelled {
+                let isBinance = MarketDataService.isBinanceStreamable(target.symbol)
+                let quoteAge = MarketDataService.shared.cell(for: target.symbol).quote.map { Date().timeIntervalSince($0.updatedAt) } ?? .infinity
+                if !isBinance || quoteAge > 15 {
+                    await MarketDataService.shared.refreshQuotesNow(symbols: [target.symbol])
+                }
+                do { try await Task.sleep(for: .seconds(10)) }
+                catch { return }
+            }
+        }
+    }
+
+    private func loadCandles() async {
+        await feed.load(baseURL: baseURL, symbol: target.symbol, interval: interval, includeHistory: true)
+    }
+
+    private var headerAndOutcomeCard: some View {
+        let tint = JournalDisplay.color(pnlDecimal)
+        let outcomeTitle: String = if let pnlDecimal {
+            closed
+                ? (pnlDecimal > 0 ? "نتیجه معامله: سود" : pnlDecimal < 0 ? "نتیجه معامله: زیان" : "نتیجه معامله: سربه‌سر")
+                : (pnlDecimal > 0 ? "وضعیت فعلی: در سود (شناور)" : pnlDecimal < 0 ? "وضعیت فعلی: در زیان (شناور)" : "وضعیت فعلی: سربه‌سر")
+        } else {
+            closed ? "نتیجه معامله" : "موقعیت باز"
+        }
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text(position.market)
+                    .font(.title3.bold())
+                Text(isBuy ? "خرید (لانگ)" : "فروش (شورت)")
+                    .font(.caption.bold())
+                    .foregroundStyle(isBuy ? ChartPalette.up : ChartPalette.down)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background((isBuy ? ChartPalette.up : ChartPalette.down).opacity(0.14), in: Capsule())
+                Spacer()
+                if closed {
+                    let reasonTint = JournalDisplay.exitReasonTint(attribution.reason)
+                    Text(attribution.reason == .unknown ? position.state : attribution.reason.title)
+                        .font(.caption.bold())
+                        .foregroundStyle(reasonTint)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(reasonTint.opacity(0.14), in: Capsule())
+                } else {
+                    Text(position.state)
+                        .font(.caption.bold())
+                        .foregroundStyle(.blue)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.blue.opacity(0.14), in: Capsule())
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(outcomeTitle)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                HStack(alignment: .firstTextBaseline) {
+                    Text(JournalDisplay.outcome(pnlDecimal, currency: dstCurrency))
+                        .font(.title3.weight(.bold).monospacedDigit())
+                        .foregroundStyle(tint)
+                    Spacer()
+                    if let pnlPercentDecimal {
+                        Text(verbatim: "\u{2066}\(JournalDisplay.number(pnlPercentDecimal, digits: 2))%\u{2069}")
+                            .font(.headline.weight(.bold).monospacedDigit())
+                            .foregroundStyle(tint)
+                    }
+                }
+            }
+            .padding(12)
+            .background(tint.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12)
+                    .stroke(tint.opacity(0.24), lineWidth: 1)
+            )
+        }
+    }
+
+    private var executionPointsCard: some View {
+        let entryLabel = isBuy ? "نقطه خرید (ورود)" : "نقطه فروش (ورود)"
+        let exitLabel = closed ? (isBuy ? "نقطه فروش (خروج)" : "نقطه خرید (بستن)") : "قیمت مارک فعلی"
+        let exitColor: Color = closed ? ((pnlDecimal ?? 0) >= 0 ? ChartPalette.up : ChartPalette.down) : .secondary
+
+        return HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 5) {
+                    Circle().fill(Color(red: 0.14, green: 0.45, blue: 0.92)).frame(width: 8, height: 8)
+                    Text(entryLabel).font(.caption).foregroundStyle(.secondary)
+                }
+                Text(JournalDisplay.price(position.entryPrice))
+                    .font(.subheadline.weight(.bold).monospacedDigit())
+                Text(JournalDisplay.time(position.openedAt ?? position.createdAt))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .environment(\.layoutDirection, .leftToRight)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(10)
+            .background(Color.blue.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 5) {
+                    Circle().fill(exitColor).frame(width: 8, height: 8)
+                    Text(exitLabel).font(.caption).foregroundStyle(.secondary)
+                }
+                Text(JournalDisplay.price(effectiveExitPriceString))
+                    .font(.subheadline.weight(.bold).monospacedDigit())
+                    .foregroundStyle(closed ? exitColor : .primary)
+                Text(closed ? JournalDisplay.time(position.closedAt) : "موقعیت هنوز باز است")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .environment(\.layoutDirection, .leftToRight)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(10)
+            .background(exitColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+        }
+    }
+
+    private var timeframeControls: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("چارت کوین")
+                    .font(.headline)
+                Spacer()
+                Text(target.symbol)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+            }
+            Picker("تایم‌فریم", selection: $interval) {
+                ForEach(NobitexChartHelper.supportedIntervals, id: \.self) { tf in
+                    Text(chartIntervalLabel(tf)).tag(tf)
+                }
+            }
+            .pickerStyle(.segmented)
+        }
+    }
+
+    @ViewBuilder
+    private var chartSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if feed.candles.count >= 2 {
+                CandleChartCanvas(
+                    candles: feed.candles,
+                    interval: interval,
+                    symbol: target.symbol,
+                    position: forwardPosition,
+                    focusTime: nil,
+                    drawingContext: "nobitex_\(position.id)",
+                    serverHeader: ServerTradeChartHeader(
+                        ticker: position.market,
+                        timeframe: chartIntervalLabel(interval),
+                        priceReference: position.entryPrice,
+                        label: "Nobitex",
+                        direction: isBuy ? "bullish" : "bearish",
+                        analysis: nil
+                    ),
+                    useLogScale: false,
+                    hidesControlsBar: true,
+                    onInteractionChange: { isChartInteracting = $0 }
+                )
+                .id("\(position.id)|\(interval)")
+                .aspectRatio(ServerChartStyle.aspectRatio, contentMode: .fit)
+                .environment(\.layoutDirection, .leftToRight)
+                .clipShape(.rect(cornerRadius: 12))
+
+                HStack(spacing: 12) {
+                    Label(isBuy ? "ورود (خرید)" : "ورود (فروش)", systemImage: "circle.fill")
+                        .foregroundStyle(Color(red: 0.14, green: 0.45, blue: 0.92))
+                    if closed {
+                        let win = (pnlDecimal ?? 0) >= 0
+                        Label(
+                            "\(isBuy ? "خروج (فروش)" : "خروج (خرید)") • \(win ? "سود" : "زیان")",
+                            systemImage: "circle.fill"
+                        )
+                        .foregroundStyle(win ? ChartPalette.up : ChartPalette.down)
+                    }
+                    Spacer()
+                    Text("نگه داشتن: خط‌کش قیمت")
+                        .foregroundStyle(.secondary)
+                }
+                .font(.caption2.weight(.medium))
+
+                if isEntryOlderThanLoadedCandles {
+                    let higherTF = interval == "5m" ? "15m" : interval == "15m" ? "30m" : interval == "30m" ? "4h" : "1d"
+                    HStack(spacing: 8) {
+                        Text("زمان ورود قبل از قدیمی‌ترین کندل این تایم‌فریم است؛ برای دیدن نقطهٔ دقیق خرید و فروش تایم‌فریم بزرگ‌تر را انتخاب کنید.")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                        if interval != "1d" {
+                            Button(chartIntervalLabel(higherTF)) {
+                                interval = higherTF
+                            }
+                            .buttonStyle(.bordered)
+                            .font(.caption.bold())
+                        }
+                    }
+                }
+
+                if let scaleNote = target.scaleNote {
+                    Text(scaleNote)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if feed.errorMessage != nil {
+                    Text("به‌روزرسانی کندل‌ها ناموفق بود.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            } else if let err = feed.errorMessage {
+                ContentUnavailableView {
+                    Label("کندل‌های چارت در دسترس نیستند", systemImage: "chart.xyaxis.line")
+                } description: {
+                    Text(err)
+                } actions: {
+                    Button("تلاش دوباره") {
+                        Task { await loadCandles() }
+                    }
+                }
+                .frame(minHeight: 200)
+            } else {
+                ProgressView("در حال دریافت چارت \(target.symbol)…")
+                    .frame(maxWidth: .infinity, minHeight: 220)
+            }
+        }
+    }
+
+    private var levelsAndDetailsCard: some View {
+        let tpsl = linkedTPSL
+        return VStack(alignment: .leading, spacing: 10) {
+            Text("جزئیات کامل معامله")
+                .font(.headline)
+
+            LabeledContent("شناسه موقعیت", value: "#\(position.id)")
+            LabeledContent("وضعیت", value: position.state)
+            if closed {
+                LabeledContent("علت خروج", value: attribution.reason.title)
+            }
+            if let entry = position.entryPrice {
+                LabeledContent("قیمت ورود", value: "\(JournalDisplay.price(entry)) \(dstCurrency)")
+            }
+            if let exitStr = effectiveExitPriceString {
+                LabeledContent(closed ? "قیمت خروج" : "قیمت مارک", value: "\(JournalDisplay.price(exitStr)) \(dstCurrency)")
+            }
+            if let tp = tpsl.tp {
+                LabeledContent("حد سود (TP)", value: "\(PriceFormatterHelper.format(tp, reference: position.entryPrice)) \(dstCurrency)")
+                    .foregroundStyle(ChartPalette.up)
+            }
+            if let sl = tpsl.sl {
+                LabeledContent("حد ضرر (SL)", value: "\(PriceFormatterHelper.format(sl, reference: position.entryPrice)) \(dstCurrency)")
+                    .foregroundStyle(ChartPalette.down)
+            }
+            if let liq = position.liquidationPrice {
+                LabeledContent("قیمت لیکویید", value: "\(JournalDisplay.price(liq)) \(dstCurrency)")
+                    .foregroundStyle(.orange)
+            }
+            if let amount = position.amount {
+                LabeledContent("حجم", value: amount)
+            }
+            if let leverage = position.leverage {
+                LabeledContent("اهرم", value: "\(leverage)×")
+            }
+            if let collateral = position.collateral {
+                LabeledContent("وجه تضمین", value: collateral)
+            }
+            if let borrowed = position.delegatedAmount {
+                LabeledContent("مقدار وکالت", value: borrowed)
+            }
+            if closed && attribution.hasLinkedDetails {
+                Divider()
+                LabeledContent("سفارش‌های خروج متصل", value: attribution.linkedOrderIDs.map(String.init).joined(separator: ", "))
+                if attribution.tpExecutedVolume > 0 {
+                    LabeledContent("حجم خروج TP", value: NobitexExitResolver.formatVolume(attribution.tpExecutedVolume))
+                }
+                if attribution.slExecutedVolume > 0 {
+                    LabeledContent("حجم خروج SL", value: NobitexExitResolver.formatVolume(attribution.slExecutedVolume))
+                }
+                if attribution.manualExecutedVolume > 0 {
+                    LabeledContent("حجم خروج دستی", value: NobitexExitResolver.formatVolume(attribution.manualExecutedVolume))
+                }
+                if let avgExit = attribution.weightedExitPrice {
+                    LabeledContent("میانگین موزون خروج", value: NobitexExitResolver.formatVolume(avgExit))
+                }
+            }
+            if let note = attribution.note, closed {
+                Text(note)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .font(.subheadline)
+        .padding()
+        .background(.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+    }
+}
+
+private struct VenueNotificationJournal: View {
+    private let nb = NobitexStore.shared
+    private let mt = MT5Store.shared
+    private let alerts = VenueAlerts.shared
+    var body: some View {
+        List {
+            if mt.paired { DemoAlertSettings() }
+            else { NavigationLink("اتصال مک برای تلگرام") { MT5SettingsView() } }
+            Section {
+                Text("در انتظار تحویل به مک \(alerts.pending.count)")
+                if !alerts.status.isEmpty { Text(alerts.status).font(.caption) }
+                Button("ارسال گزارش موقعیت‌های باز به تلگرام") {
+                    Task {
+                        if nb.authenticated { await nb.updateJournal() }
+                        await mt.refresh()
+                        var lines = ["گزارش موقعیت‌های باز • " + Date().formatted()]
+                        if nb.authenticated && nb.journalError.isEmpty && nb.positionsError.isEmpty && nb.journalTime != nil {
+                            lines.append("نوبیتکس واقعی • \(nb.positions.count) فعال" + (nb.hasMorePositions ? " • صفحهٔ اول" : ""))
+                            lines += nb.positions.map { $0.report(closed: false) }
+                        } else { lines.append("نوبیتکس • وضعیت نامشخص") }
+                        if let account = mt.snapshot {
+                            lines.append("دمو • \(account.server) • \(account.positions.count) باز")
+                            for p in account.positions {
+                                lines.append("\(p.symbol) • \(p.buy ? "خرید" : "فروش") \(p.lots) لات • ورود \(p.price) • TP \(p.tp) • SL \(p.sl) • شناور \(mtNumber(p.pnl)) USD")
+                            }
+                        } else { lines.append("متاتریدر • وضعیت نامشخص") }
+                        var chunk = ""
+                        for line in lines {
+                            if chunk.utf16.count + line.utf16.count > 2700 {
+                                alerts.post(UUID().uuidString, chunk, notify: false)
+                                chunk = ""
+                            }
+                            chunk += line + "\n"
+                        }
+                        alerts.post(UUID().uuidString, chunk, notify: false)
+                    }
+                }.disabled(!mt.telegramConfigured || !mt.paired)
+            } footer: {
+                Text("برای دریافت گزارش در همان کانال، مقصد ربات مک را تنظیم کنید. پایش نوبیتکس فقط هنگام فعال بودن اپ انجام می‌شود. تغییرات در بررسی بعدی دریافت می‌شوند.")
+            }
+            Section("آخرین رویدادهای حساب‌ها") {
+                ForEach(Array(alerts.recent.enumerated()), id: \.offset) { _, event in Text(event).font(.subheadline) }
+            }
+        }.navigationTitle("گزارش و اعلان")
     }
 }

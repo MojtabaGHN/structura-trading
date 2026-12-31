@@ -1742,11 +1742,11 @@ final class MarketDataService: ObservableObject {
         return range.serverInterval
     }
 
-    /// Cache key: long ranges share one full-history entry per symbol/interval.
+    /// Cache key: share deep history across ranges that use the same symbol/interval.
     nonisolated static func cacheKey(symbol: String, range: MarketTimeRange) -> String {
         let normalized = normalize(symbol)
         let interval = interval(for: symbol, range: range)
-        return range.wantsFullHistory ? "\(normalized)|\(interval)|full" : "\(normalized)|\(range.rawValue)"
+        return range.wantsFullHistory ? "\(normalized)|\(interval)|full" : "\(normalized)|\(interval)|hist"
     }
 
     nonisolated static func chartKey(symbol: String, range: MarketTimeRange) -> String {
@@ -1778,7 +1778,7 @@ final class MarketDataService: ObservableObject {
             let parts = key.split(separator: "|", omittingEmptySubsequences: false)
             guard parts.count >= 2 else { continue }
             let keyTF: String
-            if parts.count >= 3 && parts[2] == "full" {
+            if parts.count >= 3 && (parts[2] == "full" || parts[2] == "hist") {
                 keyTF = String(parts[1])
             } else if let range = MarketTimeRange(rawValue: String(parts[1])) {
                 keyTF = Self.interval(for: symbol, range: range)
@@ -1812,15 +1812,15 @@ final class MarketDataService: ObservableObject {
         let interval = Self.interval(for: symbol, range: range)
 
         if let entry = candleCache[cacheKey], !entry.candles.isEmpty {
-            // Instant paint from memory cache; no skeleton flash for back-navigation.
-            let windowed = range.wantsFullHistory ? Self.applyWindow(range, to: entry.candles) : entry.candles
-            chart.candles = windowed
+            // Instant paint from memory cache; keep all deeper historical bars for right-panning.
+            chart.candles = entry.candles
             chart.loadedKey = chartKey
             chart.errorMessage = nil
             chart.isTransitioning = false
             chart.isLoading = false
-            // Refresh in background based on when we fetched the cache entry, not candle open time.
-            if Date().timeIntervalSince(entry.cachedAt) > Self.staleness(for: range) {
+            // Refresh in background based on when we fetched the cache entry, or if history is shallower than requested.
+            let needsDeeperHistory = range.requestLimit > 0 && entry.candles.count < min(range.requestLimit, 500)
+            if Date().timeIntervalSince(entry.cachedAt) > Self.staleness(for: range) || needsDeeperHistory {
                 refreshInBackground(symbol: symbol, range: range, interval: interval, cacheKey: cacheKey, chartKey: chartKey, requestID: requestID)
             }
             return
@@ -1829,15 +1829,17 @@ final class MarketDataService: ObservableObject {
         // Reuse fresh candles already downloaded by the Live Chart / Signals tab.
         if clearExisting, !range.wantsFullHistory, !RESTMarketDataProvider.isSyntheticCryptoIndex(symbol),
            let shared = CandleFeed.cachedCandlesForMarket(symbol: symbol, interval: interval),
-           shared.candles.count >= range.requestLimit,
+           shared.candles.count >= range.fetchLimit,
            Date().timeIntervalSince(shared.savedAt) <= Self.staleness(for: range) {
-            let window = Array(shared.candles.suffix(range.requestLimit))
-            store(window, for: cacheKey, savedAt: shared.savedAt)
-            chart.candles = window
+            store(shared.candles, for: cacheKey, savedAt: shared.savedAt)
+            chart.candles = candleCache[cacheKey]?.candles ?? Self.sanitizeCandles(shared.candles)
             chart.loadedKey = chartKey
             chart.errorMessage = nil
             chart.isTransitioning = false
             chart.isLoading = false
+            if shared.candles.count < range.requestLimit {
+                refreshInBackground(symbol: symbol, range: range, interval: interval, cacheKey: cacheKey, chartKey: chartKey, requestID: requestID)
+            }
             return
         }
 
@@ -1856,8 +1858,7 @@ final class MarketDataService: ObservableObject {
                 let fetched = try await provider.fetchCandles(symbol: symbol, interval: interval, limit: requestLimit)
                 if Task.isCancelled || chartLoadID != requestID { return }
                 store(fetched, for: cacheKey)
-                let windowed = range.wantsFullHistory ? Self.applyWindow(range, to: fetched) : fetched
-                chart.candles = windowed
+                chart.candles = candleCache[cacheKey]?.candles ?? Self.sanitizeCandles(fetched)
                 chart.loadedKey = chartKey
                 chart.isTransitioning = false
                 chart.isLoading = false
@@ -1888,9 +1889,9 @@ final class MarketDataService: ObservableObject {
                   !Task.isCancelled,
                   self.chartLoadID == requestID else { return }
             store(fetched, for: cacheKey)
-            let windowed = range.wantsFullHistory ? Self.applyWindow(range, to: fetched) : fetched
-            if chart.loadedKey == chartKey, !chart.candles.isEmpty, chart.candles != windowed {
-                chart.candles = windowed
+            let updated = candleCache[cacheKey]?.candles ?? Self.sanitizeCandles(fetched)
+            if chart.loadedKey == chartKey, !chart.candles.isEmpty, chart.candles != updated {
+                chart.candles = updated
             }
         }
     }

@@ -73,18 +73,23 @@ enum PriceFormatterHelper {
     static func format(_ value: Double, reference: String?) -> String {
         let referenceDecimals: Int
         if let reference, let dot = reference.firstIndex(of: ".") {
-            let afterDot = reference.index(after: dot)
-            referenceDecimals = reference.distance(from: afterDot, to: reference.endIndex)
+            var count = 0
+            var idx = reference.index(after: dot)
+            while idx < reference.endIndex, reference[idx].isNumber, count < 15 {
+                count += 1
+                idx = reference.index(after: idx)
+            }
+            referenceDecimals = count
         } else {
             referenceDecimals = 0
         }
-        if reference != nil && referenceDecimals == 0 && abs(value) >= 100 {
+        if abs(value) >= 100 && abs(value - value.rounded()) < 1e-6 {
             return value.formatted(integerStyle)
         }
         let significantDecimals = value != 0 && abs(value) < 1 ? Int(ceil(-log10(abs(value)))) + 3 : 4
         let decimals = min(referenceDecimals, 15)
         let extra = min(max(decimals + 3, significantDecimals, 4), 15)
-        return value.formatted(.number.grouping(.never).precision(.fractionLength(decimals...extra)))
+        return value.formatted(.number.grouping(.never).precision(.fractionLength(0...extra)))
     }
 }
 
@@ -1058,13 +1063,7 @@ struct TradesJournalView: View {
         let sortedTrades = store.cachedSortedAllTrades
         NavigationStack(path: $navPath) {
             List {
-                if MT5Store.shared.paired {
-                    NavigationLink {
-                        MT5Journal()
-                    } label: {
-                        Label("گزارش معاملات دمو • متاتریدر ۵", systemImage: "chart.bar.doc.horizontal")
-                    }
-                }
+                VenueJournalSection(chartBaseURL: chartBaseURL)
                 if let error = store.serverSyncError {
                     Section {
                         Label(error, systemImage: "exclamationmark.triangle.fill")
@@ -1101,7 +1100,7 @@ struct TradesJournalView: View {
                         }
                     } header: {
                         HStack {
-                            Text("معامله‌ها")
+                            Text("معامله‌های شبیه‌سازی‌شده")
                             Spacer()
                             if let date = store.lastServerSync {
                                 Text("به‌روزرسانی \(date, format: .dateTime.hour().minute())")
@@ -1547,6 +1546,10 @@ struct TradesJournalView: View {
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
+                Text("شبیه‌سازی")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
                 Text(trade.ticker)
                     .font(.subheadline.weight(.bold).monospaced())
                     .environment(\.layoutDirection, .leftToRight)

@@ -119,7 +119,7 @@ final class AppNotificationDelegate: NSObject, UIApplicationDelegate, UNUserNoti
     }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
-        notification.request.identifier.hasPrefix("mt5.close.") ? [.banner, .sound, .list] : []
+        (notification.request.identifier.hasPrefix("mt5.close.") || notification.request.identifier.hasPrefix("venue.")) ? [.banner, .sound, .list] : []
     }
 }
 
@@ -131,6 +131,11 @@ final class AppNotificationDelegate: NSObject, UIApplicationDelegate, UNUserNoti
     var body: some Scene {
         WindowGroup {
             ContentView()
+                .task(id: phase == .active && NobitexStore.shared.authenticated) {
+                    guard phase == .active, NobitexStore.shared.authenticated else { return }
+                    if !MT5Store.shared.paired { await AppNotificationDelegate.requestAuthorization() }
+                    await NobitexStore.shared.watchJournal()
+                }
                 .task(id: phase == .active && MT5Store.shared.paired) {
                     guard phase == .active, MT5Store.shared.paired else { return }
                     await AppNotificationDelegate.requestAuthorization()

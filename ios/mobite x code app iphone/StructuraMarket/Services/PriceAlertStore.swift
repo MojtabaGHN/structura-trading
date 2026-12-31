@@ -277,7 +277,7 @@ struct SymbolPriceAlertsSheet: View {
                     HStack(spacing: 8) {
                         Text("قیمت هدف")
                         Spacer()
-                        TextField(currentPrice.map { MarketFormat.price($0, symbol: symbol) } ?? "0.00", text: $priceText)
+                        TextField(currentPrice.map { MarketFormat.price($0, symbol: symbol) } ?? "0", text: $priceText)
                             .keyboardType(.decimalPad)
                             .multilineTextAlignment(.trailing)
                             .font(.marketPrice(15, weight: .semibold))
@@ -440,10 +440,12 @@ struct SymbolPriceAlertsSheet: View {
     }
 
     private static func editableNumber(_ value: Double, symbol: MarketSymbol) -> String {
-        if symbol.isIranStock { return String(format: "%.0f", value) }
-        if value >= 1000 { return String(format: "%.2f", value) }
-        if value >= 1 { return String(format: "%.4f", value) }
-        return String(format: "%.6f", value)
+        if symbol.isIranStock || (symbol.isRialOrToman && abs(value) >= 10) { return String(format: "%.0f", value) }
+        let raw: String
+        if value >= 1000 { raw = String(format: "%.2f", value) }
+        else if value >= 1 { raw = String(format: "%.4f", value) }
+        else { raw = String(format: "%.6f", value) }
+        return MarketFormat.trimTrailingDecimalZeros(raw)
     }
 }
 

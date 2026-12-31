@@ -58,6 +58,7 @@ struct MT5Snapshot: Codable {
 
 struct MT5Record: Codable, Identifiable, Equatable {
     let id, signal, symbol, status: String
+    let broker: String?
     let buy: Bool
     let created, risk, sl, tp: Double
     let lots, price, pnl: Double?
@@ -262,7 +263,11 @@ final class MT5Store {
         guard telegramConfigured else { throw MT5Error("نسخهٔ سرویس مک را بررسی کنید.") }
     }
 
-    private func exchange(_ plan: MT5Plan?, telegram: (String, String)? = nil) async throws {
+    func report(_ id: String, text: String) async throws {
+        try await exchange(nil, report: (id,text))
+    }
+
+    private func exchange(_ plan: MT5Plan?, telegram: (String, String)? = nil, report: (String, String)? = nil) async throws {
         let (url, key) = try parse(pairing() ?? "")
         let current = revision
         let requestID = UUID().uuidString
@@ -271,6 +276,11 @@ final class MT5Store {
             "time": Date().timeIntervalSince1970 * 1000,
             "requestID": requestID
         ]
+        if let report {
+            body["kind"] = "venueReport"
+            body["reportID"] = report.0
+            body["report"] = report.1
+        }
         if let telegram {
             body["kind"] = "telegram"
             body["token"] = telegram.0
@@ -292,7 +302,11 @@ final class MT5Store {
         let (data, _) = try await session.data(for: request)
         let clear = try AES.GCM.open(AES.GCM.SealedBox(combined: data), using: key)
         let reply = try JSONDecoder().decode(Response.self, from: clear)
-        guard current == revision, reply.requestID == requestID else { return }
+        guard current == revision, reply.requestID == requestID else { throw URLError(.cancelled) }
+        if report != nil {
+            guard reply.error == nil, reply.telegramConfigured == true else { throw URLError(.badServerResponse) }
+            return
+        }
         if let error = reply.error {
             switch error {
             case "telegram": throw MT5Error("قالب توکن یا شناسهٔ عددی چت درست نیست.")
@@ -317,15 +331,21 @@ final class MT5Store {
             let cutoff = Date().timeIntervalSince1970 * 1000 - 86400000
             records = list
             UserDefaults.standard.set(encoded, forKey: cacheKey)
-            for item in list where item.status == "closed" && ["target", "stop"].contains(item.exitReason ?? "") {
-                guard previous[item.id]?.contains(where: { $0.exitReason == item.exitReason }) != true,
-                      previous[item.id] != nil || (item.closedAt ?? 0) > cutoff else { continue }
-                let content = UNMutableNotificationContent()
-                content.title = "دموی MT5 • \(item.symbol) • \(item.outcome)"
-                content.body = "خروج \(item.exitPrice ?? 0) • سود و زیان خالص \((item.pnl ?? 0).formatted(.number.precision(.fractionLength(2)))) دلار"
-                content.sound = .default
-                let request = UNNotificationRequest(identifier: "mt5.close." + item.id, content: content, trigger: nil)
-                try? await UNUserNotificationCenter.current().add(request)
+            for item in list where item.status == "closed" || item.status == "filled" {
+                let closed = item.status == "closed"
+                let old = previous[item.id]?.first
+                guard old?.status != item.status,
+                      old != nil || (closed ? item.closedAt : item.openedAt) ?? 0 > cutoff else { continue }
+                let venue = item.broker ?? snapshot?.server ?? brokerDisplayName
+                let title = "دمو • \(venue) • \(item.symbol) • \(closed ? item.outcome : "باز شد")"
+                let price = item.price.map { String($0) } ?? "—"
+                let lots = item.lots.map { String($0) } ?? "—"
+                var text = "\(title)\n\(item.buy ? "خرید" : "فروش") • \(lots) لات • ورود \(price) • TP \(item.tp) • SL \(item.sl)"
+                if closed {
+                    let pnl = item.pnl.map { $0.formatted(.number.precision(.fractionLength(2))) } ?? "—"
+                    text += "\nخروج \(item.exitPrice.map { String($0) } ?? "—") • خالص \(pnl) USD"
+                }
+                VenueAlerts.shared.post("mt5.\(Self.demoLogin).\(item.id).\(item.status)", text, telegram: !closed)
             }
         }
         message = snapshot == nil ? "مک متصل است. منتظر اتصال ربات به حساب دمو…" : ""
@@ -346,6 +366,7 @@ final class MT5Store {
     func watch() async {
         while !Task.isCancelled && paired {
             await refresh()
+            await VenueAlerts.shared.flush()
             do { try await Task.sleep(for: .seconds(3)) } catch { return }
         }
     }
@@ -362,6 +383,142 @@ final class MT5Store {
         catch {
             snapshot = nil
             message = (error as? MT5Error)?.text ?? "نتیجه نامشخص است. پیش از تلاش دوباره ژورنال و متاتریدر را بررسی کنید."
+        }
+    }
+}
+
+nonisolated enum VenueAlertSanitizer {
+    static func sanitizeID(_ raw: String) -> String {
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789:._-")
+        var filtered = ""
+        filtered.reserveCapacity(min(raw.count, 150))
+        for scalar in raw.unicodeScalars {
+            if allowed.contains(scalar) {
+                filtered.unicodeScalars.append(scalar)
+            } else {
+                filtered.append("_")
+            }
+            if filtered.count >= 150 { break }
+        }
+        if !filtered.isEmpty { return filtered }
+        let digest = SHA256.hash(data: Data(raw.utf8))
+        return "id." + digest.prefix(12).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func clampText(_ raw: String, limit: Int = 2800) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if trimmed.count <= limit { return trimmed }
+        return String(trimmed.prefix(max(1, limit - 1))) + "…"
+    }
+}
+
+@MainActor @Observable
+final class VenueAlerts {
+    static let shared = VenueAlerts()
+    private let storage = "forward.venue.outbox.v1"
+    private let orderStorage = "forward.venue.order.v1"
+    private let seenStorage = "forward.venue.seen.v1"
+    private var flushing = false
+    private(set) var pending: [String: String]
+    private var pendingOrder: [String]
+    private var seenOrder: [String]
+    private var seenSet: Set<String>
+    private(set) var status = ""
+    private(set) var recent: [String] = UserDefaults.standard.stringArray(forKey: "forward.venue.history") ?? []
+
+    private init() {
+        let defaults = UserDefaults.standard
+        let storedPending = defaults.dictionary(forKey: storage) as? [String: String] ?? [:]
+        var storedOrder = (defaults.stringArray(forKey: orderStorage) ?? []).filter { storedPending[$0] != nil }
+        for key in storedPending.keys.sorted() where !storedOrder.contains(key) {
+            storedOrder.append(key)
+        }
+        let storedSeen = defaults.stringArray(forKey: seenStorage) ?? []
+        self.pending = storedPending
+        self.pendingOrder = storedOrder
+        self.seenOrder = storedSeen
+        self.seenSet = Set(storedSeen)
+    }
+
+    func hasSeen(_ id: String) -> Bool {
+        seenSet.contains(VenueAlertSanitizer.sanitizeID(id))
+    }
+
+    func post(_ id: String, _ text: String, notify: Bool = true, telegram: Bool = true) {
+        guard notify || telegram else { return }
+        let safeID = VenueAlertSanitizer.sanitizeID(id)
+        let cleanText = VenueAlertSanitizer.clampText(text)
+        guard !cleanText.isEmpty, !seenSet.contains(safeID) else { return }
+
+        seenSet.insert(safeID)
+        seenOrder.append(safeID)
+        if seenOrder.count > 1000 {
+            let dropCount = seenOrder.count - 1000
+            for dropped in seenOrder.prefix(dropCount) {
+                seenSet.remove(dropped)
+            }
+            seenOrder.removeFirst(dropCount)
+        }
+        UserDefaults.standard.set(seenOrder, forKey: seenStorage)
+
+        if notify {
+            recent.insert(cleanText, at: 0)
+            recent = Array(recent.prefix(50))
+            UserDefaults.standard.set(recent, forKey: "forward.venue.history")
+            let content = UNMutableNotificationContent()
+            let parts = cleanText.split(separator: "\n", maxSplits: 1)
+            content.title = String(parts.first ?? "")
+            content.body = parts.count > 1 ? String(parts[1]) : ""
+            content.sound = .default
+            let request = UNNotificationRequest(identifier: "venue." + safeID, content: content, trigger: nil)
+            Task { try? await UNUserNotificationCenter.current().add(request) }
+        }
+        if telegram {
+            if pending[safeID] == nil {
+                pendingOrder.append(safeID)
+            }
+            pending[safeID] = cleanText
+            if pendingOrder.count > 240 {
+                let dropCount = pendingOrder.count - 240
+                for dropped in pendingOrder.prefix(dropCount) {
+                    pending.removeValue(forKey: dropped)
+                }
+                pendingOrder.removeFirst(dropCount)
+            }
+            UserDefaults.standard.set(pending, forKey: storage)
+            UserDefaults.standard.set(pendingOrder, forKey: orderStorage)
+            Task { await flush() }
+        }
+    }
+
+    func flush() async {
+        let mt = MT5Store.shared
+        guard !flushing, mt.paired, mt.telegramConfigured, !pending.isEmpty else { return }
+        flushing = true
+        defer { flushing = false }
+        while !pendingOrder.isEmpty, !Task.isCancelled {
+            let key = pendingOrder[0]
+            guard let value = pending[key] else {
+                pendingOrder.removeFirst()
+                UserDefaults.standard.set(pendingOrder, forKey: orderStorage)
+                continue
+            }
+            do {
+                try await mt.report(key, text: value)
+                pending.removeValue(forKey: key)
+                if pendingOrder.first == key {
+                    pendingOrder.removeFirst()
+                } else {
+                    pendingOrder.removeAll { $0 == key }
+                }
+                UserDefaults.standard.set(pending, forKey: storage)
+                UserDefaults.standard.set(pendingOrder, forKey: orderStorage)
+                status = "گزارش به صف تلگرام مک رسید."
+            } catch {
+                status = "ارسال به مک ناموفق بود؛ تلاش دوباره با اتصال بعدی."
+                break
+            }
         }
     }
 }

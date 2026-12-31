@@ -10,20 +10,37 @@ struct MarketFloatingTickerView: View {
     let symbol: MarketSymbol
     let cell: MarketDataService.SymbolQuoteCell
     let onTap: () -> Void
+    @AppStorage("watchlist.ticker.minimized") private var minimized = false
 
     var body: some View {
-        Button(action: onTap) {
-            HStack(spacing: 10) {
-                WatchlistAssetLogoView(symbolID: symbol.id, category: symbol.assetClass.catalogCategory, size: 30)
-                FloatingTickerQuoteFields(symbol: symbol, cell: cell)
+        HStack(spacing: 0) {
+            if minimized {
+                Spacer()
+                Button { minimized = false } label: {
+                    Image(systemName: "chart.line.uptrend.xyaxis").frame(width: 44, height: 44)
+                        .background(.regularMaterial, in: Circle())
+                }.accessibilityLabel("نمایش نوار قیمت")
+            } else {
+                Button(action: onTap) {
+                    HStack(spacing: 10) {
+                        WatchlistAssetLogoView(symbolID: symbol.id, category: symbol.assetClass.catalogCategory, size: 30)
+                        FloatingTickerQuoteFields(symbol: symbol, cell: cell)
+                    }
+                    .padding(.leading, 12).padding(.vertical, 10)
+                    .contentShape(Rectangle())
+                }
+                Button { minimized = true } label: {
+                    Image(systemName: "chevron.down").frame(width: 44, height: 44)
+                }.accessibilityLabel("جمع کردن نوار قیمت")
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .background(MarketTheme.canvas, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(MarketTheme.hairline, lineWidth: 1))
-            .shadow(color: .black.opacity(0.08), radius: 10, y: 3)
         }
         .buttonStyle(.plain)
+        .background(minimized ? Color.clear : MarketTheme.canvas, in: RoundedRectangle(cornerRadius: 14))
+        .shadow(color: .black.opacity(minimized ? 0 : 0.08), radius: 10, y: 3)
+        .simultaneousGesture(DragGesture(minimumDistance: 20).onEnded { value in
+            if value.translation.height > 20 || abs(value.translation.width) > 40 { minimized = true }
+        })
+        .animation(.snappy, value: minimized)
         .padding(.horizontal, 12)
     }
 }

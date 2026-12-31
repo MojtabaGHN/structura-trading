@@ -96,7 +96,183 @@ nonisolated struct NobitexWalletBalance: Identifiable, Sendable {
     }
 }
 
-nonisolated struct NobitexPosition: Decodable, Identifiable, Sendable {
+nonisolated private struct NobitexFlexInt: Decodable, Sendable {
+    let value: Int?
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if let intVal = try? container.decode(Int.self) {
+            value = intVal
+        } else if let strVal = try? container.decode(String.self) {
+            value = Int(strVal.trimmingCharacters(in: .whitespacesAndNewlines))
+        } else {
+            value = nil
+        }
+    }
+}
+
+nonisolated private struct NobitexFlexString: Decodable, Sendable {
+    let value: String?
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if let strVal = try? container.decode(String.self) {
+            value = strVal
+        } else if let intVal = try? container.decode(Int.self) {
+            value = String(intVal)
+        } else if let dblVal = try? container.decode(Double.self) {
+            value = String(dblVal)
+        } else {
+            value = nil
+        }
+    }
+}
+
+nonisolated enum NobitexExitReason: String, Codable, Sendable, Equatable {
+    case takeProfit
+    case stopLoss
+    case combined
+    case manual
+    case liquidated
+    case expired
+    case unknown
+
+    var title: String {
+        switch self {
+        case .takeProfit: "حد سود (TP)"
+        case .stopLoss: "حد ضرر (SL)"
+        case .combined: "ترکیبی (TP + SL)"
+        case .manual: "خروج دستی"
+        case .liquidated: "لیکویید شد"
+        case .expired: "منقضی شد"
+        case .unknown: "نامشخص"
+        }
+    }
+
+    var shortTitle: String {
+        switch self {
+        case .takeProfit: "حد سود"
+        case .stopLoss: "حد ضرر"
+        case .combined: "ترکیبی"
+        case .manual: "خروج دستی"
+        case .liquidated: "لیکویید"
+        case .expired: "منقضی"
+        case .unknown: "نامشخص"
+        }
+    }
+}
+
+nonisolated struct NobitexLinkedOrder: Codable, Sendable, Equatable, Hashable, Identifiable {
+    let id: Int
+    let positionId: Int?
+    let side: String?
+    let execution: String?
+    let status: String?
+    let matchedAmount: String?
+    let averagePrice: String?
+    let price: String?
+    let param1: String?
+    let pairId: Int?
+    let isManualClose: Bool?
+    let isKnownExitLeg: Bool?
+
+    init(
+        id: Int,
+        positionId: Int? = nil,
+        side: String? = nil,
+        execution: String? = nil,
+        status: String? = nil,
+        matchedAmount: String? = nil,
+        averagePrice: String? = nil,
+        price: String? = nil,
+        param1: String? = nil,
+        pairId: Int? = nil,
+        isManualClose: Bool? = nil,
+        isKnownExitLeg: Bool? = nil
+    ) {
+        self.id = id
+        self.positionId = positionId
+        self.side = side
+        self.execution = execution
+        self.status = status
+        self.matchedAmount = matchedAmount
+        self.averagePrice = averagePrice
+        self.price = price
+        self.param1 = param1
+        self.pairId = pairId
+        self.isManualClose = isManualClose
+        self.isKnownExitLeg = isKnownExitLeg
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, orderId, orderID
+        case positionId, positionID
+        case side, execution, status, matchedAmount, averagePrice, price, param1, pairId
+        case isManualClose, isKnownExitLeg
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedID = (try? c.decodeIfPresent(NobitexFlexInt.self, forKey: .id)?.value)
+            ?? (try? c.decodeIfPresent(NobitexFlexInt.self, forKey: .orderId)?.value)
+            ?? (try? c.decodeIfPresent(NobitexFlexInt.self, forKey: .orderID)?.value)
+        guard let decodedID else {
+            throw DecodingError.keyNotFound(
+                CodingKeys.id,
+                DecodingError.Context(codingPath: decoder.codingPath, debugDescription: "Missing linked order id")
+            )
+        }
+        id = decodedID
+        positionId = (try? c.decodeIfPresent(NobitexFlexInt.self, forKey: .positionId)?.value)
+            ?? (try? c.decodeIfPresent(NobitexFlexInt.self, forKey: .positionID)?.value)
+        side = try? c.decodeIfPresent(String.self, forKey: .side)
+        execution = try? c.decodeIfPresent(String.self, forKey: .execution)
+        status = try? c.decodeIfPresent(String.self, forKey: .status)
+        matchedAmount = try? c.decodeIfPresent(NobitexFlexString.self, forKey: .matchedAmount)?.value
+        averagePrice = try? c.decodeIfPresent(NobitexFlexString.self, forKey: .averagePrice)?.value
+        price = try? c.decodeIfPresent(NobitexFlexString.self, forKey: .price)?.value
+        param1 = try? c.decodeIfPresent(NobitexFlexString.self, forKey: .param1)?.value
+        pairId = try? c.decodeIfPresent(NobitexFlexInt.self, forKey: .pairId)?.value
+        isManualClose = try? c.decodeIfPresent(Bool.self, forKey: .isManualClose)
+        isKnownExitLeg = try? c.decodeIfPresent(Bool.self, forKey: .isKnownExitLeg)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encodeIfPresent(positionId, forKey: .positionId)
+        try c.encodeIfPresent(side, forKey: .side)
+        try c.encodeIfPresent(execution, forKey: .execution)
+        try c.encodeIfPresent(status, forKey: .status)
+        try c.encodeIfPresent(matchedAmount, forKey: .matchedAmount)
+        try c.encodeIfPresent(averagePrice, forKey: .averagePrice)
+        try c.encodeIfPresent(price, forKey: .price)
+        try c.encodeIfPresent(param1, forKey: .param1)
+        try c.encodeIfPresent(pairId, forKey: .pairId)
+        try c.encodeIfPresent(isManualClose, forKey: .isManualClose)
+        try c.encodeIfPresent(isKnownExitLeg, forKey: .isKnownExitLeg)
+    }
+}
+
+nonisolated struct NobitexPositionExitAttribution: Codable, Sendable, Equatable {
+    let positionID: Int
+    let reason: NobitexExitReason
+    let isVerifiedByID: Bool
+    let linkedOrderIDs: [Int]
+    let tpExecutedVolume: Double
+    let slExecutedVolume: Double
+    let manualExecutedVolume: Double
+    let totalExecutedVolume: Double
+    let weightedExitPrice: Double?
+    let oppositeOCOCanceled: Bool
+    let note: String?
+
+    var hasLinkedDetails: Bool {
+        !linkedOrderIDs.isEmpty || totalExecutedVolume > 0
+    }
+}
+
+nonisolated struct NobitexPosition: Codable, Identifiable, Sendable, Hashable {
     let id: Int
     let srcCurrency, dstCurrency, side, status: String
     let leverage: String?
@@ -105,6 +281,179 @@ nonisolated struct NobitexPosition: Decodable, Identifiable, Sendable {
     let markPrice: String?
     let unrealizedPNL: String?
     let unrealizedPNLPercent: String?
+    let openedAt, closedAt, createdAt, exitPrice, PNL, PNLPercent: String?
+    let delegatedAmount, totalAsset, collateral, liquidationPrice: String?
+    let entryOrderId: Int?
+    let closeOrderId: Int?
+    let orders: [NobitexLinkedOrder]?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, srcCurrency, dstCurrency, side, status, leverage, amount
+        case entryPrice, markPrice, unrealizedPNL, unrealizedPNLPercent
+        case openedAt, closedAt, createdAt, exitPrice, PNL, PNLPercent
+        case delegatedAmount, totalAsset, collateral, liquidationPrice
+        case entryOrderId, entryOrderID, closeOrderId, closeOrderID, orders
+    }
+
+    init(
+        id: Int,
+        srcCurrency: String,
+        dstCurrency: String,
+        side: String,
+        status: String,
+        leverage: String? = nil,
+        amount: String? = nil,
+        entryPrice: String? = nil,
+        markPrice: String? = nil,
+        unrealizedPNL: String? = nil,
+        unrealizedPNLPercent: String? = nil,
+        openedAt: String? = nil,
+        closedAt: String? = nil,
+        createdAt: String? = nil,
+        exitPrice: String? = nil,
+        PNL: String? = nil,
+        PNLPercent: String? = nil,
+        delegatedAmount: String? = nil,
+        totalAsset: String? = nil,
+        collateral: String? = nil,
+        liquidationPrice: String? = nil,
+        entryOrderId: Int? = nil,
+        closeOrderId: Int? = nil,
+        orders: [NobitexLinkedOrder]? = nil
+    ) {
+        self.id = id
+        self.srcCurrency = srcCurrency
+        self.dstCurrency = dstCurrency
+        self.side = side
+        self.status = status
+        self.leverage = leverage
+        self.amount = amount
+        self.entryPrice = entryPrice
+        self.markPrice = markPrice
+        self.unrealizedPNL = unrealizedPNL
+        self.unrealizedPNLPercent = unrealizedPNLPercent
+        self.openedAt = openedAt
+        self.closedAt = closedAt
+        self.createdAt = createdAt
+        self.exitPrice = exitPrice
+        self.PNL = PNL
+        self.PNLPercent = PNLPercent
+        self.delegatedAmount = delegatedAmount
+        self.totalAsset = totalAsset
+        self.collateral = collateral
+        self.liquidationPrice = liquidationPrice
+        self.entryOrderId = entryOrderId
+        self.closeOrderId = closeOrderId
+        self.orders = orders
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(Int.self, forKey: .id)
+        srcCurrency = try c.decode(String.self, forKey: .srcCurrency)
+        dstCurrency = try c.decode(String.self, forKey: .dstCurrency)
+        side = try c.decode(String.self, forKey: .side)
+        status = try c.decode(String.self, forKey: .status)
+        leverage = try? c.decodeIfPresent(NobitexFlexString.self, forKey: .leverage)?.value
+        amount = try? c.decodeIfPresent(NobitexFlexString.self, forKey: .amount)?.value
+        entryPrice = try? c.decodeIfPresent(NobitexFlexString.self, forKey: .entryPrice)?.value
+        markPrice = try? c.decodeIfPresent(NobitexFlexString.self, forKey: .markPrice)?.value
+        unrealizedPNL = try? c.decodeIfPresent(NobitexFlexString.self, forKey: .unrealizedPNL)?.value
+        unrealizedPNLPercent = try? c.decodeIfPresent(NobitexFlexString.self, forKey: .unrealizedPNLPercent)?.value
+        openedAt = try? c.decodeIfPresent(String.self, forKey: .openedAt)
+        closedAt = try? c.decodeIfPresent(String.self, forKey: .closedAt)
+        createdAt = try? c.decodeIfPresent(String.self, forKey: .createdAt)
+        exitPrice = try? c.decodeIfPresent(NobitexFlexString.self, forKey: .exitPrice)?.value
+        PNL = try? c.decodeIfPresent(NobitexFlexString.self, forKey: .PNL)?.value
+        PNLPercent = try? c.decodeIfPresent(NobitexFlexString.self, forKey: .PNLPercent)?.value
+        delegatedAmount = try? c.decodeIfPresent(NobitexFlexString.self, forKey: .delegatedAmount)?.value
+        totalAsset = try? c.decodeIfPresent(NobitexFlexString.self, forKey: .totalAsset)?.value
+        collateral = try? c.decodeIfPresent(NobitexFlexString.self, forKey: .collateral)?.value
+        liquidationPrice = try? c.decodeIfPresent(NobitexFlexString.self, forKey: .liquidationPrice)?.value
+        entryOrderId = (try? c.decodeIfPresent(NobitexFlexInt.self, forKey: .entryOrderId)?.value)
+            ?? (try? c.decodeIfPresent(NobitexFlexInt.self, forKey: .entryOrderID)?.value)
+        closeOrderId = (try? c.decodeIfPresent(NobitexFlexInt.self, forKey: .closeOrderId)?.value)
+            ?? (try? c.decodeIfPresent(NobitexFlexInt.self, forKey: .closeOrderID)?.value)
+        orders = try? c.decodeIfPresent([NobitexLinkedOrder].self, forKey: .orders)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(srcCurrency, forKey: .srcCurrency)
+        try c.encode(dstCurrency, forKey: .dstCurrency)
+        try c.encode(side, forKey: .side)
+        try c.encode(status, forKey: .status)
+        try c.encodeIfPresent(leverage, forKey: .leverage)
+        try c.encodeIfPresent(amount, forKey: .amount)
+        try c.encodeIfPresent(entryPrice, forKey: .entryPrice)
+        try c.encodeIfPresent(markPrice, forKey: .markPrice)
+        try c.encodeIfPresent(unrealizedPNL, forKey: .unrealizedPNL)
+        try c.encodeIfPresent(unrealizedPNLPercent, forKey: .unrealizedPNLPercent)
+        try c.encodeIfPresent(openedAt, forKey: .openedAt)
+        try c.encodeIfPresent(closedAt, forKey: .closedAt)
+        try c.encodeIfPresent(createdAt, forKey: .createdAt)
+        try c.encodeIfPresent(exitPrice, forKey: .exitPrice)
+        try c.encodeIfPresent(PNL, forKey: .PNL)
+        try c.encodeIfPresent(PNLPercent, forKey: .PNLPercent)
+        try c.encodeIfPresent(delegatedAmount, forKey: .delegatedAmount)
+        try c.encodeIfPresent(totalAsset, forKey: .totalAsset)
+        try c.encodeIfPresent(collateral, forKey: .collateral)
+        try c.encodeIfPresent(liquidationPrice, forKey: .liquidationPrice)
+        try c.encodeIfPresent(entryOrderId, forKey: .entryOrderId)
+        try c.encodeIfPresent(closeOrderId, forKey: .closeOrderId)
+        try c.encodeIfPresent(orders, forKey: .orders)
+    }
+
+    var market: String { srcCurrency.uppercased() + "/" + dstCurrency.uppercased() }
+    var direction: String { side.lowercased() == "buy" ? "خرید" : "فروش" }
+    var state: String {
+        switch status.lowercased() {
+        case "open": "باز"
+        case "closed": "تسویه شد"
+        case "liquidated": "لیکویید شد"
+        case "expired": "منقضی شد"
+        default: status
+        }
+    }
+
+    func report(closed: Bool, attribution: NobitexPositionExitAttribution? = nil) -> String {
+        let unit = dstCurrency.uppercased()
+        let rawRes = closed ? PNL : unrealizedPNL
+        let rawPct = closed ? PNLPercent : unrealizedPNLPercent
+        let resFormatted = rawRes.flatMap(NobitexDecimal.parse).map(NobitexDecimal.format) ?? (rawRes ?? "—")
+        let pctFormatted = rawPct.flatMap(NobitexDecimal.parse).map { NobitexDecimal.format($0) + "%" }
+        let pnlLine: String = if let pctFormatted {
+            "سود و زیان \(closed ? "قطعی" : "شناور") \(resFormatted) \(unit) (\(pctFormatted))"
+        } else {
+            "سود و زیان \(closed ? "قطعی" : "شناور") \(resFormatted) \(unit)"
+        }
+        let entryStr = entryPrice.flatMap(NobitexDecimal.parse).map(NobitexDecimal.format) ?? (entryPrice ?? "—")
+        let priceStr = (closed ? exitPrice : markPrice).flatMap(NobitexDecimal.parse).map(NobitexDecimal.format)
+            ?? ((closed ? exitPrice : markPrice) ?? "—")
+        let size = amount.flatMap(NobitexDecimal.parse).map { "حجم " + NobitexDecimal.format($0) }
+            ?? delegatedAmount.flatMap(NobitexDecimal.parse).map { "وکالت " + NobitexDecimal.format($0) }
+            ?? "حجم نامشخص"
+
+        if closed {
+            let attr = attribution ?? NobitexExitResolver.resolvePositionExit(position: self, linkedOrders: [])
+            var reasonLine = "علت خروج: \(attr.reason.title) • \(size)"
+            if attr.isVerifiedByID && attr.totalExecutedVolume > 0 && attr.reason != .liquidated && attr.reason != .expired {
+                let volText = NobitexExitResolver.formatVolume(attr.totalExecutedVolume)
+                if attr.reason == .combined {
+                    let tpText = NobitexExitResolver.formatVolume(attr.tpExecutedVolume)
+                    let slText = NobitexExitResolver.formatVolume(attr.slExecutedVolume)
+                    reasonLine += " • حجم خروج \(volText) (TP \(tpText) + SL \(slText))"
+                } else {
+                    reasonLine += " • حجم خروج \(volText)"
+                }
+            }
+            return "نوبیتکس واقعی • \(market) • \(direction) • \(state) #\(id)\n\(reasonLine)\nورود \(entryStr) • خروج \(priceStr)\n\(pnlLine)"
+        } else {
+            let liqSuffix = liquidationPrice.flatMap(NobitexDecimal.parse).map { " • لیکویید " + NobitexDecimal.format($0) } ?? ""
+            return "نوبیتکس واقعی • \(market) • \(direction) • \(state) #\(id) • \(size)\nورود \(entryStr) • مارک \(priceStr)\(liqSuffix)\n\(pnlLine)"
+        }
+    }
 }
 
 nonisolated struct NobitexPositionsReply: Decodable, Sendable {
@@ -139,7 +488,726 @@ nonisolated struct NobitexOptionsData: Decodable, Sendable {
     let minOrders: [String: String]
 }
 
-struct NobitexOrderReceipt: Identifiable, Sendable {
+nonisolated struct NobitexPositionStatus: Decodable, Sendable { let position: NobitexPosition }
+
+nonisolated struct NobitexOrderStatus: Decodable, Sendable {
+    struct Exit: Decodable, Sendable, Equatable {
+        let status: String?
+        let orderId: Int?
+        let execution: String?
+        let matchedAmount: String?
+        let averagePrice: String?
+        let param1: String?
+        let price: String?
+        let pairId: Int?
+
+        init(
+            status: String?,
+            orderId: Int? = nil,
+            execution: String? = nil,
+            matchedAmount: String? = nil,
+            averagePrice: String? = nil,
+            param1: String? = nil,
+            price: String? = nil,
+            pairId: Int? = nil
+        ) {
+            self.status = status
+            self.orderId = orderId
+            self.execution = execution
+            self.matchedAmount = matchedAmount
+            self.averagePrice = averagePrice
+            self.param1 = param1
+            self.price = price
+            self.pairId = pairId
+        }
+    }
+
+    struct Order: Decodable, Sendable, Equatable {
+        let id: Int
+        let status, execution, matchedAmount, averagePrice: String?
+        let pairId: Int?
+        let param1, price: String?
+        let unmatchedAmount, side: String?
+        let positionId, positionID: Int?
+        let partial: Bool?
+        let exitOrders: [Exit]?
+
+        private enum CodingKeys: String, CodingKey {
+            case id, status, execution, matchedAmount, averagePrice
+            case pairId, param1, price, unmatchedAmount, side
+            case positionId, positionID, partial, exitOrders
+        }
+
+        init(
+            id: Int,
+            status: String? = nil,
+            execution: String? = nil,
+            matchedAmount: String? = nil,
+            averagePrice: String? = nil,
+            pairId: Int? = nil,
+            param1: String? = nil,
+            price: String? = nil,
+            unmatchedAmount: String? = nil,
+            side: String? = nil,
+            positionId: Int? = nil,
+            positionID: Int? = nil,
+            partial: Bool? = nil,
+            exitOrders: [Exit]? = nil
+        ) {
+            self.id = id
+            self.status = status
+            self.execution = execution
+            self.matchedAmount = matchedAmount
+            self.averagePrice = averagePrice
+            self.pairId = pairId
+            self.param1 = param1
+            self.price = price
+            self.unmatchedAmount = unmatchedAmount
+            self.side = side
+            self.positionId = positionId
+            self.positionID = positionID
+            self.partial = partial
+            self.exitOrders = exitOrders
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            id = try c.decode(Int.self, forKey: .id)
+            status = try? c.decodeIfPresent(String.self, forKey: .status)
+            execution = try? c.decodeIfPresent(String.self, forKey: .execution)
+            matchedAmount = try? c.decodeIfPresent(NobitexFlexString.self, forKey: .matchedAmount)?.value
+            averagePrice = try? c.decodeIfPresent(NobitexFlexString.self, forKey: .averagePrice)?.value
+            pairId = try? c.decodeIfPresent(NobitexFlexInt.self, forKey: .pairId)?.value
+            param1 = try? c.decodeIfPresent(NobitexFlexString.self, forKey: .param1)?.value
+            price = try? c.decodeIfPresent(NobitexFlexString.self, forKey: .price)?.value
+            unmatchedAmount = try? c.decodeIfPresent(NobitexFlexString.self, forKey: .unmatchedAmount)?.value
+            side = try? c.decodeIfPresent(String.self, forKey: .side)
+            positionId = try? c.decodeIfPresent(NobitexFlexInt.self, forKey: .positionId)?.value
+            positionID = try? c.decodeIfPresent(NobitexFlexInt.self, forKey: .positionID)?.value
+            partial = try? c.decodeIfPresent(Bool.self, forKey: .partial)
+            exitOrders = try? c.decodeIfPresent([Exit].self, forKey: .exitOrders)
+        }
+
+        var effectivePositionID: Int? { positionId ?? positionID }
+
+        // A trigger is not a fill. Only a completed, non-zero linked exit leg can establish TP/SL on that leg.
+        var confirmedExit: String? {
+            guard status == "Done", let matchedAmount, let volume = Double(matchedAmount), volume > 0 else { return nil }
+            if execution == "StopLimit" || execution == "StopMarket" || (Double(param1 ?? "") ?? 0) > 0 {
+                return "حد ضرر اجرا شد"
+            }
+            return execution == "Limit" ? "حد سود اجرا شد" : nil
+        }
+
+        func asLinkedOrder(isKnownExitLeg: Bool) -> NobitexLinkedOrder {
+            NobitexLinkedOrder(
+                id: id,
+                positionId: effectivePositionID,
+                side: side,
+                execution: execution,
+                status: status,
+                matchedAmount: matchedAmount,
+                averagePrice: averagePrice,
+                price: price,
+                param1: param1,
+                pairId: pairId,
+                isManualClose: nil,
+                isKnownExitLeg: isKnownExitLeg
+            )
+        }
+    }
+    let order: Order
+}
+
+nonisolated struct NobitexOrderResolution: Codable, Sendable, Equatable {
+    enum Stage: String, Codable, Sendable, Equatable {
+        case entryPending
+        case entryCanceled
+        case entryFilledNoExits
+        case exitsFailed
+        case exitsArmedPending
+        case exitsPartial
+        case exitsCompletedTP
+        case exitsCompletedSL
+        case exitsCompletedCombined
+        case exitsCanceled
+    }
+
+    let stage: Stage
+    let reason: NobitexExitReason?
+    let entryMatchedVolume: Double
+    let tpExecutedVolume: Double
+    let slExecutedVolume: Double
+    let otherExecutedVolume: Double
+    let totalExitVolume: Double
+    let weightedExitPrice: Double?
+    let oppositeOCOCanceled: Bool
+    let isFullExit: Bool
+    let shouldStopPolling: Bool
+    let displayText: String
+    let badgeText: String
+
+    var alertKeySuffix: String? {
+        switch stage {
+        case .exitsCompletedTP: "tp"
+        case .exitsCompletedSL: "sl"
+        case .exitsCompletedCombined: "combined"
+        case .exitsFailed: "failed"
+        case .exitsCanceled: "canceled"
+        default: nil
+        }
+    }
+}
+
+nonisolated enum NobitexExitResolver {
+    static func formatVolume(_ value: Double) -> String {
+        guard value.isFinite else { return "—" }
+        return NobitexDecimal.format(Decimal(value))
+    }
+
+    static func classifyExitLeg(
+        execution: String?,
+        param1: String?,
+        pairId: Int?,
+        isManualClose: Bool?,
+        isKnownExitLeg: Bool?
+    ) -> NobitexExitReason {
+        let exec = (execution ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if isManualClose == true && isKnownExitLeg != true && pairId == nil {
+            return .manual
+        }
+        if exec == "StopLimit" || exec == "StopMarket" || (Double(param1 ?? "") ?? 0) > 0 {
+            return .stopLoss
+        }
+        if exec == "Market" {
+            return .manual
+        }
+        if exec == "Limit" {
+            if isKnownExitLeg == true || pairId != nil {
+                return .takeProfit
+            }
+            if isManualClose == true {
+                return .manual
+            }
+            return .unknown
+        }
+        return .unknown
+    }
+
+    static func resolveOrderOutcome(
+        entry: NobitexOrderStatus.Order,
+        children: [NobitexOrderStatus.Order],
+        expectsExits: Bool
+    ) -> NobitexOrderResolution {
+        var uniqueChildren: [NobitexOrderStatus.Order] = []
+        var seenIDs: Set<Int> = [entry.id]
+        for child in children where !seenIDs.contains(child.id) {
+            seenIDs.insert(child.id)
+            uniqueChildren.append(child)
+        }
+
+        let entryMatched = max(0, Double(entry.matchedAmount ?? "") ?? 0)
+        let entryStatus = (entry.status ?? "").lowercased()
+        let entryTerminal = entryStatus == "done" || entryStatus == "canceled"
+        let amountDisplay = entry.matchedAmount.flatMap(NobitexDecimal.parse).map(NobitexDecimal.format)
+            ?? (entry.matchedAmount ?? "—")
+        let avgEntryDisplay = entry.averagePrice.flatMap(NobitexDecimal.parse).map(NobitexDecimal.format)
+            ?? (entry.averagePrice ?? "—")
+        let info = "حجم اجراشده \(amountDisplay) • میانگین \(avgEntryDisplay)"
+
+        let inlineExits = entry.exitOrders ?? []
+        let hasFailedExit = inlineExits.contains { ($0.status ?? "").lowercased() == "failed" }
+
+        var tpVol = 0.0
+        var slVol = 0.0
+        var otherVol = 0.0
+        var priceWeightedSum = 0.0
+        var priceWeightVol = 0.0
+        var activeExitCount = 0
+        var canceledZeroCount = 0
+        var hasPartialActiveExit = false
+
+        for child in uniqueChildren {
+            let childStatus = (child.status ?? "").lowercased()
+            let vol = max(0, Double(child.matchedAmount ?? "") ?? 0)
+            let isStillOpen = childStatus == "active" || childStatus == "inactive" || childStatus == "new"
+
+            if vol <= 0 {
+                if isStillOpen { activeExitCount += 1 }
+                else if childStatus == "canceled" { canceledZeroCount += 1 }
+                continue
+            }
+
+            if isStillOpen { hasPartialActiveExit = true }
+
+            let legKind = classifyExitLeg(
+                execution: child.execution,
+                param1: child.param1,
+                pairId: child.pairId,
+                isManualClose: nil,
+                isKnownExitLeg: true
+            )
+            switch legKind {
+            case .takeProfit: tpVol += vol
+            case .stopLoss: slVol += vol
+            default: otherVol += vol
+            }
+
+            if let px = (Double(child.averagePrice ?? "") ?? Double(child.price ?? "")), px.isFinite, px > 0 {
+                priceWeightedSum += px * vol
+                priceWeightVol += vol
+            }
+        }
+
+        let totalExitVol = tpVol + slVol + otherVol
+        let weightedExitPrice: Double? = priceWeightVol > 0 ? (priceWeightedSum / priceWeightVol) : nil
+        let tol = max(1e-9, entryMatched * 1e-6)
+        let exitCoversEntry = entryMatched > 0 && (totalExitVol + tol >= entryMatched)
+
+        if entryStatus == "canceled" && entryMatched <= 0 {
+            return NobitexOrderResolution(
+                stage: .entryCanceled,
+                reason: nil,
+                entryMatchedVolume: 0,
+                tpExecutedVolume: 0,
+                slExecutedVolume: 0,
+                otherExecutedVolume: 0,
+                totalExitVolume: 0,
+                weightedExitPrice: nil,
+                oppositeOCOCanceled: false,
+                isFullExit: true,
+                shouldStopPolling: true,
+                displayText: "✓ سفارش ورود لغو شد",
+                badgeText: "لغو شد"
+            )
+        }
+
+        if hasFailedExit && totalExitVol <= 0 {
+            return NobitexOrderResolution(
+                stage: .exitsFailed,
+                reason: nil,
+                entryMatchedVolume: entryMatched,
+                tpExecutedVolume: 0,
+                slExecutedVolume: 0,
+                otherExecutedVolume: 0,
+                totalExitVolume: 0,
+                weightedExitPrice: nil,
+                oppositeOCOCanceled: false,
+                isFullExit: false,
+                shouldStopPolling: entryTerminal,
+                displayText: "ثبت حد سود/ضرر ناموفق • \(info)",
+                badgeText: "ثبت حد ناموفق"
+            )
+        }
+
+        if totalExitVol > 0 {
+            let reason: NobitexExitReason
+            if (tpVol > 0 && slVol > 0) || (otherVol > 0 && (tpVol > 0 || slVol > 0)) {
+                reason = .combined
+            } else if tpVol > 0 {
+                reason = .takeProfit
+            } else if slVol > 0 {
+                reason = .stopLoss
+            } else {
+                reason = .manual
+            }
+
+            let exitPriceText = weightedExitPrice.map(formatVolume) ?? "—"
+            let exitVolText = formatVolume(totalExitVol)
+            let entryVolText = formatVolume(entryMatched)
+            let oppositeCanceled = (reason == .takeProfit || reason == .stopLoss)
+                && canceledZeroCount > 0
+                && exitCoversEntry
+                && !hasPartialActiveExit
+                && activeExitCount == 0
+
+            let full = entryTerminal && exitCoversEntry && !hasPartialActiveExit && activeExitCount == 0
+            let stopPolling = entryTerminal && (full || (!uniqueChildren.isEmpty && !hasPartialActiveExit && activeExitCount == 0))
+
+            if full {
+                switch reason {
+                case .combined:
+                    let text = "✓ خروج ترکیبی (TP \(formatVolume(tpVol)) + SL \(formatVolume(slVol))) • حجم خروج \(exitVolText) از \(entryVolText) • میانگین خروج \(exitPriceText) • \(info)"
+                    return NobitexOrderResolution(
+                        stage: .exitsCompletedCombined,
+                        reason: .combined,
+                        entryMatchedVolume: entryMatched,
+                        tpExecutedVolume: tpVol,
+                        slExecutedVolume: slVol,
+                        otherExecutedVolume: otherVol,
+                        totalExitVolume: totalExitVol,
+                        weightedExitPrice: weightedExitPrice,
+                        oppositeOCOCanceled: false,
+                        isFullExit: true,
+                        shouldStopPolling: true,
+                        displayText: text,
+                        badgeText: "خروج ترکیبی"
+                    )
+                case .takeProfit:
+                    let cancelNote = oppositeCanceled ? " • سفارش مقابل لغو شد" : ""
+                    let text = "✓ حد سود اجرا شد • خروج \(exitPriceText) • حجم خروج \(exitVolText)\(cancelNote) • \(info)"
+                    return NobitexOrderResolution(
+                        stage: .exitsCompletedTP,
+                        reason: .takeProfit,
+                        entryMatchedVolume: entryMatched,
+                        tpExecutedVolume: tpVol,
+                        slExecutedVolume: slVol,
+                        otherExecutedVolume: otherVol,
+                        totalExitVolume: totalExitVol,
+                        weightedExitPrice: weightedExitPrice,
+                        oppositeOCOCanceled: oppositeCanceled,
+                        isFullExit: true,
+                        shouldStopPolling: true,
+                        displayText: text,
+                        badgeText: "حد سود (TP)"
+                    )
+                case .stopLoss:
+                    let cancelNote = oppositeCanceled ? " • سفارش مقابل لغو شد" : ""
+                    let text = "✓ حد ضرر اجرا شد • خروج \(exitPriceText) • حجم خروج \(exitVolText)\(cancelNote) • \(info)"
+                    return NobitexOrderResolution(
+                        stage: .exitsCompletedSL,
+                        reason: .stopLoss,
+                        entryMatchedVolume: entryMatched,
+                        tpExecutedVolume: tpVol,
+                        slExecutedVolume: slVol,
+                        otherExecutedVolume: otherVol,
+                        totalExitVolume: totalExitVol,
+                        weightedExitPrice: weightedExitPrice,
+                        oppositeOCOCanceled: oppositeCanceled,
+                        isFullExit: true,
+                        shouldStopPolling: true,
+                        displayText: text,
+                        badgeText: "حد ضرر (SL)"
+                    )
+                default:
+                    let text = "✓ خروج اجرا شد • خروج \(exitPriceText) • حجم خروج \(exitVolText) • \(info)"
+                    return NobitexOrderResolution(
+                        stage: .exitsCompletedCombined,
+                        reason: reason,
+                        entryMatchedVolume: entryMatched,
+                        tpExecutedVolume: tpVol,
+                        slExecutedVolume: slVol,
+                        otherExecutedVolume: otherVol,
+                        totalExitVolume: totalExitVol,
+                        weightedExitPrice: weightedExitPrice,
+                        oppositeOCOCanceled: false,
+                        isFullExit: true,
+                        shouldStopPolling: true,
+                        displayText: text,
+                        badgeText: reason.shortTitle
+                    )
+                }
+            } else {
+                let kindLabel: String = switch reason {
+                case .combined: "خروج ترکیبی جزئی (TP \(formatVolume(tpVol)) + SL \(formatVolume(slVol)))"
+                case .takeProfit: "خروج جزئی حد سود"
+                case .stopLoss: "خروج جزئی حد ضرر"
+                default: "خروج جزئی"
+                }
+                let text = "\(kindLabel) • حجم خروج \(exitVolText) از \(entryVolText) • میانگین \(exitPriceText) • \(info)"
+                return NobitexOrderResolution(
+                    stage: .exitsPartial,
+                    reason: reason,
+                    entryMatchedVolume: entryMatched,
+                    tpExecutedVolume: tpVol,
+                    slExecutedVolume: slVol,
+                    otherExecutedVolume: otherVol,
+                    totalExitVolume: totalExitVol,
+                    weightedExitPrice: weightedExitPrice,
+                    oppositeOCOCanceled: false,
+                    isFullExit: false,
+                    shouldStopPolling: stopPolling,
+                    displayText: text,
+                    badgeText: "خروج جزئی"
+                )
+            }
+        }
+
+        if !uniqueChildren.isEmpty {
+            if activeExitCount > 0 {
+                return NobitexOrderResolution(
+                    stage: .exitsArmedPending,
+                    reason: nil,
+                    entryMatchedVolume: entryMatched,
+                    tpExecutedVolume: 0,
+                    slExecutedVolume: 0,
+                    otherExecutedVolume: 0,
+                    totalExitVolume: 0,
+                    weightedExitPrice: nil,
+                    oppositeOCOCanceled: false,
+                    isFullExit: false,
+                    shouldStopPolling: false,
+                    displayText: "شرط خروج فعال و در انتظار اجرا (هنوز معامله نشده) • \(info)",
+                    badgeText: "در انتظار خروج"
+                )
+            }
+            if uniqueChildren.allSatisfy({ ($0.status ?? "").lowercased() == "canceled" }) {
+                return NobitexOrderResolution(
+                    stage: .exitsCanceled,
+                    reason: nil,
+                    entryMatchedVolume: entryMatched,
+                    tpExecutedVolume: 0,
+                    slExecutedVolume: 0,
+                    otherExecutedVolume: 0,
+                    totalExitVolume: 0,
+                    weightedExitPrice: nil,
+                    oppositeOCOCanceled: false,
+                    isFullExit: false,
+                    shouldStopPolling: entryTerminal,
+                    displayText: "سفارش‌های خروج بدون اجرا لغو شدند • \(info)",
+                    badgeText: "خروج لغو شد"
+                )
+            }
+            return NobitexOrderResolution(
+                stage: .exitsArmedPending,
+                reason: nil,
+                entryMatchedVolume: entryMatched,
+                tpExecutedVolume: 0,
+                slExecutedVolume: 0,
+                otherExecutedVolume: 0,
+                totalExitVolume: 0,
+                weightedExitPrice: nil,
+                oppositeOCOCanceled: false,
+                isFullExit: false,
+                shouldStopPolling: false,
+                displayText: "در انتظار اجرای خروج • \(info)",
+                badgeText: "در انتظار خروج"
+            )
+        }
+
+        if entryStatus == "done" && !expectsExits && inlineExits.isEmpty {
+            return NobitexOrderResolution(
+                stage: .entryFilledNoExits,
+                reason: nil,
+                entryMatchedVolume: entryMatched,
+                tpExecutedVolume: 0,
+                slExecutedVolume: 0,
+                otherExecutedVolume: 0,
+                totalExitVolume: 0,
+                weightedExitPrice: nil,
+                oppositeOCOCanceled: false,
+                isFullExit: true,
+                shouldStopPolling: true,
+                displayText: "✓ ورود اجرا شد (بدون حد سود/ضرر) • \(info)",
+                badgeText: "ورود انجام شد"
+            )
+        }
+
+        if entryStatus == "done" && expectsExits {
+            return NobitexOrderResolution(
+                stage: .exitsArmedPending,
+                reason: nil,
+                entryMatchedVolume: entryMatched,
+                tpExecutedVolume: 0,
+                slExecutedVolume: 0,
+                otherExecutedVolume: 0,
+                totalExitVolume: 0,
+                weightedExitPrice: nil,
+                oppositeOCOCanceled: false,
+                isFullExit: false,
+                shouldStopPolling: false,
+                displayText: "ورود انجام شده • اجرای حدها تأیید نشده • \(info)",
+                badgeText: "حدها در انتظار"
+            )
+        }
+
+        return NobitexOrderResolution(
+            stage: .entryPending,
+            reason: nil,
+            entryMatchedVolume: entryMatched,
+            tpExecutedVolume: 0,
+            slExecutedVolume: 0,
+            otherExecutedVolume: 0,
+            totalExitVolume: 0,
+            weightedExitPrice: nil,
+            oppositeOCOCanceled: false,
+            isFullExit: false,
+            shouldStopPolling: false,
+            displayText: "سفارش \(entry.status ?? "—") • \(info)",
+            badgeText: "در حال بررسی"
+        )
+    }
+
+    static func resolvePositionExit(
+        position: NobitexPosition,
+        linkedOrders: [NobitexLinkedOrder]
+    ) -> NobitexPositionExitAttribution {
+        let statusLower = position.status.lowercased()
+        if statusLower == "liquidated" {
+            return NobitexPositionExitAttribution(
+                positionID: position.id,
+                reason: .liquidated,
+                isVerifiedByID: true,
+                linkedOrderIDs: [],
+                tpExecutedVolume: 0,
+                slExecutedVolume: 0,
+                manualExecutedVolume: 0,
+                totalExecutedVolume: 0,
+                weightedExitPrice: Double(position.exitPrice ?? ""),
+                oppositeOCOCanceled: false,
+                note: "بر اساس وضعیت رسمی نوبیتکس (Liquidated)"
+            )
+        }
+        if statusLower == "expired" {
+            return NobitexPositionExitAttribution(
+                positionID: position.id,
+                reason: .expired,
+                isVerifiedByID: true,
+                linkedOrderIDs: [],
+                tpExecutedVolume: 0,
+                slExecutedVolume: 0,
+                manualExecutedVolume: 0,
+                totalExecutedVolume: 0,
+                weightedExitPrice: Double(position.exitPrice ?? ""),
+                oppositeOCOCanceled: false,
+                note: "بر اساس وضعیت رسمی نوبیتکس (Expired)"
+            )
+        }
+        guard statusLower == "closed" else {
+            return NobitexPositionExitAttribution(
+                positionID: position.id,
+                reason: .unknown,
+                isVerifiedByID: false,
+                linkedOrderIDs: [],
+                tpExecutedVolume: 0,
+                slExecutedVolume: 0,
+                manualExecutedVolume: 0,
+                totalExecutedVolume: 0,
+                weightedExitPrice: nil,
+                oppositeOCOCanceled: false,
+                note: nil
+            )
+        }
+
+        // Strict non-inference rule: accept ONLY orders explicitly bound to this position ID.
+        var candidatesByID: [Int: NobitexLinkedOrder] = [:]
+        for order in (position.orders ?? []) {
+            if let explicitPos = order.positionId, explicitPos != position.id { continue }
+            candidatesByID[order.id] = order
+        }
+        for order in linkedOrders {
+            let matchesPositionID = order.positionId == position.id
+            let matchesCloseOrderID = position.closeOrderId != nil && position.closeOrderId == order.id
+            let listedOnPosition = position.orders?.contains(where: { $0.id == order.id }) ?? false
+            guard matchesPositionID || matchesCloseOrderID || listedOnPosition else { continue }
+            candidatesByID[order.id] = order
+        }
+
+        let closeOrders = candidatesByID.values.filter { order in
+            if let entryID = position.entryOrderId, order.id == entryID { return false }
+            if let s = order.side?.lowercased(), s == "open" { return false }
+            return true
+        }
+        .sorted { $0.id < $1.id }
+
+        var tpVol = 0.0
+        var slVol = 0.0
+        var manualVol = 0.0
+        var unattributedVol = 0.0
+        var priceWeightedSum = 0.0
+        var priceWeightVol = 0.0
+        var executedIDs: [Int] = []
+        var canceledZeroCount = 0
+
+        for order in closeOrders {
+            let vol = max(0, Double(order.matchedAmount ?? "") ?? 0)
+            let st = (order.status ?? "").lowercased()
+            if vol <= 0 {
+                if st == "canceled" { canceledZeroCount += 1 }
+                continue
+            }
+            executedIDs.append(order.id)
+            let isManual = order.isManualClose == true || (position.closeOrderId != nil && position.closeOrderId == order.id)
+            let kind = classifyExitLeg(
+                execution: order.execution,
+                param1: order.param1,
+                pairId: order.pairId,
+                isManualClose: isManual,
+                isKnownExitLeg: order.isKnownExitLeg
+            )
+            switch kind {
+            case .takeProfit: tpVol += vol
+            case .stopLoss: slVol += vol
+            case .manual: manualVol += vol
+            default: unattributedVol += vol
+            }
+            if let px = (Double(order.averagePrice ?? "") ?? Double(order.price ?? "")), px.isFinite, px > 0 {
+                priceWeightedSum += px * vol
+                priceWeightVol += vol
+            }
+        }
+
+        let totalExec = tpVol + slVol + manualVol + unattributedVol
+        guard totalExec > 0 else {
+            return NobitexPositionExitAttribution(
+                positionID: position.id,
+                reason: .unknown,
+                isVerifiedByID: false,
+                linkedOrderIDs: [],
+                tpExecutedVolume: 0,
+                slExecutedVolume: 0,
+                manualExecutedVolume: 0,
+                totalExecutedVolume: 0,
+                weightedExitPrice: Double(position.exitPrice ?? ""),
+                oppositeOCOCanceled: false,
+                note: "پیوند شناسه‌دار بین موقعیت و سفارش خروج در پاسخ نوبیتکس نیست."
+            )
+        }
+
+        let positionSize = max(0, Double(position.amount ?? "") ?? 0)
+        let tol = max(1e-9, positionSize * 1e-6)
+        let hasUnprovenRemainder = positionSize > 0 && (totalExec + tol < positionSize)
+        let weightedPrice = priceWeightVol > 0 ? (priceWeightedSum / priceWeightVol) : Double(position.exitPrice ?? "")
+
+        if hasUnprovenRemainder || unattributedVol > 0 {
+            let note = "فقط \(formatVolume(totalExec)) از \(formatVolume(positionSize > 0 ? positionSize : totalExec)) با شناسه معتبر تطبیق یافت؛ علت کل تسویه قطعی نیست."
+            return NobitexPositionExitAttribution(
+                positionID: position.id,
+                reason: .unknown,
+                isVerifiedByID: false,
+                linkedOrderIDs: executedIDs,
+                tpExecutedVolume: tpVol,
+                slExecutedVolume: slVol,
+                manualExecutedVolume: manualVol,
+                totalExecutedVolume: totalExec,
+                weightedExitPrice: weightedPrice,
+                oppositeOCOCanceled: false,
+                note: note
+            )
+        }
+
+        let reason: NobitexExitReason
+        let nonZeroKinds = [tpVol > 0, slVol > 0, manualVol > 0].filter { $0 }.count
+        if nonZeroKinds > 1 {
+            reason = .combined
+        } else if tpVol > 0 {
+            reason = .takeProfit
+        } else if slVol > 0 {
+            reason = .stopLoss
+        } else if manualVol > 0 {
+            reason = .manual
+        } else {
+            reason = .unknown
+        }
+
+        let oppositeCanceled = (reason == .takeProfit || reason == .stopLoss) && canceledZeroCount > 0
+        return NobitexPositionExitAttribution(
+            positionID: position.id,
+            reason: reason,
+            isVerifiedByID: reason != .unknown,
+            linkedOrderIDs: executedIDs,
+            tpExecutedVolume: tpVol,
+            slExecutedVolume: slVol,
+            manualExecutedVolume: manualVol,
+            totalExecutedVolume: totalExec,
+            weightedExitPrice: weightedPrice,
+            oppositeOCOCanceled: oppositeCanceled,
+            note: oppositeCanceled ? "سفارش مقابل در جفت OCO لغو شد." : nil
+        )
+    }
+}
+
+struct NobitexOrderReceipt: Identifiable, Sendable, Codable {
     let id: String
     let orderID: String
     let clientOrderID: String
@@ -403,9 +1471,347 @@ final class NobitexStore {
     private let redirectDelegate = NobitexNoRedirectDelegate()
     private var revision = 0
 
+    private(set) var settled: [NobitexPosition] = []
+    private(set) var moreSettled = false
+    private(set) var journalError = ""
+    private(set) var journalTime: Date?
+    private(set) var orderUpdates: [String: String] = [:]
+    private(set) var orderResolutions: [String: NobitexOrderResolution] = [:]
+    private(set) var positionLinkedOrders: [String: [NobitexLinkedOrder]] = [:]
+    private(set) var hiddenPositionIDs: Set<Int> = []
+    private var journalBusy = false
+    private var listCalls: [Date] = []
+    private var nextOrder = 0
+    private var journalKey: String {
+        guard let key = parsePrivateKey(secretSeed) else { return "" }
+        return "venue." + SHA256.hash(data: key.publicKey.rawRepresentation).prefix(12).map { String(format: "%02x", $0) }.joined()
+    }
+
+    var hiddenPositionsCount: Int { hiddenPositionIDs.count }
+
+    func hidePosition(id: Int) {
+        guard !journalKey.isEmpty else { return }
+        hiddenPositionIDs.insert(id)
+        UserDefaults.standard.set(Array(hiddenPositionIDs).sorted(), forKey: journalKey + ".hiddenPositions.v1")
+        positions.removeAll { $0.id == id }
+        settled.removeAll { $0.id == id }
+        persistPositionCaches(key: journalKey, saveSettled: true)
+    }
+
+    func restoreHiddenPositions() async {
+        guard !journalKey.isEmpty else { return }
+        hiddenPositionIDs.removeAll()
+        UserDefaults.standard.removeObject(forKey: journalKey + ".hiddenPositions.v1")
+        await refresh()
+        await updateJournal()
+    }
+
+    func deleteReceipt(id: String) {
+        guard let removed = receipts.first(where: { $0.id == id }) else { return }
+        receipts.removeAll { $0.id == id }
+        guard !journalKey.isEmpty else { return }
+        let defaults = UserDefaults.standard
+        defaults.set(try? JSONEncoder().encode(receipts), forKey: journalKey + ".orders")
+        if !receipts.contains(where: { $0.orderID == removed.orderID }) {
+            orderUpdates.removeValue(forKey: removed.orderID)
+            orderResolutions.removeValue(forKey: removed.orderID)
+            defaults.set(orderUpdates, forKey: journalKey + ".updates")
+            if let encodedRes = try? JSONEncoder().encode(orderResolutions) {
+                defaults.set(encodedRes, forKey: journalKey + ".resolutions.v1")
+            }
+        }
+    }
+
+    func resolution(for orderID: String) -> NobitexOrderResolution? {
+        orderResolutions[orderID]
+    }
+
+    func exitAttribution(for position: NobitexPosition) -> NobitexPositionExitAttribution {
+        NobitexExitResolver.resolvePositionExit(
+            position: position,
+            linkedOrders: positionLinkedOrders[String(position.id)] ?? []
+        )
+    }
+
+    private func restoreReceipts() {
+        receipts = []
+        settled = []
+        positions = []
+        orderUpdates = [:]
+        orderResolutions = [:]
+        positionLinkedOrders = [:]
+        hiddenPositionIDs = []
+        journalTime = nil
+        journalError = ""
+        guard !journalKey.isEmpty else { return }
+        let defaults = UserDefaults.standard
+        if let data = defaults.data(forKey: journalKey + ".orders") {
+            receipts = (try? JSONDecoder().decode([NobitexOrderReceipt].self, from: data)) ?? []
+        }
+        orderUpdates = defaults.dictionary(forKey: journalKey + ".updates") as? [String: String] ?? [:]
+        if let data = defaults.data(forKey: journalKey + ".resolutions.v1") {
+            orderResolutions = (try? JSONDecoder().decode([String: NobitexOrderResolution].self, from: data)) ?? [:]
+        }
+        if let data = defaults.data(forKey: journalKey + ".positionLinks.v1") {
+            positionLinkedOrders = (try? JSONDecoder().decode([String: [NobitexLinkedOrder]].self, from: data)) ?? [:]
+        }
+        let hidden = defaults.array(forKey: journalKey + ".hiddenPositions.v1") as? [Int] ?? []
+        hiddenPositionIDs = Set(hidden)
+        if let data = defaults.data(forKey: journalKey + ".positions.v1") {
+            let cached = (try? JSONDecoder().decode([NobitexPosition].self, from: data)) ?? []
+            positions = cached.filter { !hiddenPositionIDs.contains($0.id) }
+        }
+        if let data = defaults.data(forKey: journalKey + ".settled.v1") {
+            let cached = (try? JSONDecoder().decode([NobitexPosition].self, from: data)) ?? []
+            settled = cached.filter { !hiddenPositionIDs.contains($0.id) }
+        }
+        journalTime = defaults.object(forKey: journalKey + ".journalTime.v1") as? Date
+    }
+
+    private func persistPositionCaches(key: String, saveSettled: Bool) {
+        guard !key.isEmpty else { return }
+        let defaults = UserDefaults.standard
+        if let encodedPositions = try? JSONEncoder().encode(positions) {
+            defaults.set(encodedPositions, forKey: key + ".positions.v1")
+        }
+        if saveSettled {
+            if let encodedSettled = try? JSONEncoder().encode(settled) {
+                defaults.set(encodedSettled, forKey: key + ".settled.v1")
+            }
+            if let journalTime {
+                defaults.set(journalTime, forKey: key + ".journalTime.v1")
+            }
+        }
+    }
+
+    private func positionPage(_ status: String, secret: String) async throws -> NobitexPositionsReply {
+        listCalls.removeAll { Date().timeIntervalSince($0) >= 601 }
+        guard listCalls.count < 29 else { throw NobitexError("محدودیت استعلام نوبیتکس؛ کمی صبر کنید.") }
+        listCalls.append(Date())
+        let data = try await request("/positions/list?status=\(status)", authenticated: true, secretOverride: secret)
+        return try JSONDecoder().decode(NobitexPositionsReply.self, from: data)
+    }
+
+    func watchJournal() async {
+        while authenticated && !Task.isCancelled {
+            await updateJournal()
+            do { try await Task.sleep(for: .seconds(55)) } catch { return }
+        }
+    }
+
+    func updateJournal() async {
+        guard authenticated, !journalBusy, !journalKey.isEmpty else { return }
+        journalBusy = true
+        defer { journalBusy = false }
+        let key = journalKey, secret = secretSeed
+        let defaults = UserDefaults.standard
+
+        var newlyActiveForAlerts: [NobitexPosition] = []
+        var newlySettledForAlerts: [NobitexPosition] = []
+        var fetchedPositionsOK = false
+
+        do {
+            let active = try await positionPage("active", secret: secret)
+            guard key == journalKey, !Task.isCancelled else { return }
+            let hidden = hiddenPositionIDs
+            positions = active.positions.filter { !hidden.contains($0.id) }
+            hasMorePositions = active.hasNext == true
+            positionsError = ""
+            let past = try await positionPage("past", secret: secret)
+            guard key == journalKey, !Task.isCancelled else { return }
+            var history = past.positions
+            let since = defaults.object(forKey: key + ".since") as? Date
+            let prior = defaults.array(forKey: key + ".active") as? [Int]
+            let missing = Set(prior ?? []).subtracting(active.positions.map(\.id)).subtracting(history.map(\.id)).subtracting(hidden)
+            var unresolved = missing
+            for id in missing.sorted().prefix(4) {
+                guard let raw = try? await request("/positions/\(id)/status", authenticated: true, secretOverride: secret),
+                      let result = try? JSONDecoder().decode(NobitexPositionStatus.self, from: raw),
+                      result.position.id == id, result.position.PNL != nil,
+                      result.position.status.lowercased() != "open" else { continue }
+                history.append(result.position)
+                unresolved.remove(id)
+            }
+            guard key == journalKey, !Task.isCancelled else { return }
+            let settledIDs = Set(history.map(\.id))
+            positions.removeAll { settledIDs.contains($0.id) }
+            settled = history.filter { !hidden.contains($0.id) }
+            moreSettled = past.hasNext == true
+            journalTime = Date()
+            persistPositionCaches(key: key, saveSettled: true)
+            journalError = unresolved.isEmpty ? "" : "تسویهٔ بعضی موقعیت‌ها هنوز تأیید نشده است."
+            let ids = Set(active.positions.map(\.id)).subtracting(history.map(\.id))
+            let oldClosed = Set(defaults.array(forKey: key + ".closed") as? [Int] ?? [])
+            let allClosed = Set(history.map(\.id))
+            defaults.set(Array(ids.union(unresolved)), forKey: key + ".active")
+            defaults.set(Array(allClosed.union(oldClosed).sorted().suffix(1000)), forKey: key + ".closed")
+            if let prior {
+                newlyActiveForAlerts = active.positions.filter {
+                    !hidden.contains($0.id) && !prior.contains($0.id) && $0.status.lowercased() == "open" && !allClosed.contains($0.id)
+                }
+                newlySettledForAlerts = history.filter {
+                    !hidden.contains($0.id) && !oldClosed.contains($0.id) && (prior.contains($0.id) || Self.closedAfter($0.closedAt, since))
+                }
+            }
+            defaults.set(Date().addingTimeInterval(-120), forKey: key + ".since")
+            fetchedPositionsOK = true
+        } catch {
+            guard key == journalKey, !Task.isCancelled else { return }
+            if (error as? URLError)?.code == .timedOut {
+                journalError = "اتصال به نوبیتکس زمان‌بر شد (Timeout)؛ داده‌های ذخیره‌شده نمایش داده می‌شوند."
+            } else if (error as? URLError)?.code == .userAuthenticationRequired {
+                journalError = "دسترسی API نوبیتکس رد شد؛ کلید API یا IP مجاز آیفون را بررسی کنید."
+            } else if let nobitexErr = error as? NobitexError {
+                journalError = nobitexErr.text
+            } else {
+                journalError = "گزارش نوبیتکس به‌روز نشد؛ داده‌های قبلی ممکن است قدیمی باشند."
+            }
+        }
+
+        await pollPendingReceipts(key: key, secret: secret, defaults: defaults)
+        guard key == journalKey, !Task.isCancelled else { return }
+
+        if fetchedPositionsOK {
+            for p in newlyActiveForAlerts {
+                VenueAlerts.shared.post(key + ".open.\(p.id)", p.report(closed: false))
+            }
+            for p in newlySettledForAlerts {
+                let attr = exitAttribution(for: p)
+                VenueAlerts.shared.post(key + ".closed.\(p.id)", p.report(closed: true, attribution: attr))
+            }
+        }
+    }
+
+    private func pollPendingReceipts(key: String, secret: String, defaults: UserDefaults) async {
+        let pending = receipts.filter { receipt in
+            if let res = orderResolutions[receipt.orderID] {
+                return !res.shouldStopPolling
+            }
+            return !(orderUpdates[receipt.orderID]?.hasPrefix("✓") ?? false)
+        }
+        guard !pending.isEmpty, key == journalKey, !Task.isCancelled else { return }
+        for i in 0..<min(3, pending.count) {
+            let receipt = pending[(nextOrder + i) % pending.count]
+            guard key == journalKey, !Task.isCancelled else { return }
+            guard let id = Int(receipt.orderID) else { continue }
+            guard let result = try? await resolveOrderStatus(id, expectsExits: receipt.hasExits, secret: secret) else {
+                if key == journalKey && !Task.isCancelled {
+                    journalError = "بررسی وضعیت بعضی سفارش‌ها ناموفق بود."
+                }
+                continue
+            }
+            guard key == journalKey, !Task.isCancelled else { return }
+
+            let resolution = result.resolution
+            let oldStage = orderResolutions[receipt.orderID]?.stage
+            let oldText = orderUpdates[receipt.orderID]
+
+            orderResolutions[receipt.orderID] = resolution
+            orderUpdates[receipt.orderID] = resolution.displayText
+            defaults.set(orderUpdates, forKey: key + ".updates")
+            if let encodedRes = try? JSONEncoder().encode(orderResolutions) {
+                defaults.set(encodedRes, forKey: key + ".resolutions.v1")
+            }
+
+            if !result.linkedOrders.isEmpty {
+                var didChangeLinks = false
+                for linked in result.linkedOrders {
+                    guard let posID = linked.positionId else { continue }
+                    let posKey = String(posID)
+                    var existing = positionLinkedOrders[posKey] ?? []
+                    if let idx = existing.firstIndex(where: { $0.id == linked.id }) {
+                        if existing[idx] != linked {
+                            existing[idx] = linked
+                            positionLinkedOrders[posKey] = existing
+                            didChangeLinks = true
+                        }
+                    } else {
+                        existing.append(linked)
+                        positionLinkedOrders[posKey] = existing
+                        didChangeLinks = true
+                    }
+                }
+                if didChangeLinks {
+                    // Keep link cache bounded to avoid unbounded UserDefaults growth.
+                    if positionLinkedOrders.count > 250 {
+                        let keepKeys = Array(positionLinkedOrders.keys.sorted().suffix(250))
+                        positionLinkedOrders = positionLinkedOrders.filter { keepKeys.contains($0.key) }
+                    }
+                    if let encodedLinks = try? JSONEncoder().encode(positionLinkedOrders) {
+                        defaults.set(encodedLinks, forKey: key + ".positionLinks.v1")
+                    }
+                }
+            }
+
+            if let suffix = resolution.alertKeySuffix, oldStage != resolution.stage, oldText != resolution.displayText {
+                let alertID = "\(key).exit.\(receipt.orderID).\(suffix)"
+                let exitLine = resolution.weightedExitPrice.map { " • میانگین خروج " + NobitexExitResolver.formatVolume($0) } ?? ""
+                let msg = "نوبیتکس • \(receipt.symbol) • سفارش \(id)\n\(resolution.displayText)\nحجم درخواست \(receipt.amount) • TP \(receipt.tp) • SL \(receipt.sl)\(exitLine)"
+                VenueAlerts.shared.post(alertID, msg)
+            }
+        }
+        nextOrder = (nextOrder + 3) % pending.count
+    }
+
+    private static func closedAfter(_ raw: String?, _ since: Date?) -> Bool {
+        guard let raw, let since else { return false }
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        guard let date = formatter.date(from: raw) ?? ISO8601DateFormatter().date(from: raw) else { return false }
+        return date > since
+    }
+
+    private func resolveOrderStatus(
+        _ id: Int,
+        expectsExits: Bool,
+        secret: String
+    ) async throws -> (resolution: NobitexOrderResolution, linkedOrders: [NobitexLinkedOrder]) {
+        func read(_ number: Int) async throws -> NobitexOrderStatus.Order {
+            let data = try await request("/market/orders/status", body: "{\"id\":\(number)}", authenticated: true, secretOverride: secret)
+            let order = try JSONDecoder().decode(NobitexOrderStatus.self, from: data).order
+            guard order.id == number else { throw URLError(.badServerResponse) }
+            return order
+        }
+
+        let entry = try await read(id)
+        var visited: Set<Int> = [id]
+        var queue: [Int] = []
+        for exit in entry.exitOrders ?? [] {
+            if let childID = exit.orderId, !visited.contains(childID) {
+                visited.insert(childID)
+                queue.append(childID)
+            }
+        }
+
+        var children: [NobitexOrderStatus.Order] = []
+        var fetchIndex = 0
+        let maxChildFetches = 8
+        while fetchIndex < queue.count && children.count < maxChildFetches {
+            let childID = queue[fetchIndex]
+            fetchIndex += 1
+            let child = try await read(childID)
+            children.append(child)
+            if let siblingID = child.pairId, !visited.contains(siblingID) {
+                visited.insert(siblingID)
+                queue.append(siblingID)
+            }
+        }
+
+        let resolution = NobitexExitResolver.resolveOrderOutcome(entry: entry, children: children, expectsExits: expectsExits)
+        var linked: [NobitexLinkedOrder] = []
+        if entry.effectivePositionID != nil {
+            linked.append(entry.asLinkedOrder(isKnownExitLeg: false))
+        }
+        for child in children where child.effectivePositionID != nil {
+            linked.append(child.asLinkedOrder(isKnownExitLeg: true))
+        }
+        return (resolution, linked)
+    }
+
     private init() {
         if let saved = readSavedSecret(), parsePrivateKey(saved) != nil {
             secretSeed = saved
+            restoreReceipts()
             authenticated = true
             hasSavedSecret = true
         }
@@ -472,6 +1878,7 @@ final class NobitexStore {
             hasSavedSecret = false
         }
         secretSeed = ""
+        restoreReceipts()
         authenticated = false
         positions = []
         hasMorePositions = false
@@ -492,6 +1899,7 @@ final class NobitexStore {
             return
         }
         secretSeed = saved
+        restoreReceipts()
         authenticated = true
         hasSavedSecret = true
         await load(secret: saved)
@@ -512,7 +1920,9 @@ final class NobitexStore {
             return
         }
         let previousSaved = hasSavedSecret
+        revision += 1
         secretSeed = trimmed
+        restoreReceipts()
         authenticated = true
         await load(secret: trimmed)
         if authenticated && !secretSeed.isEmpty {
@@ -613,6 +2023,7 @@ final class NobitexStore {
             throw NobitexError("خطا در آماده‌سازی سفارش.")
         }
 
+        let receiptKey = journalKey
         let rawResponse = try await request("/margin/orders/add", body: bodyString, authenticated: true, secretOverride: secretSeed)
         let decoded = try JSONDecoder().decode(NobitexAddOrderReply.self, from: rawResponse)
         guard let orderID = decoded.order?.id else {
@@ -635,8 +2046,12 @@ final class NobitexStore {
             budgetUSDT: NobitexDecimal.format(plan.budgetUSDT),
             createdAt: Date()
         )
+        guard receiptKey == journalKey else {
+            throw NobitexError("حساب عوض شد. سفارش ثبت شده؛ پیش از اقدام دوباره وضعیت حساب قبلی را بررسی کنید.")
+        }
         receipts.insert(receipt, at: 0)
-        if receipts.count > 50 { receipts.removeLast(receipts.count - 50) }
+        if receipts.count > 500 { receipts.removeLast(receipts.count - 500) }
+        UserDefaults.standard.set(try? JSONEncoder().encode(receipts), forKey: journalKey + ".orders")
         Task { await refresh() }
         return receipt
     }
@@ -689,8 +2104,7 @@ final class NobitexStore {
             }()
             async let positionsOutcome: Result<NobitexPositionsReply, Error> = {
                 do {
-                    let data = try await self.request("/positions/list?status=active", authenticated: true, secretOverride: secret)
-                    return .success(try JSONDecoder().decode(NobitexPositionsReply.self, from: data))
+                    return .success(try await self.positionPage("active", secret: secret))
                 } catch {
                     return .failure(error)
                 }
@@ -734,15 +2148,15 @@ final class NobitexStore {
 
             switch posResult {
             case .success(let pos):
-                positions = pos.positions
+                let hidden = hiddenPositionIDs
+                positions = pos.positions.filter { !hidden.contains($0.id) }
                 hasMorePositions = pos.hasNext == true
                 positionsError = ""
+                persistPositionCaches(key: journalKey, saveSettled: false)
             case .failure(let error):
                 if (error as? URLError)?.code == .userAuthenticationRequired {
                     throw error
                 }
-                positions = []
-                hasMorePositions = false
                 if let nobitexErr = error as? NobitexError {
                     positionsError = nobitexErr.text
                 } else {

@@ -1027,6 +1027,16 @@ enum LocalStructureOverlay {
         let n = candles.count
         guard n >= 40 else { return nil }
 
+        // Require meaningful live price movement so flat/weekend/holiday tick runs never emit fake structure or 0.1 callouts.
+        let activityStart = max(1, n - 200)
+        var nonFlatCount = 0
+        for i in activityStart..<n {
+            if candles[i].high > candles[i].low || candles[i].close != candles[i - 1].close {
+                nonFlatCount += 1
+            }
+        }
+        guard nonFlatCount >= 25 else { return nil }
+
         // 1. ATR(14) median % for Brownian Wave Power normalization
         var tr = [Double](repeating: 0, count: n)
         tr[0] = max(0, candles[0].high - candles[0].low)
@@ -1194,33 +1204,38 @@ enum LocalStructureOverlay {
         var waveLegs: [AnalysisLeg] = []
         let lastSwing = swings[swings.count - 1]
         let prevSwing = swings[swings.count - 2]
-        let impPower = wavePower(from: prevSwing.index, to: lastSwing.index, pStart: prevSwing.price, pEnd: lastSwing.price)
         let impIsBull = lastSwing.price >= prevSwing.price
-        let impCallout = AnalysisCallout(
-            label: String(format: "IMP %.1f", impPower),
-            value: impPower,
-            startTime: prevSwing.time,
-            endTime: lastSwing.time,
-            startPrice: prevSwing.price,
-            endPrice: lastSwing.price,
-            textHex: impIsBull ? "#065F46" : "#991B1B",
-            bgHex: "#ECFDF5",
-            borderHex: "#059669"
-        )
-        waveLegs.append(AnalysisLeg(
-            startTime: prevSwing.time,
-            endTime: lastSwing.time,
-            startPrice: prevSwing.price,
-            endPrice: lastSwing.price,
-            power: impPower,
-            isSignalImpulse: true,
-            isSignalPullback: false,
-            colorHex: impIsBull ? "#047857" : "#DC2626"
-        ))
+        var impCallout: AnalysisCallout? = nil
+        if lastSwing.index - prevSwing.index >= 3,
+           abs(lastSwing.price - prevSwing.price) > atr[lastSwing.index] * 0.5 {
+            let impPower = wavePower(from: prevSwing.index, to: lastSwing.index, pStart: prevSwing.price, pEnd: lastSwing.price)
+            impCallout = AnalysisCallout(
+                label: String(format: "IMP %.1f", impPower),
+                value: impPower,
+                startTime: prevSwing.time,
+                endTime: lastSwing.time,
+                startPrice: prevSwing.price,
+                endPrice: lastSwing.price,
+                textHex: impIsBull ? "#065F46" : "#991B1B",
+                bgHex: "#ECFDF5",
+                borderHex: "#059669"
+            )
+            waveLegs.append(AnalysisLeg(
+                startTime: prevSwing.time,
+                endTime: lastSwing.time,
+                startPrice: prevSwing.price,
+                endPrice: lastSwing.price,
+                power: impPower,
+                isSignalImpulse: true,
+                isSignalPullback: false,
+                colorHex: impIsBull ? "#047857" : "#DC2626"
+            ))
+        }
 
         var pbCallout: AnalysisCallout? = nil
         let latest = candles[n - 1]
-        if n - 1 > lastSwing.index {
+        if n - 1 - lastSwing.index >= 3,
+           abs(latest.close - lastSwing.price) > atr[n - 1] * 0.35 {
             let pbPower = wavePower(from: lastSwing.index, to: n - 1, pStart: lastSwing.price, pEnd: latest.close)
             pbCallout = AnalysisCallout(
                 label: String(format: "PB %.1f", pbPower),
@@ -1244,6 +1259,10 @@ enum LocalStructureOverlay {
                 colorHex: latest.close >= lastSwing.price ? "#047857" : "#DC2626"
             ))
         }
+
+        let callouts: AnalysisCallouts? = (impCallout != nil || pbCallout != nil)
+            ? AnalysisCallouts(impulse: impCallout, pullback: pbCallout)
+            : nil
 
         let localTrendline: AnalysisTrendlineBreak? = {
             guard n - 1 - lastSwing.index >= 4 else { return nil }
@@ -1276,7 +1295,7 @@ enum LocalStructureOverlay {
             breaks: Array(breaks.suffix(6)),
             pivots: pivots,
             waveLegs: waveLegs,
-            powerCallouts: AnalysisCallouts(impulse: impCallout, pullback: pbCallout),
+            powerCallouts: callouts,
             renderRules: nil,
             liveCandle: AnalysisLiveCandle(
                 time: latest.time,
@@ -1482,9 +1501,9 @@ private nonisolated func drawPill(_ context: inout GraphicsContext, _ text: Stri
         return CGRect(origin: origin, size: size)
     }
 
-    let spacing: CGFloat = compact ? 1.5 : 2.5
-    let stepY = size.height + (compact ? 2 : 5)
-    let stepX = size.width * 0.65
+    let spacing: CGFloat = compact ? 2.0 : 3.0
+    let stepY = size.height + (compact ? 3 : 6)
+    let stepX = size.width * 0.72
     let candidates: [(CGFloat, CGFloat)] = [
         (0, 0),
         (0, -stepY), (0, stepY),
@@ -1492,19 +1511,38 @@ private nonisolated func drawPill(_ context: inout GraphicsContext, _ text: Stri
         (0, -stepY * 2), (0, stepY * 2),
         (-stepX, -stepY), (stepX, -stepY),
         (-stepX, stepY), (stepX, stepY),
-        (0, -stepY * 3), (0, stepY * 3)
+        (-stepX * 1.45, 0), (stepX * 1.45, 0),
+        (0, -stepY * 3), (0, stepY * 3),
+        (-stepX * 1.45, -stepY), (stepX * 1.45, -stepY),
+        (0, -stepY * 4), (0, stepY * 4)
     ]
     var chosenRect: CGRect? = nil
+    var minOverlapRect: CGRect? = nil
+    var minOverlapArea: CGFloat = .infinity
     for (dx, dy) in candidates {
         let candidate = clampedRect(dx: dx, dy: dy)
-        if !occupied.contains(where: { $0.intersects(candidate.insetBy(dx: spacing, dy: spacing)) }) {
+        let expanded = candidate.insetBy(dx: -spacing, dy: -spacing)
+        if !occupied.contains(where: { $0.intersects(expanded) }) {
             chosenRect = candidate
             break
+        }
+        if forceDraw {
+            var overlapArea: CGFloat = 0
+            for rect in occupied {
+                let inter = rect.intersection(expanded)
+                if !inter.isNull {
+                    overlapArea += inter.width * inter.height
+                }
+            }
+            if overlapArea < minOverlapArea {
+                minOverlapArea = overlapArea
+                minOverlapRect = candidate
+            }
         }
     }
     if chosenRect == nil {
         if forceDraw {
-            chosenRect = clampedRect(dx: 0, dy: 0)
+            chosenRect = minOverlapRect ?? clampedRect(dx: 0, dy: 0)
         } else {
             return
         }
@@ -1888,8 +1926,8 @@ nonisolated func drawSignalAnalysis(_ context: inout GraphicsContext, geometry: 
                        upper: priceY(max(zone.fib618, zone.fib786)), lower: priceY(min(zone.fib618, zone.fib786)))
     }
 
-    var breaks = geometry.breaks ?? []
-    if let trigger = geometry.triggerBreak, !breaks.contains(where: { $0.id == trigger.id }) { breaks.append(trigger) }
+    var allBreaks = geometry.breaks ?? []
+    if let trigger = geometry.triggerBreak, !allBreaks.contains(where: { $0.id == trigger.id }) { allBreaks.append(trigger) }
 
     func visibleBreakSpan(_ item: AnalysisBreak) -> (CGFloat, CGFloat)? {
         guard item.startTime <= item.endTime,
@@ -1899,6 +1937,49 @@ nonisolated func drawSignalAnalysis(_ context: inout GraphicsContext, geometry: 
         guard let start, let end, end >= start else { return nil }
         return (start, end)
     }
+
+    // De-clutter structural breaks: keep trigger breaks always, and filter secondary breaks
+    // so nearby/overlapping horizontal dashed lines and pills never stack on top of one another.
+    let triggerBreaks = allBreaks.filter { $0.isTrigger == true }
+    let secondaryPool = allBreaks.filter { $0.isTrigger != true && $0.level.isFinite && visibleBreakSpan($0) != nil }
+    let prioritizedSecondary = secondaryPool.sorted { lhs, rhs in
+        if lhs.endTime != rhs.endTime { return lhs.endTime > rhs.endTime }
+        if lhs.startTime != rhs.startTime { return lhs.startTime > rhs.startTime }
+        let lMajor = lhs.shortLabel == "CH M" ? 2 : (lhs.shortLabel?.hasPrefix("BOS") == true ? 1 : 0)
+        let rMajor = rhs.shortLabel == "CH M" ? 2 : (rhs.shortLabel?.hasPrefix("BOS") == true ? 1 : 0)
+        return lMajor > rMajor
+    }
+    let minBreakGapY: CGFloat = serverStyle ? max(18, plot.height * 0.032) : max(12, plot.height * 0.04)
+    let horizontalGapTol: CGFloat = serverStyle ? 24 : 12
+    let maxSecondaryBreaks = serverStyle
+        ? (geometry.oteZone != nil ? 4 : 6)
+        : (geometry.oteZone != nil ? 2 : 3)
+    var acceptedBreakBoxes: [(y: CGFloat, start: CGFloat, end: CGFloat)] = triggerBreaks.compactMap { item in
+        guard item.level.isFinite, let (s, e) = visibleBreakSpan(item) else { return nil }
+        return (priceY(item.level), s, e)
+    }
+    var keptSecondaryBreaks: [AnalysisBreak] = []
+    let oteBox = geometry.oteZone.flatMap { zoneBox($0) }
+    for item in prioritizedSecondary {
+        guard keptSecondaryBreaks.count < maxSecondaryBreaks else { break }
+        guard let (s, e) = visibleBreakSpan(item) else { continue }
+        let y = priceY(item.level)
+        let conflictsWithBreak = acceptedBreakBoxes.contains { existing in
+            abs(existing.y - y) < minBreakGapY &&
+            !(e < existing.start - horizontalGapTol || s > existing.end + horizontalGapTol)
+        }
+        if conflictsWithBreak { continue }
+        if let zone = geometry.oteZone, let box = oteBox, item.shortLabel != "CH M" {
+            let nearOteEdge = [zone.fib618, zone.fib786].contains { fib in
+                fib.isFinite && abs(priceY(fib) - y) < (serverStyle ? 10 : 6)
+            }
+            let overlapsOteX = !(e < box.left - horizontalGapTol || s > box.right + horizontalGapTol)
+            if nearOteEdge && overlapsOteX { continue }
+        }
+        acceptedBreakBoxes.append((y, s, e))
+        keptSecondaryBreaks.append(item)
+    }
+    let displayBreaks = triggerBreaks + keptSecondaryBreaks
 
     func drawBreakLine(_ item: AnalysisBreak) {
         guard item.level.isFinite, let (start, end) = visibleBreakSpan(item) else { return }
@@ -1917,16 +1998,16 @@ nonisolated func drawSignalAnalysis(_ context: inout GraphicsContext, geometry: 
     }
 
     if !aboveCandles {
-        if let zone = geometry.oteZone, let box = zoneBox(zone) {
+        if let zone = geometry.oteZone, let box = oteBox {
             let rect = CGRect(x: box.left, y: box.upper, width: box.right - box.left, height: box.lower - box.upper)
             clipped.fill(Path(rect), with: .color(tint.opacity(0.10)))
             clipped.stroke(Path(rect), with: .color(tint), style: StrokeStyle(lineWidth: serverStyle ? 1.5 : 0.9, dash: zone.borderStyle == "dashed" ? [4, 3] : []))
         }
-        for item in breaks where item.isTrigger != true && item.drawLayer != "above_candles" { drawBreakLine(item) }
+        for item in displayBreaks where item.isTrigger != true && item.drawLayer != "above_candles" { drawBreakLine(item) }
         return
     }
 
-    for item in breaks where item.isTrigger == true || item.drawLayer == "above_candles" { drawBreakLine(item) }
+    for item in displayBreaks where item.isTrigger == true || item.drawLayer == "above_candles" { drawBreakLine(item) }
 
     // Pivot dots sit just outside the swing extreme.
     for pivot in geometry.pivots ?? [] {
@@ -2026,9 +2107,103 @@ nonisolated func drawSignalAnalysis(_ context: inout GraphicsContext, geometry: 
         }
     }
 
-    // Impulse / pullback power numbers: always shown as clean, frameless bold text (no box/border)
-    // with a subtle light halo so both impulse and pullback values stay readable from any angle.
-    // Reserve the right trailing handle strip if TP/SL projection handles exist so power numbers stay 100% unobstructed.
+    // Auto-detected Pullback Trendline Break ("شکست خط روند اصلاحی")
+    let resolvedTrendline = geometry.trendlineBreak
+
+    if let tl = resolvedTrendline, tl.endTime >= candles[0].time, tl.startTime <= candles[candles.count - 1].time {
+        let tlColor = analysisColor(tl.colorHex, fallback: Color(red: 0.008, green: 0.518, blue: 0.780))
+        func xClampedOrInterpolated(_ t: Double, refTime: Double, refIdxEdge: CGFloat) -> CGFloat? {
+            if let exact = x(t) { return exact }
+            let barsDelta = (t - refTime) / max(intervalSeconds, 1)
+            return refIdxEdge + CGFloat(barsDelta) * step
+        }
+        let firstEdgeX = (CGFloat(layout.pad) + 0.5) * step
+        let lastEdgeX = (CGFloat(Double(candles.count - 1) + layout.pad) + 0.5) * step
+        if let rawSX = xClampedOrInterpolated(tl.startTime, refTime: candles[0].time, refIdxEdge: firstEdgeX),
+           let rawBX = xClampedOrInterpolated(tl.breakTime, refTime: candles[candles.count - 1].time, refIdxEdge: lastEdgeX),
+           let rawEX = xClampedOrInterpolated(tl.endTime, refTime: candles[candles.count - 1].time, refIdxEdge: lastEdgeX) {
+            let sy = priceY(tl.startPrice)
+            let by = priceY(tl.breakPrice)
+            let ey = priceY(tl.endPrice)
+
+            var mainLine = Path()
+            mainLine.move(to: CGPoint(x: rawSX, y: sy))
+            mainLine.addLine(to: CGPoint(x: rawBX, y: by))
+            clipped.stroke(mainLine, with: .color(tlColor), style: StrokeStyle(lineWidth: serverStyle ? 2.4 : 1.5, lineCap: .round))
+
+            if rawEX > rawBX {
+                var extLine = Path()
+                extLine.move(to: CGPoint(x: rawBX, y: by))
+                extLine.addLine(to: CGPoint(x: rawEX, y: ey))
+                clipped.stroke(extLine, with: .color(tlColor.opacity(0.75)), style: StrokeStyle(lineWidth: serverStyle ? 1.8 : 1.1, dash: [4, 3]))
+            }
+
+            let anchorR: CGFloat = serverStyle ? 4.0 : 2.5
+            for (ptX, ptP) in [(x(tl.startTime), tl.startPrice), (x(tl.touchTime), tl.touchPrice)] {
+                guard let cx = ptX, cx >= plot.minX, cx <= plot.maxX else { continue }
+                let cy = priceY(ptP)
+                let ring = Path(ellipseIn: CGRect(x: cx - anchorR, y: cy - anchorR, width: anchorR * 2, height: anchorR * 2))
+                clipped.fill(ring, with: .color(.white))
+                clipped.stroke(ring, with: .color(tlColor), lineWidth: serverStyle ? 2.0 : 1.2)
+            }
+
+            if rawBX >= plot.minX && rawBX <= plot.maxX {
+                let outerR: CGFloat = serverStyle ? 7.5 : 4.8
+                let innerR: CGFloat = serverStyle ? 4.2 : 2.8
+                clipped.fill(Path(ellipseIn: CGRect(x: rawBX - outerR, y: by - outerR, width: outerR * 2, height: outerR * 2)),
+                             with: .color(tlColor.opacity(0.20)))
+                let inner = Path(ellipseIn: CGRect(x: rawBX - innerR, y: by - innerR, width: innerR * 2, height: innerR * 2))
+                clipped.fill(inner, with: .color(tlColor))
+                clipped.stroke(inner, with: .color(.white), lineWidth: serverStyle ? 1.6 : 1.0)
+            }
+
+            let tlLabel = tl.label ?? (tl.direction == "bearish" ? "TL ↘" : "TL ↗")
+            let tlPillOffsetY: CGFloat = tl.direction == "bullish" ? (serverStyle ? -16 : -10) : (serverStyle ? 16 : 10)
+            drawPill(
+                &clipped, tlLabel,
+                at: CGPoint(x: rawBX, y: by + tlPillOffsetY),
+                anchor: .center,
+                textColor: Color(red: 0.012, green: 0.412, blue: 0.631),
+                fill: Color(red: 0.878, green: 0.949, blue: 0.996),
+                border: tlColor,
+                size: serverStyle ? 19 : 9.5,
+                compact: compact,
+                within: plot,
+                avoiding: &occupiedLabels,
+                forceDraw: true
+            )
+        }
+    }
+
+    // Break labels: trigger break badge first, then filtered secondary structural breaks (CH M, BOS) without colliding.
+    let orderedBreaks = displayBreaks.filter { $0.isTrigger == true } + displayBreaks.filter { $0.isTrigger != true }
+    for item in orderedBreaks {
+        guard item.level.isFinite, let (start, end) = visibleBreakSpan(item),
+              let rawLabel = item.badgeText ?? item.shortLabel else { continue }
+        let label = rawLabel
+            .replacingOccurrences(of: " BREAK", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !label.isEmpty else { continue }
+        let color = analysisColor(item.colorHex, fallback: .green)
+        let y = priceY(item.level)
+        let mid = (start + end) / 2
+        if item.isTrigger == true {
+            drawPill(&clipped, label, at: CGPoint(x: mid, y: y + (serverStyle ? -15 : 8)), textColor: .white, fill: color, border: nil,
+                     size: pillSize, compact: compact, within: plot, avoiding: &occupiedLabels, forceDraw: true)
+            let ringRadius: CGFloat = serverStyle ? 4 : 2.5
+            for cx in [x(item.startTime), x(item.endTime)].compactMap({ $0 }) {
+                let ring = Path(ellipseIn: CGRect(x: cx - ringRadius, y: y - ringRadius, width: ringRadius * 2, height: ringRadius * 2))
+                clipped.fill(ring, with: .color(.white))
+                clipped.stroke(ring, with: .color(color), lineWidth: serverStyle ? 2 : 1.2)
+            }
+        } else {
+            drawPill(&clipped, label, at: CGPoint(x: mid, y: y - (serverStyle ? 11 : 8)), textColor: color, fill: pillFill,
+                     border: color.opacity(0.65), size: pillSize, compact: compact, within: plot, avoiding: &occupiedLabels,
+                     forceDraw: false)
+        }
+    }
+
+    // Impulse / pullback power numbers: drawn AFTER structural pills so they reserve/dodge all pills cleanly.
     let liveCandleEdgeX: CGFloat = {
         let lastIdxEdge = (CGFloat(Double(candles.count - 1) + layout.pad) + 0.5) * step
         return min(plot.maxX, lastIdxEdge)
@@ -2045,33 +2220,61 @@ nonisolated func drawSignalAnalysis(_ context: inout GraphicsContext, geometry: 
         let haloResolved = clipped.resolve(Text(verbatim: text).font(font).foregroundColor(ChartPalette.background))
         let fgResolved = clipped.resolve(Text(verbatim: text).font(font).foregroundColor(color))
         let measured = fgResolved.measure(in: CGSize(width: 240, height: 64))
+        let minX = plot.minX + measured.width / 2 + 4
         let rightLimit = keepLeftOfLiveCandle
-            ? max(plot.minX + measured.width + 12, liveCandleEdgeX - measured.width / 2 - 4)
+            ? max(minX + 8, liveCandleEdgeX - measured.width / 2 - 4)
             : (plot.maxX - measured.width / 2 - 4)
-        let clampedX = min(max(point.x, plot.minX + measured.width / 2 + 4), rightLimit)
-        let clampedY = min(max(point.y, plot.minY + measured.height / 2 + 3), plot.maxY - measured.height / 2 - 3)
-        let target = CGPoint(x: clampedX, y: clampedY)
-        let rect = CGRect(x: clampedX - measured.width / 2 - 2, y: clampedY - measured.height / 2 - 1, width: measured.width + 4, height: measured.height + 2)
-        // Try shifting vertically/horizontally so both Impulse & Pullback numbers remain visible cleanly.
-        var drawPoint = target
-        var drawRect = rect
-        if occupiedLabels.contains(where: { $0.intersects(drawRect) }) {
-            let candidates: [(CGFloat, CGFloat)] = [
-                (0, -(measured.height + 5)), (0, measured.height + 5),
-                (-measured.width * 0.9, 0), (-measured.width * 0.9, -(measured.height + 5)),
-                (0, -(measured.height + 5) * 2), (0, (measured.height + 5) * 2)
-            ]
-            for (dx, dy) in candidates {
-                let candidateX = min(max(clampedX + dx, plot.minX + measured.width / 2 + 4), rightLimit)
-                let candidateY = min(max(clampedY + dy, plot.minY + measured.height / 2 + 3), plot.maxY - measured.height / 2 - 3)
-                let candidateRect = CGRect(x: candidateX - measured.width / 2 - 2, y: candidateY - measured.height / 2 - 1, width: measured.width + 4, height: measured.height + 2)
-                if !occupiedLabels.contains(where: { $0.intersects(candidateRect) }) {
-                    drawPoint = CGPoint(x: candidateX, y: candidateY)
-                    drawRect = candidateRect
-                    break
+        let minY = plot.minY + measured.height / 2 + 3
+        let maxY = plot.maxY - measured.height / 2 - 3
+        let clampedX = min(max(point.x, minX), rightLimit)
+        let clampedY = min(max(point.y, minY), maxY)
+        let stepY = measured.height + 5
+        let stepX = measured.width * 0.95
+        let offsets: [(CGFloat, CGFloat)] = [
+            (0, 0),
+            (0, -stepY), (0, stepY),
+            (-stepX, 0), (stepX, 0),
+            (-stepX, -stepY), (stepX, -stepY),
+            (-stepX, stepY), (stepX, stepY),
+            (0, -stepY * 2), (0, stepY * 2),
+            (-stepX * 1.8, 0), (-stepX * 1.8, -stepY)
+        ]
+
+        func collisionScore(for rect: CGRect, centerY: CGFloat) -> CGFloat {
+            var score: CGFloat = 0
+            for existing in occupiedLabels where existing.intersects(rect) {
+                let inter = existing.intersection(rect)
+                score += inter.width * inter.height + 100
+            }
+            for box in acceptedBreakBoxes {
+                if abs(centerY - box.y) < measured.height * 0.52 &&
+                   !(rect.maxX < box.start || rect.minX > box.end) {
+                    score += 20
                 }
             }
+            return score
         }
+
+        var drawPoint = CGPoint(x: clampedX, y: clampedY)
+        var drawRect = CGRect(x: clampedX - measured.width / 2 - 2, y: clampedY - measured.height / 2 - 1, width: measured.width + 4, height: measured.height + 2)
+        var bestScore = CGFloat.greatestFiniteMagnitude
+        for (dx, dy) in offsets {
+            let cx = min(max(clampedX + dx, minX), rightLimit)
+            let cy = min(max(clampedY + dy, minY), maxY)
+            let candidateRect = CGRect(x: cx - measured.width / 2 - 2, y: cy - measured.height / 2 - 1, width: measured.width + 4, height: measured.height + 2)
+            let score = collisionScore(for: candidateRect, centerY: cy)
+            if score == 0 {
+                drawPoint = CGPoint(x: cx, y: cy)
+                drawRect = candidateRect
+                break
+            }
+            if score < bestScore {
+                bestScore = score
+                drawPoint = CGPoint(x: cx, y: cy)
+                drawRect = candidateRect
+            }
+        }
+
         occupiedLabels.append(drawRect)
         let haloOffset: CGFloat = serverStyle ? 1.5 : 1.1
         for dx in [-haloOffset, 0, haloOffset] {
@@ -2175,108 +2378,6 @@ nonisolated func drawSignalAnalysis(_ context: inout GraphicsContext, geometry: 
             let midX = (startX + endX) / 2
             let midY = (startY + endY) / 2
             drawFramelessPowerNumber(String(format: "%.1f", power), at: CGPoint(x: midX, y: midY), color: color, fontSize: powerFontSize, keepLeftOfLiveCandle: isPullback)
-        }
-    }
-
-    // Auto-detected Pullback Trendline Break ("شکست خط روند اصلاحی")
-    let resolvedTrendline = geometry.trendlineBreak
-
-    if let tl = resolvedTrendline, tl.endTime >= candles[0].time, tl.startTime <= candles[candles.count - 1].time {
-        let tlColor = analysisColor(tl.colorHex, fallback: Color(red: 0.008, green: 0.518, blue: 0.780))
-        func xClampedOrInterpolated(_ t: Double, refTime: Double, refIdxEdge: CGFloat) -> CGFloat? {
-            if let exact = x(t) { return exact }
-            let barsDelta = (t - refTime) / max(intervalSeconds, 1)
-            return refIdxEdge + CGFloat(barsDelta) * step
-        }
-        let firstEdgeX = (CGFloat(layout.pad) + 0.5) * step
-        let lastEdgeX = (CGFloat(Double(candles.count - 1) + layout.pad) + 0.5) * step
-        if let rawSX = xClampedOrInterpolated(tl.startTime, refTime: candles[0].time, refIdxEdge: firstEdgeX),
-           let rawBX = xClampedOrInterpolated(tl.breakTime, refTime: candles[candles.count - 1].time, refIdxEdge: lastEdgeX),
-           let rawEX = xClampedOrInterpolated(tl.endTime, refTime: candles[candles.count - 1].time, refIdxEdge: lastEdgeX) {
-            let sy = priceY(tl.startPrice)
-            let by = priceY(tl.breakPrice)
-            let ey = priceY(tl.endPrice)
-
-            var mainLine = Path()
-            mainLine.move(to: CGPoint(x: rawSX, y: sy))
-            mainLine.addLine(to: CGPoint(x: rawBX, y: by))
-            clipped.stroke(mainLine, with: .color(tlColor), style: StrokeStyle(lineWidth: serverStyle ? 2.4 : 1.5, lineCap: .round))
-
-            if rawEX > rawBX {
-                var extLine = Path()
-                extLine.move(to: CGPoint(x: rawBX, y: by))
-                extLine.addLine(to: CGPoint(x: rawEX, y: ey))
-                clipped.stroke(extLine, with: .color(tlColor.opacity(0.75)), style: StrokeStyle(lineWidth: serverStyle ? 1.8 : 1.1, dash: [4, 3]))
-            }
-
-            let anchorR: CGFloat = serverStyle ? 4.0 : 2.5
-            for (ptX, ptP) in [(x(tl.startTime), tl.startPrice), (x(tl.touchTime), tl.touchPrice)] {
-                guard let cx = ptX, cx >= plot.minX, cx <= plot.maxX else { continue }
-                let cy = priceY(ptP)
-                let ring = Path(ellipseIn: CGRect(x: cx - anchorR, y: cy - anchorR, width: anchorR * 2, height: anchorR * 2))
-                clipped.fill(ring, with: .color(.white))
-                clipped.stroke(ring, with: .color(tlColor), lineWidth: serverStyle ? 2.0 : 1.2)
-            }
-
-            if rawBX >= plot.minX && rawBX <= plot.maxX {
-                let outerR: CGFloat = serverStyle ? 7.5 : 4.8
-                let innerR: CGFloat = serverStyle ? 4.2 : 2.8
-                clipped.fill(Path(ellipseIn: CGRect(x: rawBX - outerR, y: by - outerR, width: outerR * 2, height: outerR * 2)),
-                             with: .color(tlColor.opacity(0.20)))
-                let inner = Path(ellipseIn: CGRect(x: rawBX - innerR, y: by - innerR, width: innerR * 2, height: innerR * 2))
-                clipped.fill(inner, with: .color(tlColor))
-                clipped.stroke(inner, with: .color(.white), lineWidth: serverStyle ? 1.6 : 1.0)
-            }
-
-            let tlLabel = tl.label ?? (tl.direction == "bearish" ? "TL ↘" : "TL ↗")
-            let tlPillOffsetY: CGFloat = tl.direction == "bullish" ? (serverStyle ? -16 : -10) : (serverStyle ? 16 : 10)
-            drawPill(
-                &clipped, tlLabel,
-                at: CGPoint(x: rawBX, y: by + tlPillOffsetY),
-                anchor: .center,
-                textColor: Color(red: 0.012, green: 0.412, blue: 0.631),
-                fill: Color(red: 0.878, green: 0.949, blue: 0.996),
-                border: tlColor,
-                size: serverStyle ? 19 : 9.5,
-                compact: compact,
-                within: plot,
-                avoiding: &occupiedLabels,
-                forceDraw: true
-            )
-        }
-    }
-
-    // Break labels: trigger break badge first, then supporting structural breaks (CH M, BOS) without dropping important labels.
-    let orderedBreaks = breaks.filter { $0.isTrigger == true } + breaks.filter { $0.isTrigger != true }.reversed()
-    var drawnSecondaryBreaks = 0
-    for item in orderedBreaks {
-        guard item.level.isFinite, let (start, end) = visibleBreakSpan(item),
-              let rawLabel = item.badgeText ?? item.shortLabel else { continue }
-        let label = rawLabel
-            .replacingOccurrences(of: " BREAK", with: "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !label.isEmpty else { continue }
-        let color = analysisColor(item.colorHex, fallback: .green)
-        let y = priceY(item.level)
-        let mid = (start + end) / 2
-        if item.isTrigger == true {
-            drawPill(&clipped, label, at: CGPoint(x: mid, y: y + (serverStyle ? -15 : 8)), textColor: .white, fill: color, border: nil,
-                     size: pillSize, compact: compact, within: plot, avoiding: &occupiedLabels, forceDraw: true)
-            let ringRadius: CGFloat = serverStyle ? 4 : 2.5
-            for cx in [x(item.startTime), x(item.endTime)].compactMap({ $0 }) {
-                let ring = Path(ellipseIn: CGRect(x: cx - ringRadius, y: y - ringRadius, width: ringRadius * 2, height: ringRadius * 2))
-                clipped.fill(ring, with: .color(.white))
-                clipped.stroke(ring, with: .color(color), lineWidth: serverStyle ? 2 : 1.2)
-            }
-        } else {
-            let isImportantBreak = item.shortLabel == "CH M" || (item.shortLabel?.hasPrefix("BOS") == true)
-            if serverStyle || geometry.oteZone == nil || (isImportantBreak && drawnSecondaryBreaks < 3) {
-                if !serverStyle && drawnSecondaryBreaks >= 4 { continue }
-                drawnSecondaryBreaks += 1
-                drawPill(&clipped, label, at: CGPoint(x: mid, y: y - (serverStyle ? 11 : 8)), textColor: color, fill: pillFill,
-                         border: color.opacity(0.65), size: pillSize, compact: compact, within: plot, avoiding: &occupiedLabels,
-                         forceDraw: false)
-            }
         }
     }
 

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {bridge,protect,open} from './bridge.mjs'
+import {bridge,protect,open,reportQueue} from './bridge.mjs'
 import {mkdtempSync,rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {randomBytes} from 'node:crypto'
@@ -122,6 +122,48 @@ for (const reason of ['target','stop','manual']) {
         const last=create()
         last.poll({...snapshot,deals})
         await last.deliver(send)
-        assert.equal(count,reason==='manual'?0:1)
+        assert.equal(count,1)
     })
 }
+
+test('venue reports deduplicate, retry after restart and never enter the trading queue',async t=>{
+    const dir=mkdtempSync(tmpdir()+'/venue-')
+    t.after(()=>rmSync(dir,{recursive:true,force:true}))
+    const key=randomBytes(32)
+    let now=0
+    const make=()=>reportQueue(dir+'/reports',key,()=>now)
+    const q=make()
+    assert.throws(()=>q.add('', 'bad'))
+    q.add('nob:42:close','closed')
+    q.add('nob:42:close','duplicate')
+    await q.deliver(async()=>{throw Error('offline')})
+    const again=make(), out=[]
+    const send=async text=>out.push(text)
+    await again.deliver(send)
+    assert.equal(out.length,0)
+    now=61000
+    await Promise.all([again.deliver(send),again.deliver(send)])
+    const last=make()
+    last.add('nob:42:close','duplicate')
+    await last.deliver(send)
+    assert.deepEqual(out,['closed'])
+})
+
+test('confirmed demo entry reports its broker once and ignores unrelated broker history', t=>{
+    const dir=mkdtempSync(tmpdir()+'/entries-')
+    t.after(()=>rmSync(dir,{recursive:true,force:true}))
+    const sent=[]
+    const create=()=>bridge(dir+'/orders',snapshot.login,()=>100000,'',(id,text)=>sent.push({id,text}))
+    const b=create()
+    b.poll(snapshot)
+    const id=b.phone(order).records[0].id
+    b.poll(snapshot)
+    const filled={...snapshot,deals:[{id,entry:true,ticket:'11',positionID:'55',at:100000,price:48015,lots:2,contract:1,pnl:0}]}
+    b.poll(filled)
+    create().poll(filled)
+    assert.equal(sent.length,1)
+    assert.match(sent[0].text,/wmmarkets-demo/)
+    assert.match(sent[0].text,/BTCUSD/)
+    b.poll({...filled,server:'Vittaverse-Demo'})
+    assert.equal(b.phone({kind:'status'}).records[0].broker,snapshot.server)
+})

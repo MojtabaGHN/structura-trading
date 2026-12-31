@@ -169,6 +169,12 @@ nonisolated struct MarketSymbol: Codable, Hashable, Identifiable, Sendable {
     let exchange: String
 
     var isIranStock: Bool { assetClass == .iranStock }
+    var isRialOrToman: Bool {
+        if isIranStock { return true }
+        if unit == "تومان" || unit == "ریال" || unit == "IRR" { return true }
+        let upper = id.uppercased()
+        return upper.hasSuffix("IRR") || upper.hasSuffix("IRT") || upper.hasSuffix("TMN")
+    }
 
     /// Persian label for the exchange/source shown in the detail header and metadata.
     var exchangeLocalizedName: String {
@@ -266,17 +272,18 @@ nonisolated enum MarketTimeRange: String, CaseIterable, Identifiable, Codable, S
     }
 
     /// True when the range should pull the provider's full available history
-    /// (server `limit` omitted) and then trim locally to the range window.
+    /// (server `limit` omitted).
     var wantsFullHistory: Bool {
         switch self {
-        case .oneDay, .oneWeek, .oneMonth, .threeMonths: return false
-        case .yearToDate, .oneYear, .fiveYears, .all: return true
+        case .oneDay, .oneWeek, .oneMonth: return false
+        case .threeMonths, .yearToDate, .oneYear, .fiveYears, .all: return true
         }
     }
 
     /// Limit sent to `/api/klines`; `0` means "omit limit = full history".
+    /// Always fetches deep history so users can pan right back into older candles on every timeframe.
     var requestLimit: Int {
-        wantsFullHistory ? 0 : fetchLimit
+        wantsFullHistory ? 0 : max(fetchLimit, 1500)
     }
 
     /// Server interval used to fetch the base series for this range.
@@ -290,17 +297,20 @@ nonisolated enum MarketTimeRange: String, CaseIterable, Identifiable, Codable, S
         }
     }
 
-    /// Number of bars to request from `/api/klines`.
+    /// Number of initial visible bars framed for the selected range (while keeping full deeper history off-screen for right-panning).
     var fetchLimit: Int {
         switch self {
         case .oneDay: return 96       // 24h of 15m bars
-        case .oneWeek: return 700     // 7d of 15m bars
-        case .oneMonth: return 186    // 31d of 4h bars (richer detail than 31 daily bars)
+        case .oneWeek: return 672     // 7d of 15m bars
+        case .oneMonth: return 186    // 31d of 4h bars
         case .threeMonths: return 95
-        case .yearToDate: return 370
-        case .oneYear: return 380
-        case .fiveYears: return 1500
-        case .all: return 1500
+        case .yearToDate:
+            var cal = Calendar(identifier: .gregorian)
+            cal.timeZone = TimeZone(secondsFromGMT: 0) ?? .gmt
+            return max(30, cal.ordinality(of: .day, in: .year, for: Date()) ?? 180)
+        case .oneYear: return 366
+        case .fiveYears: return 730
+        case .all: return 400
         }
     }
 
@@ -330,52 +340,76 @@ nonisolated enum MarketFormat {
     private static let twoDecimalGrouped = FloatingPointFormatStyle<Double>(locale: groupingLocale)
         .grouping(.automatic)
         .precision(.fractionLength(2))
-    private static let oneDecimalGrouped = FloatingPointFormatStyle<Double>(locale: groupingLocale)
+    private static let upToTwoDecimalGrouped = FloatingPointFormatStyle<Double>(locale: groupingLocale)
         .grouping(.automatic)
-        .precision(.fractionLength(1))
-    private static let threeDecimalGrouped = FloatingPointFormatStyle<Double>(locale: groupingLocale)
+        .precision(.fractionLength(0...2))
+    private static let upToOneDecimalGrouped = FloatingPointFormatStyle<Double>(locale: groupingLocale)
         .grouping(.automatic)
-        .precision(.fractionLength(3))
+        .precision(.fractionLength(0...1))
+    private static let upToThreeDecimalGrouped = FloatingPointFormatStyle<Double>(locale: groupingLocale)
+        .grouping(.automatic)
+        .precision(.fractionLength(0...3))
 
-    /// TradingView-style grouped decimal formatting without ugly trailing zeros on deltas.
+    /// Remove trailing decimal zeros (e.g. `304,111.00` -> `304,111`, `2.5000` -> `2.5`).
+    static func trimTrailingDecimalZeros(_ raw: String) -> String {
+        guard raw.contains("."), !raw.contains("e"), !raw.contains("E") else { return raw }
+        var out = raw
+        while out.last == "0" { out.removeLast() }
+        if out.last == "." { out.removeLast() }
+        return out == "-0" ? "0" : out
+    }
+
+    /// TradingView-style grouped decimal formatting without trailing decimal zeros.
     private static func groupedPrice(_ value: Double) -> String {
+        guard value.isFinite else { return "—" }
         let a = abs(value)
-        if a >= 100 { return twoDecimalGrouped.format(value) }
-        if a >= 1 { return String(format: "%.4f", value) }
-        if a >= 0.01 { return String(format: "%.5f", value) }
-        if a >= 0.0001 { return String(format: "%.7f", value) }
-        if a >= 0.00000001 { return String(format: "%.9f", value) }
-        return String(format: "%.2e", value)
+        if a == 0 { return "0" }
+        if a >= 100 {
+            let formatted = upToTwoDecimalGrouped.format(value)
+            return formatted == "-0" ? "0" : formatted
+        }
+        let raw: String
+        if a >= 1 { raw = String(format: "%.4f", value) }
+        else if a >= 0.01 { raw = String(format: "%.5f", value) }
+        else if a >= 0.0001 { raw = String(format: "%.7f", value) }
+        else if a >= 0.00000001 { raw = String(format: "%.9f", value) }
+        else { return String(format: "%.2e", value) }
+        return trimTrailingDecimalZeros(raw)
     }
 
     /// Format a price with the right precision and thousand separators for its asset class.
     static func price(_ value: Double, symbol: MarketSymbol) -> String {
-        if symbol.isIranStock {
+        if symbol.isIranStock || (symbol.isRialOrToman && abs(value) >= 10) {
             return integerStyle.format(value)
         }
         if symbol.isMarketCapIndex {
-            return value >= 1000 ? String(format: "%.3f T", value / 1000) : String(format: "%.3f B", value)
+            return value >= 1000
+                ? trimTrailingDecimalZeros(String(format: "%.3f", value / 1000)) + " T"
+                : trimTrailingDecimalZeros(String(format: "%.3f", value)) + " B"
         }
         if symbol.isDominanceIndex {
-            return String(format: "%.2f%%", value)
+            return trimTrailingDecimalZeros(String(format: "%.2f", value)) + "%"
         }
         return groupedPrice(value)
     }
 
     static func signed(_ value: Double, symbol: MarketSymbol) -> String {
         let mag = abs(value)
-        let isTinyZero = symbol.isIranStock ? mag < 0.5 : mag < 1e-8
+        let integerQuoted = symbol.isIranStock || symbol.isRialOrToman
+        let isTinyZero = integerQuoted ? mag < 0.5 : mag < 1e-8
         let normalized = isTinyZero ? 0.0 : value
         let sign = normalized >= 0 ? "+" : "−"
         let displayMag = abs(normalized)
-        if symbol.isIranStock {
+        if integerQuoted {
             return sign + integerStyle.format(displayMag)
         }
         if symbol.isMarketCapIndex {
-            return sign + (displayMag >= 1000 ? String(format: "%.3f T", displayMag / 1000) : String(format: "%.3f B", displayMag))
+            return sign + (displayMag >= 1000
+                ? trimTrailingDecimalZeros(String(format: "%.3f", displayMag / 1000)) + " T"
+                : trimTrailingDecimalZeros(String(format: "%.3f", displayMag)) + " B")
         }
         if symbol.isDominanceIndex {
-            return sign + String(format: "%.2f", displayMag)
+            return sign + trimTrailingDecimalZeros(String(format: "%.2f", displayMag))
         }
         return sign + groupedPrice(displayMag)
     }
@@ -388,22 +422,25 @@ nonisolated enum MarketFormat {
 
     /// Axis label for candle prices (with TradingView-style thousand separators).
     static func axisPrice(_ value: Double, symbol: MarketSymbol) -> String {
-        if symbol.isIranStock {
+        if symbol.isIranStock || (symbol.isRialOrToman && abs(value) >= 10) {
             return integerStyle.format(value)
         }
         if symbol.isMarketCapIndex {
-            return value >= 1000 ? String(format: "%.2fT", value / 1000) : String(format: "%.1fB", value)
+            return value >= 1000
+                ? trimTrailingDecimalZeros(String(format: "%.2f", value / 1000)) + "T"
+                : trimTrailingDecimalZeros(String(format: "%.1f", value)) + "B"
         }
-        if symbol.isDominanceIndex { return String(format: "%.2f%%", value) }
+        if symbol.isDominanceIndex { return trimTrailingDecimalZeros(String(format: "%.2f", value)) + "%" }
         let a = abs(value)
+        if a == 0 { return "0" }
         if a >= 1000 {
-            return abs(value - value.rounded()) < 0.05 ? integerStyle.format(value) : oneDecimalGrouped.format(value)
+            return abs(value - value.rounded()) < 0.05 ? integerStyle.format(value) : upToOneDecimalGrouped.format(value)
         }
-        if a >= 100 { return twoDecimalGrouped.format(value) }
-        if a >= 1 { return threeDecimalGrouped.format(value) }
-        if a >= 0.01 { return String(format: "%.4f", value) }
-        if a >= 0.0001 { return String(format: "%.5f", value) }
-        return a > 0 && a < 0.000001 ? String(format: "%.4g", value) : String(format: "%.7f", value)
+        if a >= 100 { return upToTwoDecimalGrouped.format(value) }
+        if a >= 1 { return upToThreeDecimalGrouped.format(value) }
+        if a >= 0.01 { return trimTrailingDecimalZeros(String(format: "%.4f", value)) }
+        if a >= 0.0001 { return trimTrailingDecimalZeros(String(format: "%.5f", value)) }
+        return a > 0 && a < 0.000001 ? String(format: "%.4g", value) : trimTrailingDecimalZeros(String(format: "%.7f", value))
     }
 
     /// Compact volume label (e.g. 1.2B, 45.3M, 12.4K).

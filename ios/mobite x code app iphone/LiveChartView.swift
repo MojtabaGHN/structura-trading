@@ -60,17 +60,39 @@ nonisolated private let chartIntegerStyle = FloatingPointFormatStyle<Double>(loc
     .grouping(.automatic)
     .precision(.fractionLength(0))
 
-nonisolated func chartFormatPrice(_ value: Double) -> String {
-    let a = abs(value)
-    if a >= 1000 && abs(value - value.rounded()) < 1e-6 {
-        return value.formatted(chartIntegerStyle)
+nonisolated func chartTrimTrailingZeros(_ raw: String) -> String {
+    guard raw.contains("."), !raw.contains("e"), !raw.contains("E") else { return raw }
+    var out = raw
+    while out.last == "0" { out.removeLast() }
+    if out.last == "." { out.removeLast() }
+    return out == "-0" ? "0" : out
+}
+
+nonisolated func chartTrimTrailingZerosInText(_ raw: String) -> String {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if let space = trimmed.firstIndex(of: " ") {
+        let head = chartTrimTrailingZeros(String(trimmed[..<space]))
+        let tail = String(trimmed[space...])
+        return head + tail
     }
-    if a >= 1000 { return String(format: "%.2f", value) }
-    if a >= 1 { return String(format: "%.4f", value) }
-    if a >= 0.01 { return String(format: "%.5f", value) }
-    if a >= 0.0001 { return String(format: "%.7f", value) }
-    if a >= 0.00000001 { return String(format: "%.9f", value) }
-    return String(format: "%.2e", value)
+    return chartTrimTrailingZeros(trimmed)
+}
+
+nonisolated func chartFormatPrice(_ value: Double) -> String {
+    guard value.isFinite else { return "—" }
+    let a = abs(value)
+    if a == 0 { return "0" }
+    if a >= 1000 {
+        let formatted = value.formatted(.number.locale(chartPOSIXLocale).grouping(.automatic).precision(.fractionLength(0...2)))
+        return formatted == "-0" ? "0" : formatted
+    }
+    let raw: String
+    if a >= 1 { raw = String(format: "%.4f", value) }
+    else if a >= 0.01 { raw = String(format: "%.5f", value) }
+    else if a >= 0.0001 { raw = String(format: "%.7f", value) }
+    else if a >= 0.00000001 { raw = String(format: "%.9f", value) }
+    else { return String(format: "%.2e", value) }
+    return chartTrimTrailingZeros(raw)
 }
 
 nonisolated func chartIntervalLabel(_ interval: String) -> String {
@@ -164,6 +186,8 @@ final class CandleFeed: ObservableObject {
     }
     @Published var errorMessage: String?
     @Published var isDisplayingCached = false
+    private var hasLoadedFreshNetworkData = false
+    private var loadedCacheKey: String?
 
     nonisolated private struct CachedCandles: Codable, Sendable {
         let candles: [Candle]
@@ -242,9 +266,14 @@ final class CandleFeed: ObservableObject {
         guard let entry, !entry.candles.isEmpty else { return nil }
         let clean = sanitizeCandles(entry.candles)
         guard !clean.isEmpty else { return nil }
-        if requiresFreshCrypto, let last = clean.last, let duration = intervalSeconds(interval) {
-            let maxDisplayAge = max(duration * 4, 900)
-            if Date().timeIntervalSince1970 - last.time > maxDisplayAge {
+        if let duration = intervalSeconds(interval) {
+            if requiresFreshCrypto, let last = clean.last {
+                let maxDisplayAge = max(duration * 4, 900)
+                if Date().timeIntervalSince1970 - last.time > maxDisplayAge {
+                    return nil
+                }
+            } else if duration < 14400, Date().timeIntervalSince(entry.savedAt) > 12 * 3600 {
+                // Intraday cached bars older than 12h (e.g. from a weekend/holiday session) should not flash before fresh 500 bars arrive.
                 return nil
             }
         }
@@ -316,7 +345,7 @@ final class CandleFeed: ObservableObject {
         }
     }
 
-    private static func mergeCandles(existing: [Candle], incoming: [Candle], maxCount: Int) -> [Candle] {
+    private static func mergeCandles(existing: [Candle], incoming: [Candle], maxCount: Int, intervalSeconds: TimeInterval? = nil) -> [Candle] {
         guard !existing.isEmpty else {
             return incoming.count > maxCount ? Array(incoming.suffix(maxCount)) : incoming
         }
@@ -333,6 +362,14 @@ final class CandleFeed: ObservableObject {
                 lo = mid + 1
             } else {
                 hi = mid
+            }
+        }
+        if lo > 0 {
+            let seamGap = firstIncomingTime - existing[lo - 1].time
+            let barDuration = intervalSeconds ?? 300
+            let maxAllowedGap = barDuration < 14400 ? max(barDuration * 96, 72 * 3600) : max(barDuration * 60, 30 * 86400)
+            if seamGap > maxAllowedGap {
+                return incoming.count > maxCount ? Array(incoming.suffix(maxCount)) : incoming
             }
         }
         let combined = existing[..<lo] + incoming
@@ -892,6 +929,8 @@ final class CandleFeed: ObservableObject {
         candles = []
         errorMessage = nil
         isDisplayingCached = false
+        hasLoadedFreshNetworkData = false
+        loadedCacheKey = nil
     }
 
     static func cancelInFlightLoads() {
@@ -950,6 +989,10 @@ final class CandleFeed: ObservableObject {
 
     func hydrateFromCache(baseURL: String, symbol: String, interval: String, includeHistory: Bool = false, requiresFreshCrypto: Bool = false) {
         let cacheKey = "\(baseURL)|\(symbol)|\(interval)|\(includeHistory)"
+        if loadedCacheKey != cacheKey {
+            loadedCacheKey = cacheKey
+            hasLoadedFreshNetworkData = false
+        }
         errorMessage = nil
         // Paint immediately from memory or shared MarketDataService cache (stale-while-revalidate);
         // freshness is validated asynchronously during `load(...)`.
@@ -973,6 +1016,10 @@ final class CandleFeed: ObservableObject {
             return
         }
         let cacheKey = "\(baseURL)|\(symbol)|\(interval)|\(includeHistory)"
+        if loadedCacheKey != cacheKey {
+            loadedCacheKey = cacheKey
+            hasLoadedFreshNetworkData = false
+        }
         if candles.isEmpty,
            let cached = await Self.readCachedAsync(for: cacheKey, interval: interval, requiresFreshCrypto: false) {
             if Task.isCancelled { return }
@@ -985,12 +1032,13 @@ final class CandleFeed: ObservableObject {
            Date().timeIntervalSince(mem.savedAt) < 5,
            mem.candles.count >= 120 {
             if candles != mem.candles { candles = mem.candles }
+            hasLoadedFreshNetworkData = true
             isDisplayingCached = false
             if errorMessage != nil { errorMessage = nil }
             return
         }
 
-        let isDeltaRefresh = !includeHistory && candles.count >= 200
+        let isDeltaRefresh = hasLoadedFreshNetworkData && !includeHistory && candles.count >= 200
         let requestLimit = includeHistory ? "1500" : (isDeltaRefresh ? "120" : "500")
         let result = await Self.fetchSharedCandles(
             baseURL: baseURL, symbol: symbol, interval: interval,
@@ -999,9 +1047,18 @@ final class CandleFeed: ObservableObject {
         if Task.isCancelled { return }
         switch result {
         case .success(let sorted):
-            let updated = includeHistory
-                ? sorted
-                : Self.mergeCandles(existing: candles, incoming: sorted, maxCount: 1500)
+            let updated: [Candle]
+            if includeHistory || !isDeltaRefresh {
+                updated = sorted
+            } else {
+                updated = Self.mergeCandles(
+                    existing: candles,
+                    incoming: sorted,
+                    maxCount: 1500,
+                    intervalSeconds: Self.intervalSeconds(interval)
+                )
+            }
+            hasLoadedFreshNetworkData = true
             let didChange = candles != updated
             if didChange {
                 candles = updated
@@ -1138,7 +1195,7 @@ struct TradeOutcomePlot: View {
             let low = min(minCandleLow, position.entry, position.stop, position.target)
             let high = max(maxCandleHigh, position.entry, position.stop, position.target)
             let margin = max((high - low) * 0.12, 1e-12)
-            let labels = stride(from: 0, to: candles.count, by: max(1, candles.count / 5)).map { index in
+            let labels = stride(from: candles.count - 1, through: 0, by: -max(1, candles.count / 5)).map { index in
                 ChartTimeLabel(index: index, text: Self.timeFormatter.string(from: Date(timeIntervalSince1970: candles[index].time)))
             }
             let layout = ChartLayout(
@@ -1222,6 +1279,12 @@ nonisolated struct ForwardChartPosition {
     var keepsEntryFrame = false
     var isTargetDraggable = false
     var isStopDraggable = false
+    var showsTPStopBands = true
+    var isLongSide: Bool? = nil
+    var entryBadgeLabel: String? = nil
+    var exitBadgeLabel: String? = nil
+    var isProfitExit: Bool? = nil
+    var drawExecutionSpan = false
 
     func withEntryFrame(_ enabled: Bool) -> Self {
         var position = self
@@ -1339,7 +1402,7 @@ nonisolated struct ChartLayout {
             decimals += 1
             idx = priceReference.index(after: idx)
         }
-        let raw = String(format: Self.fastFormatCache[decimals] ?? "%.4f", price)
+        let raw = chartTrimTrailingZeros(String(format: Self.fastFormatCache[decimals] ?? "%.4f", price))
         if decimals >= 6 || abs(price) < 1000 || !price.isFinite {
             return raw
         }
@@ -1481,7 +1544,13 @@ private nonisolated func drawCandleChart(_ ctx: inout GraphicsContext, frame: Ca
         }
     }
     if let pos = layout.position {
-        reservedAxisYs.append(contentsOf: [pos.entry, pos.stop, pos.target].map(yPos))
+        reservedAxisYs.append(yPos(pos.entry))
+        if pos.showsTPStopBands {
+            reservedAxisYs.append(contentsOf: [pos.stop, pos.target].map(yPos))
+        }
+        if let exitPrice = pos.exitPrice, exitPrice.isFinite, exitPrice > 0 {
+            reservedAxisYs.append(yPos(exitPrice))
+        }
     }
 
     ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(serverStyle ? .white : ChartPalette.background))
@@ -1617,7 +1686,10 @@ private nonisolated func drawCandleChart(_ ctx: inout GraphicsContext, frame: Ca
     }
 
     // Last price line + tag
-    if (serverStyle || layout.position == nil || layout.analysis != nil) && layout.lastPrice >= layout.lo && layout.lastPrice <= layout.hi {
+    let hideLastTagForClosedExecution = layout.position?.drawExecutionSpan == true && layout.position?.exitPrice != nil
+    if !hideLastTagForClosedExecution,
+       (serverStyle || layout.position == nil || layout.analysis != nil),
+       layout.lastPrice >= layout.lo, layout.lastPrice <= layout.hi {
         let y = yPos(layout.lastPrice)
         let tint = layout.lastIsUp ? up : down
         var line = Path()
@@ -1643,15 +1715,17 @@ private nonisolated func drawCandleChart(_ ctx: inout GraphicsContext, frame: Ca
     // Keep time labels readable when the device is narrow or the chart is panned.
     let timeSize: CGFloat = serverStyle ? max(15, 10.5 / frame.scale) : 10.5
     let timeFont = serverStyle ? ServerChartFonts.mono(timeSize) : Font.system(size: timeSize, design: .monospaced)
-    var lastTimeEdge: CGFloat = 0
+    var lastTimeEdge = plot.width
     for label in layout.timeLabels {
         let x = (CGFloat(Double(label.index) + layout.pad) + 0.5) * step
         let halfWidth = CGFloat(label.text.count) * timeSize * 0.32
-        guard x - halfWidth >= lastTimeEdge, x + halfWidth <= plot.width else { continue }
-        lastTimeEdge = x + halfWidth + 6
+        guard x >= 0, x <= plot.width, plot.width >= 2 * halfWidth else { continue }
+        let labelX = min(max(x, halfWidth), plot.width - halfWidth)
+        guard labelX + halfWidth <= lastTimeEdge + 0.01 else { continue }
+        lastTimeEdge = labelX - halfWidth - 6
         ctx.draw(
             Text(label.text).font(timeFont).foregroundColor(axisText),
-            at: CGPoint(x: x, y: plot.height + axisH / 2),
+            at: CGPoint(x: labelX, y: plot.height + axisH / 2),
             anchor: .center
         )
     }
@@ -1729,8 +1803,15 @@ private nonisolated func drawForwardPosition(
     }
 
     let entryX = x(for: position.entryTime)
-    let exitX = position.exitTime.flatMap { position.candleIndex(at: $0, in: candles) }
+    let rawExitX = position.exitTime.flatMap { position.candleIndex(at: $0, in: candles) }
         .map { (CGFloat(Double($0) + layout.pad) + 0.5) * step }
+    let exitX: CGFloat? = rawExitX ?? (position.drawExecutionSpan
+        ? position.exitTime.flatMap { t -> CGFloat? in
+            guard t >= firstCandle.time, t <= lastCandle.time + position.candleDuration * 1.5,
+                  let idx = candles.lastIndex(where: { $0.time <= t }) else { return nil }
+            return (CGFloat(Double(idx) + layout.pad) + 0.5) * step
+        }
+        : nil)
     // The entry candle can be missing from the feed; anchor to the next available candle instead of hiding the tool.
     let anchoredX: CGFloat? = entryX ?? (position.entryTime >= firstCandle.time
         ? candles.firstIndex(where: { $0.time >= position.entryTime }).map { CGFloat(Double($0) + layout.pad) * step }
@@ -1745,24 +1826,73 @@ private nonisolated func drawForwardPosition(
     if position.isProjection || position.keepsEntryFrame {
         let minProjW: CGFloat = layout.serverStyle ? 104 : 62
         right = min(plot.maxX - (layout.serverStyle ? 4 : 2), max(lastVisibleEdge + minProjW, left + step * 12))
+    } else if position.drawExecutionSpan && position.exitPrice == nil {
+        right = max(lastVisibleEdge, left)
     } else {
         right = exitX ?? (position.exitTime.map { $0 < firstCandle.time } == true ? plot.minX : lastVisibleEdge)
     }
     var plotContext = context
     plotContext.clip(to: Path(plot))
 
-    let levels: [(price: Double, color: Color)] = [
-        (position.stop, ChartPalette.down),
-        (position.target, ChartPalette.up),
-        (position.entry, .blue)
-    ]
+    var levels: [(price: Double, color: Color)] = [(position.entry, .blue)]
+    if position.showsTPStopBands {
+        levels = [
+            (position.stop, ChartPalette.down),
+            (position.target, ChartPalette.up),
+            (position.entry, .blue)
+        ]
+    }
     let entryY = priceY(position.entry)
-    if right > left && (position.entryTime < lastCandle.time + position.candleDuration || entryNearSnapshotEnd) {
+    if position.showsTPStopBands && right > left && (position.entryTime < lastCandle.time + position.candleDuration || entryNearSnapshotEnd) {
         for level in levels.prefix(2) {
             let y = priceY(level.price)
             let rect = CGRect(x: left, y: min(entryY, y), width: right - left, height: abs(entryY - y))
             plotContext.fill(Path(rect), with: .color(level.color.opacity(0.16)))
         }
+    }
+
+    let isProfit = position.isProfitExit ?? (position.exitPrice == position.target)
+    let outcomeColor: Color = position.exitPrice != nil
+        ? (isProfit ? ChartPalette.up : ChartPalette.down)
+        : .blue
+
+    if position.drawExecutionSpan, let exitPrice = position.exitPrice, exitPrice.isFinite, exitPrice > 0 {
+        let exitY = priceY(exitPrice)
+        if right > left {
+            let spanRect = CGRect(x: left, y: min(entryY, exitY), width: right - left, height: max(abs(entryY - exitY), 1.5))
+            plotContext.fill(Path(spanRect), with: .color(outcomeColor.opacity(0.13)))
+
+            var exitLine = Path()
+            exitLine.move(to: CGPoint(x: left, y: exitY))
+            exitLine.addLine(to: CGPoint(x: right, y: exitY))
+            plotContext.stroke(exitLine, with: .color(outcomeColor.opacity(0.92)), style: StrokeStyle(lineWidth: layout.serverStyle ? 1.5 : 1.0, dash: [4, 3]))
+        }
+        let startGuideX = entryX ?? anchoredX
+        if let startGuideX, startGuideX >= plot.minX, startGuideX <= plot.maxX {
+            var vEntry = Path()
+            vEntry.move(to: CGPoint(x: startGuideX, y: plot.minY))
+            vEntry.addLine(to: CGPoint(x: startGuideX, y: plot.maxY))
+            plotContext.stroke(vEntry, with: .color(Color.blue.opacity(0.32)), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
+        }
+        if let exitX, exitX >= plot.minX, exitX <= plot.maxX {
+            var vExit = Path()
+            vExit.move(to: CGPoint(x: exitX, y: plot.minY))
+            vExit.addLine(to: CGPoint(x: exitX, y: plot.maxY))
+            plotContext.stroke(vExit, with: .color(outcomeColor.opacity(0.38)), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
+        }
+        let diagStart = startGuideX ?? left
+        let diagEnd = exitX ?? right
+        if diagEnd >= diagStart {
+            var diag = Path()
+            diag.move(to: CGPoint(x: diagStart, y: entryY))
+            diag.addLine(to: CGPoint(x: diagEnd, y: exitY))
+            plotContext.stroke(diag, with: .color(outcomeColor), style: StrokeStyle(lineWidth: layout.serverStyle ? 2.2 : 1.4, dash: [6, 4]))
+        }
+    } else if position.drawExecutionSpan, let startGuideX = entryX ?? anchoredX, startGuideX >= plot.minX, startGuideX <= plot.maxX {
+        var vEntry = Path()
+        vEntry.move(to: CGPoint(x: startGuideX, y: plot.minY))
+        vEntry.addLine(to: CGPoint(x: startGuideX, y: plot.maxY))
+        plotContext.stroke(vEntry, with: .color(Color.blue.opacity(0.32)), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
     }
 
     if right > left {
@@ -1772,33 +1902,79 @@ private nonisolated func drawForwardPosition(
                 path.move(to: CGPoint(x: left, y: y))
                 path.addLine(to: CGPoint(x: right, y: y))
             }
-            let isTP = level.price == position.target
-            let isSL = level.price == position.stop
+            let isTP = position.showsTPStopBands && level.price == position.target
+            let isSL = position.showsTPStopBands && level.price == position.stop
             let isDraggableLine = (isTP && position.isTargetDraggable) || (isSL && position.isStopDraggable)
-            plotContext.stroke(line, with: .color(level.color), lineWidth: isDraggableLine ? 1.6 : 1)
+            if position.drawExecutionSpan && level.price == position.entry {
+                plotContext.stroke(line, with: .color(level.color.opacity(0.95)), style: StrokeStyle(lineWidth: layout.serverStyle ? 1.5 : 1.0, dash: [4, 3]))
+            } else {
+                plotContext.stroke(line, with: .color(level.color), lineWidth: isDraggableLine ? 1.6 : 1)
+            }
         }
     }
 
-    func drawMarker(x: CGFloat, y: CGFloat, color: Color) {
-        let r: CGFloat = layout.serverStyle ? 4 : 2.5
+    func drawMarker(x: CGFloat, y: CGFloat, color: Color, radius: CGFloat? = nil) {
+        let r: CGFloat = radius ?? (layout.serverStyle ? 4 : 2.5)
         let dot = Path(ellipseIn: CGRect(x: x - r, y: y - r, width: r * 2, height: r * 2))
         plotContext.fill(dot, with: .color(color))
-        plotContext.stroke(dot, with: .color(ChartPalette.background), lineWidth: layout.serverStyle ? 1.5 : 1)
+        plotContext.stroke(dot, with: .color(ChartPalette.background), lineWidth: layout.serverStyle ? 1.6 : 1)
     }
 
-    if let entryX { drawMarker(x: entryX, y: entryY, color: .blue) }
+    func drawBadge(_ text: String, anchorX: CGFloat, anchorY: CGFloat, placeAbove: Bool, fill: Color) {
+        let badgeFont = Font.system(size: layout.serverStyle ? 15 : 8.5, weight: .bold)
+        let resolved = plotContext.resolve(Text(verbatim: text).font(badgeFont).foregroundColor(.white))
+        let measured = resolved.measure(in: CGSize(width: 180, height: 40))
+        let padH: CGFloat = layout.serverStyle ? 14 : 6
+        let padV: CGFloat = layout.serverStyle ? 6 : 2.5
+        let w = measured.width + padH
+        let h = measured.height + padV
+        let offsetY: CGFloat = (layout.serverStyle ? 14 : 9) + h / 2
+        let rawY = placeAbove ? (anchorY - offsetY) : (anchorY + offsetY)
+        let rectX = min(max(anchorX - w / 2, plot.minX + 4), max(plot.minX + 4, plot.maxX - w - 4))
+        let rectY = min(max(rawY - h / 2, plot.minY + 4), max(plot.minY + 4, plot.maxY - h - 4))
+        let rect = CGRect(x: rectX, y: rectY, width: w, height: h)
+        let shape = Path(roundedRect: rect, cornerRadius: layout.serverStyle ? 7 : 3.5)
+        plotContext.fill(shape, with: .color(fill.opacity(0.95)))
+        plotContext.stroke(shape, with: .color(Color.white.opacity(0.9)), lineWidth: layout.serverStyle ? 1.3 : 0.8)
+        plotContext.draw(resolved, at: CGPoint(x: rect.midX, y: rect.midY), anchor: .center)
+    }
+
+    let entryPointX = entryX ?? (position.drawExecutionSpan ? anchoredX : nil)
+    if let entryPointX {
+        let markerColor = position.drawExecutionSpan ? Color(red: 0.14, green: 0.45, blue: 0.92) : Color.blue
+        drawMarker(x: entryPointX, y: entryY, color: markerColor, radius: position.drawExecutionSpan ? (layout.serverStyle ? 5.5 : 3.2) : nil)
+        if let entryBadge = position.entryBadgeLabel, !entryBadge.isEmpty {
+            let exitYValue = position.exitPrice.map(priceY)
+            let placeEntryAbove = exitYValue.map { entryY <= $0 } ?? true
+            drawBadge(entryBadge, anchorX: entryPointX, anchorY: entryY, placeAbove: placeEntryAbove, fill: markerColor)
+        }
+    }
     if !position.keepsEntryFrame, let exitX, let exitPrice = position.exitPrice {
-        drawMarker(x: exitX, y: priceY(exitPrice), color: exitPrice == position.target ? ChartPalette.up : ChartPalette.down)
+        let exitY = priceY(exitPrice)
+        let dotColor = position.drawExecutionSpan ? outcomeColor : (exitPrice == position.target ? ChartPalette.up : ChartPalette.down)
+        drawMarker(x: exitX, y: exitY, color: dotColor, radius: position.drawExecutionSpan ? (layout.serverStyle ? 5.5 : 3.2) : nil)
+        if let exitBadge = position.exitBadgeLabel, !exitBadge.isEmpty {
+            let placeExitAbove = exitY <= entryY
+            drawBadge(exitBadge, anchorX: exitX, anchorY: exitY, placeAbove: placeExitAbove, fill: dotColor)
+        }
     }
 
     // Labels on the lines plus price tags on the axis, so entry, stop and target are identifiable.
-    let isLong = position.target > position.entry
+    let isLong = position.isLongSide ?? (position.target > position.entry)
     let font = layout.serverStyle ? ServerChartFonts.mono(22, bold: true) : Font.system(size: 8.5, weight: .bold, design: .monospaced)
-    let labels: [(price: Double, color: Color, name: String, above: Bool)] = [
-        (position.target, ChartPalette.up, "TP", isLong),
-        (position.stop, ChartPalette.down, "SL", !isLong),
-        (position.entry, .blue, "", true)
-    ]
+    var labels: [(price: Double, color: Color, name: String, above: Bool)] = []
+    if position.showsTPStopBands {
+        labels = [
+            (position.target, ChartPalette.up, "TP", isLong),
+            (position.stop, ChartPalette.down, "SL", !isLong),
+            (position.entry, .blue, "", true)
+        ]
+    } else {
+        labels = [(position.entry, Color(red: 0.14, green: 0.45, blue: 0.92), "", true)]
+        if position.drawExecutionSpan, let exitPrice = position.exitPrice, exitPrice.isFinite, exitPrice > 0 {
+            labels.append((exitPrice, outcomeColor, "", false))
+        }
+    }
     for item in labels {
         let y = priceY(item.price)
         guard y >= 0, y <= plot.height else { continue }
@@ -1839,13 +2015,33 @@ private nonisolated func drawForwardPosition(
                 }
             }
         }
-        // Position labels stay on the plot so the original price tags remain unobstructed.
-        if layout.serverStyle { continue }
-        let tagY = min(max(y, 6.5), plot.height - 6.5)
-        let tag = CGRect(x: plot.maxX + 1, y: tagY - 6, width: axisWidth - 2, height: 12)
-        context.fill(Path(roundedRect: tag, cornerRadius: 2), with: .color(item.color))
-        context.draw(Text(layout.compactAxis ? layout.axisText(item.price) : chartFormatPrice(item.price)).font(.system(size: 7.2, weight: .semibold, design: .monospaced)).foregroundColor(.white),
-                     at: CGPoint(x: tag.midX, y: tagY), anchor: .center)
+        // Position labels stay on the plot so the original price tags remain unobstructed,
+        // except real trade execution charts where Entry/Exit price tags belong on the axis.
+        if layout.serverStyle && !position.drawExecutionSpan { continue }
+        if layout.serverStyle && position.drawExecutionSpan && position.exitPrice == nil &&
+            abs(y - priceY(layout.lastPrice)) < 24 {
+            continue
+        }
+        let halfH: CGFloat = layout.serverStyle ? max(11, axisWidth * 0.11) : 6
+        let tagY = min(max(y, halfH + 0.5), max(halfH + 0.5, plot.height - halfH - 0.5))
+        let tag = CGRect(
+            x: plot.maxX + (layout.serverStyle ? 1 : 1),
+            y: tagY - halfH,
+            width: axisWidth - (layout.serverStyle ? 4 : 2),
+            height: halfH * 2
+        )
+        context.fill(Path(roundedRect: tag, cornerRadius: layout.serverStyle ? 3 : 2), with: .color(item.color))
+        let tagLabel = layout.compactAxis || layout.serverStyle ? layout.axisText(item.price) : chartFormatPrice(item.price)
+        let tagFont: Font = if layout.serverStyle {
+            ServerChartFonts.mono(min(max(10.5, halfH * 1.1), (axisWidth - 10) / (0.63 * CGFloat(max(1, tagLabel.count)))), bold: true)
+        } else {
+            .system(size: 7.2, weight: .semibold, design: .monospaced)
+        }
+        context.draw(
+            Text(tagLabel).font(tagFont).foregroundColor(.white),
+            at: CGPoint(x: layout.serverStyle ? tag.minX + 7 : tag.midX, y: tagY),
+            anchor: layout.serverStyle ? .leading : .center
+        )
     }
 }
 
@@ -2062,6 +2258,123 @@ private nonisolated struct ChartHunt: Decodable, Sendable {
     }
 }
 
+private enum CandleChartPanTarget {
+    case panBody, verticalAxis, horizontalAxis, directHandle, ignore
+}
+
+/// UIKit pan overlay so unzoomed vertical drags on the chart body return `false`
+/// from `gestureRecognizerShouldBegin(_:)` and immediately hand the live touch to
+/// the enclosing `ScrollView` / `UISheetPresentationController` pull-to-dismiss gesture.
+private struct CandleChartPanOverlay: UIViewRepresentable {
+    let isDisabled: Bool
+    let isPriceScaleModified: Bool
+    let classifyTarget: (CGPoint) -> CandleChartPanTarget
+    let onBeganOrChanged: (CGPoint, CGPoint, CGSize) -> Void
+    let onEnded: (CGPoint, CGPoint, CGSize) -> Void
+    let onCancelled: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.backgroundColor = .clear
+        view.isOpaque = false
+        let pan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePan(_:)))
+        pan.maximumNumberOfTouches = 1
+        pan.cancelsTouchesInView = false
+        pan.delegate = context.coordinator
+        view.addGestureRecognizer(pan)
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.parent = self
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var parent: CandleChartPanOverlay
+        private var startLocation: CGPoint = .zero
+
+        init(parent: CandleChartPanOverlay) {
+            self.parent = parent
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard let pan = gestureRecognizer as? UIPanGestureRecognizer,
+                  let view = pan.view,
+                  !parent.isDisabled else { return false }
+            let loc = pan.location(in: view)
+            let tr = pan.translation(in: view)
+            let vel = pan.velocity(in: view)
+            let start = CGPoint(x: loc.x - tr.x, y: loc.y - tr.y)
+            let useTranslation = abs(tr.x) >= 2 || abs(tr.y) >= 2
+            let dx = useTranslation ? tr.x : vel.x
+            let dy = useTranslation ? tr.y : vel.y
+
+            switch parent.classifyTarget(start) {
+            case .directHandle:
+                startLocation = start
+                return true
+            case .verticalAxis:
+                guard abs(dy) >= abs(dx) else { return false }
+                startLocation = start
+                return true
+            case .horizontalAxis:
+                guard abs(dx) >= abs(dy) else { return false }
+                startLocation = start
+                return true
+            case .panBody:
+                guard abs(dx) > abs(dy) || parent.isPriceScaleModified else { return false }
+                startLocation = start
+                return true
+            case .ignore:
+                return false
+            }
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            false
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            guard gestureRecognizer !== otherGestureRecognizer,
+                  otherGestureRecognizer is UIPanGestureRecognizer,
+                  !(otherGestureRecognizer is UIScreenEdgePanGestureRecognizer),
+                  let panView = gestureRecognizer.view,
+                  let otherView = otherGestureRecognizer.view else { return false }
+            return panView.isDescendant(of: otherView) && panView !== otherView
+        }
+
+        @objc func handlePan(_ pan: UIPanGestureRecognizer) {
+            guard let view = pan.view else { return }
+            let location = pan.location(in: view)
+            let tr = pan.translation(in: view)
+            let translation = CGSize(width: tr.x, height: tr.y)
+            switch pan.state {
+            case .began:
+                startLocation = CGPoint(x: location.x - tr.x, y: location.y - tr.y)
+                parent.onBeganOrChanged(startLocation, location, translation)
+            case .changed:
+                parent.onBeganOrChanged(startLocation, location, translation)
+            case .ended:
+                parent.onEnded(startLocation, location, translation)
+            case .cancelled, .failed:
+                parent.onCancelled()
+            default:
+                break
+            }
+        }
+    }
+}
+
 struct CandleChartCanvas: View {
     let candles: [Candle]
     let interval: String
@@ -2248,35 +2561,49 @@ struct CandleChartCanvas: View {
                     chartCanvas
                         .aspectRatio(ServerChartStyle.aspectRatio, contentMode: .fit)
                         .clipShape(.rect(cornerRadius: 12))
-                    if (abs(scrollBack) > 2 || snapshotEndTime != nil || !followsLatest), (latestCandles ?? candles).count >= 2 {
-                        Button {
-                            withAnimation(.easeOut(duration: 0.2)) {
-                                showsLatestCandles = true
-                                isBrowsingTime = true
-                                viewportAdjusted = true
-                                followsLatest = true
-                                scrollBack = 0
-                                priceScale = 1
-                                priceOffset = 0
+                    HStack(spacing: 5) {
+                        if (abs(scrollBack) > 2 || snapshotEndTime != nil || !followsLatest), (latestCandles ?? candles).count >= 2 {
+                            Button {
+                                withAnimation(.easeOut(duration: 0.2)) {
+                                    showsLatestCandles = true
+                                    isBrowsingTime = true
+                                    viewportAdjusted = true
+                                    followsLatest = true
+                                    scrollBack = 0
+                                    priceScale = 1
+                                    priceOffset = 0
+                                }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Circle()
+                                        .fill(followsLatest ? Color.green : Color.accentColor)
+                                        .frame(width: 6, height: 6)
+                                    Text(followsLatest ? "زنده" : "آخرین کندل")
+                                }
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(.black.opacity(0.68), in: Capsule())
                             }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Circle()
-                                    .fill(followsLatest ? Color.green : Color.accentColor)
-                                    .frame(width: 6, height: 6)
-                                Text(followsLatest ? "زنده" : "آخرین کندل")
-                            }
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(.black.opacity(0.68), in: Capsule())
+                            .buttonStyle(.plain)
+                        }
+                        Button(action: handleResetButtonTap) {
+                            Image(systemName: "arrow.counterclockwise")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(.white)
+                                .frame(width: 24, height: 22)
+                                .background(
+                                    isViewportModified ? Color.accentColor : Color.black.opacity(0.68),
+                                    in: RoundedRectangle(cornerRadius: 6)
+                                )
                         }
                         .buttonStyle(.plain)
-                        .padding(.trailing, 8)
-                        .padding(.bottom, 26)
-                        .environment(\.layoutDirection, .rightToLeft)
+                        .accessibilityLabel("بازنشانی نمای چارت")
                     }
+                    .padding(.trailing, 6)
+                    .padding(.bottom, 23)
+                    .environment(\.layoutDirection, .rightToLeft)
                 }
             } else {
                 VStack(spacing: 8) {
@@ -2291,21 +2618,317 @@ struct CandleChartCanvas: View {
         }
     }
 
+    private func panTarget(at point: CGPoint, frame: CandleChartFrame, layout: ChartLayout?) -> CandleChartPanTarget {
+        switch dragMode(at: point, frame: frame, layout: layout) {
+        case .dragTarget, .dragStop, .dragManualTarget, .dragManualStop:
+            return .directHandle
+        case .priceAxis:
+            return .verticalAxis
+        case .timeAxis:
+            return .horizontalAxis
+        case .pan:
+            return .panBody
+        case .ignored, .drawing, .crosshair:
+            return .ignore
+        }
+    }
+
+    private func handleChartDragChanged(
+        startLocation: CGPoint,
+        location: CGPoint,
+        translation: CGSize,
+        frame: CandleChartFrame,
+        layout: ChartLayout?
+    ) {
+        guard pinchBase == nil else { return }
+        let mode: ChartDragMode = longPressCrosshairActive
+            ? .crosshair
+            : (activeDrag ?? dragMode(at: startLocation, frame: frame, layout: layout))
+        if activeDrag == nil && !longPressCrosshairActive {
+            activeDrag = mode
+            if mode != .ignored {
+                onInteractionChange?(true)
+            }
+        }
+        switch mode {
+        case .crosshair:
+            let local = frame.local(location)
+            crosshairState.location = CGPoint(
+                x: min(max(local.x, 0), frame.plotSize.width),
+                y: min(max(local.y, 0), frame.plotSize.height)
+            )
+        case .priceAxis:
+            viewportAdjusted = true
+            let base = priceScaleBase ?? priceScale
+            priceScaleBase = base
+            // Dragging the price axis DOWN expands the price range (compresses candles / zooms out).
+            // In makeLayout(), halfRange scales linearly with priceScale, so positive translation increases scale.
+            let factor = exp(Double(translation.height) / 180)
+            let updated = min(max(base * factor, 0.2), 5)
+            if priceScale != updated { priceScale = updated }
+        case .timeAxis:
+            // Horizontal drag on the time axis scales the candle count around the viewport center.
+            viewportAdjusted = true
+            let base = timeScaleBase ?? visibleCount
+            let startSB = timeScaleScrollBackBase ?? scrollBack
+            if timeScaleBase == nil { timeScaleBase = base }
+            if timeScaleScrollBackBase == nil { timeScaleScrollBackBase = startSB }
+            let factor = exp(Double(translation.width) / 180)
+            let updated = visibleBarsForZoom(base * factor)
+            if visibleCount != updated {
+                visibleCount = updated
+                if abs(startSB) > 0.5 {
+                    let rawSB = startSB + zoomShift(from: base, to: updated, anchor: 0.5)
+                    scrollBack = min(max(rawSB, -futureLimit), maximumScrollBack)
+                }
+            }
+        case .pan:
+            viewportAdjusted = true
+            let base = dragBase ?? scrollBack
+            dragBase = base
+            let slots = Double(max(layout?.slots ?? 1, 1))
+            let plotScreenWidth = max(1.0, Double(frame.plotSize.width * frame.scale))
+            let step = max(0.5, plotScreenWidth / slots)
+            let proposed = base + Double(translation.width) / step
+            moveViewport(to: proposed)
+
+            let plotScreenHeight = max(1.0, Double(frame.plotSize.height * frame.scale))
+            let baseY = priceOffsetBase ?? priceOffset
+            priceOffsetBase = baseY
+            if effectiveLogScale, let lo = layout?.lo, let hi = layout?.hi, lo > 0, hi > 0 {
+                let lSpan = dragSpanBase ?? max(log(hi) - log(lo), 1e-6)
+                dragSpanBase = lSpan
+                let deltaLog = Double(translation.height) / plotScreenHeight * lSpan
+                let clampedOffset = min(max(baseY + deltaLog, -lSpan * 4), lSpan * 4)
+                if priceOffset != clampedOffset { priceOffset = clampedOffset }
+            } else {
+                let span = dragSpanBase ?? max((layout?.hi ?? 1) - (layout?.lo ?? 0), 1e-12)
+                dragSpanBase = span
+                let deltaPrice = Double(translation.height) / plotScreenHeight * span
+                let clampedOffset = min(max(baseY + deltaPrice, -span * 4), span * 4)
+                if priceOffset != clampedOffset { priceOffset = clampedOffset }
+            }
+        case .drawing:
+            if selectedTool == .brush, let layout {
+                appendBrushPoint(at: frame.local(location), plot: frame.plotSize, layout: layout)
+            }
+        case .dragTarget:
+            if let pos = position, let layout, let onTargetPriceDrag {
+                let localY = min(max(frame.local(location).y, 0), frame.plotSize.height)
+                let rawTarget = layout.price(atYFraction: Double(localY / max(frame.plotSize.height, 1)))
+                let risk = abs(pos.entry - pos.stop)
+                let isLong = pos.entry >= pos.stop
+                let minSpan = max(risk * 0.25, abs(pos.entry) * 0.0005)
+                let maxSpan = max(risk * 25.0, abs(pos.entry) * 0.9)
+                let clamped: Double
+                if isLong {
+                    clamped = min(max(rawTarget, pos.entry + minSpan), pos.entry + maxSpan)
+                } else {
+                    clamped = max(min(rawTarget, pos.entry - minSpan), max(pos.entry * 0.02, pos.entry - maxSpan))
+                }
+                if clamped.isFinite && clamped > 0 {
+                    onTargetPriceDrag(clamped)
+                    let now = Date()
+                    if now.timeIntervalSince(lastTargetHapticAt) > 0.14 {
+                        lastTargetHapticAt = now
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    }
+                }
+            }
+        case .dragStop:
+            if let pos = position, let layout, let onStopPriceDrag {
+                let localY = min(max(frame.local(location).y, 0), frame.plotSize.height)
+                let rawStop = layout.price(atYFraction: Double(localY / max(frame.plotSize.height, 1)))
+                let isLong = pos.target >= pos.entry
+                let minSpan = max(abs(pos.entry) * 0.0005, 1e-8)
+                let maxSpan = max(abs(pos.entry) * 0.8, minSpan * 20)
+                let clamped: Double
+                if isLong {
+                    clamped = max(min(rawStop, pos.entry - minSpan), max(pos.entry * 0.02, pos.entry - maxSpan))
+                } else {
+                    clamped = min(max(rawStop, pos.entry + minSpan), pos.entry + maxSpan)
+                }
+                if clamped.isFinite && clamped > 0 {
+                    onStopPriceDrag(clamped)
+                    let now = Date()
+                    if now.timeIntervalSince(lastTargetHapticAt) > 0.14 {
+                        lastTargetHapticAt = now
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    }
+                }
+            }
+        case .dragManualTarget(let drawingID):
+            if let idx = drawings.firstIndex(where: { $0.id == drawingID }),
+               let layout {
+                let levels = drawings[idx].manualPositionPrices()
+                let localY = min(max(frame.local(location).y, 0), frame.plotSize.height)
+                let rawTarget = layout.price(atYFraction: Double(localY / max(frame.plotSize.height, 1)))
+                let minSpan = max(abs(levels.entry) * 0.0005, 1e-8)
+                let maxSpan = max(abs(levels.entry) * 5.0, minSpan * 50)
+                let clamped: Double
+                if levels.isLong {
+                    clamped = min(max(rawTarget, levels.entry + minSpan), levels.entry + maxSpan)
+                } else {
+                    clamped = max(min(rawTarget, levels.entry - minSpan), max(levels.entry * 0.02, levels.entry - maxSpan))
+                }
+                if clamped.isFinite && clamped > 0 {
+                    drawings[idx].targetPrice = clamped
+                    let now = Date()
+                    if now.timeIntervalSince(lastTargetHapticAt) > 0.14 {
+                        lastTargetHapticAt = now
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    }
+                }
+            }
+        case .dragManualStop(let drawingID):
+            if let idx = drawings.firstIndex(where: { $0.id == drawingID }),
+               let layout {
+                let old = drawings[idx]
+                let levels = old.manualPositionPrices()
+                let localY = min(max(frame.local(location).y, 0), frame.plotSize.height)
+                let rawStop = layout.price(atYFraction: Double(localY / max(frame.plotSize.height, 1)))
+                let minSpan = max(abs(levels.entry) * 0.0005, 1e-8)
+                let maxSpan = max(abs(levels.entry) * 0.9, minSpan * 20)
+                let clamped: Double
+                if levels.isLong {
+                    clamped = max(min(rawStop, levels.entry - minSpan), max(levels.entry * 0.02, levels.entry - maxSpan))
+                } else {
+                    clamped = min(max(rawStop, levels.entry + minSpan), levels.entry + maxSpan)
+                }
+                if clamped.isFinite && clamped > 0 {
+                    drawings[idx] = ChartDrawing(
+                        id: old.id,
+                        tool: old.tool,
+                        first: old.first,
+                        second: DrawingAnchor(time: old.second.time, price: clamped),
+                        points: old.points,
+                        targetPrice: old.targetPrice ?? levels.target
+                    )
+                    let now = Date()
+                    if now.timeIntervalSince(lastTargetHapticAt) > 0.14 {
+                        lastTargetHapticAt = now
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    }
+                }
+            }
+        case .ignored:
+            break
+        }
+    }
+
+    private func handleChartDragEnded(
+        startLocation: CGPoint,
+        location: CGPoint,
+        translation: CGSize,
+        frame: CandleChartFrame,
+        layout: ChartLayout?
+    ) {
+        guard pinchBase == nil, activeDrag != nil || longPressCrosshairActive else { return }
+        let mode: ChartDragMode = longPressCrosshairActive
+            ? .crosshair
+            : (activeDrag ?? dragMode(at: startLocation, frame: frame, layout: layout))
+        if mode == .drawing, let layout {
+            if selectedTool == .brush {
+                finishBrushStroke(at: frame.local(location), plot: frame.plotSize, layout: layout)
+            } else if selectedTool == .eraser {
+                eraseDrawing(at: frame.local(location), plot: frame.plotSize, layout: layout)
+            } else {
+                let end = frame.local(location)
+                let start = frame.local(startLocation)
+                if selectedTool == .trend, firstAnchor == nil,
+                   hypot(translation.width, translation.height) >= 6,
+                   anchor(at: end, plot: frame.plotSize, layout: layout) != nil {
+                    firstAnchor = anchor(at: start, plot: frame.plotSize, layout: layout)
+                }
+                addAnchor(at: end, plot: frame.plotSize, layout: layout)
+            }
+        } else if case .dragManualTarget = mode {
+            saveDrawings()
+        } else if case .dragManualStop = mode {
+            saveDrawings()
+        }
+        if mode != .ignored {
+            onInteractionChange?(false)
+        }
+        activeDrag = nil
+        dragBase = nil
+        priceOffsetBase = nil
+        dragSpanBase = nil
+        priceScaleBase = nil
+        timeScaleBase = nil
+        timeScaleScrollBackBase = nil
+        if longPressCrosshairActive {
+            longPressCrosshairActive = false
+            if !crosshairEnabled { crosshairState.location = nil }
+        }
+        if mode == .timeAxis {
+            // Snap once after the axis drag ends; mid-drag stays continuous.
+            visibleCount = min(max(visibleCount.rounded(), 15), visibleLimit)
+            pushSynchronizedVisibleBars()
+        }
+    }
+
+    private func handleChartDragCancelled() {
+        let wasActive = activeDrag != nil && activeDrag != .ignored
+        activeDrag = nil
+        dragBase = nil
+        priceOffsetBase = nil
+        dragSpanBase = nil
+        priceScaleBase = nil
+        timeScaleBase = nil
+        timeScaleScrollBackBase = nil
+        activeBrushPoints = []
+        lastBrushPoint = nil
+        if wasActive {
+            onInteractionChange?(false)
+        }
+    }
+
     private var chartCanvas: some View {
         GeometryReader { geo in
             let layout = makeLayout()
             let frame = CandleChartFrame(size: geo.size, serverStyle: serverStyle, compact: layout?.compactAxis == true)
-            Canvas { ctx, _ in
-                guard let layout else { return }
-                ctx.scaleBy(x: frame.scale, y: frame.scale)
-                if let serverHeader {
-                    let logicalH = max(720, frame.origin.y + frame.size.height)
-                    serverHeader.draw(in: &ctx, layout: layout, canvasHeight: logicalH)
+            ZStack(alignment: .topLeading) {
+                Canvas { ctx, _ in
+                    guard let layout else { return }
+                    ctx.scaleBy(x: frame.scale, y: frame.scale)
+                    if let serverHeader {
+                        let logicalH = max(720, frame.origin.y + frame.size.height)
+                        serverHeader.draw(in: &ctx, layout: layout, canvasHeight: logicalH)
+                    }
+                    ctx.translateBy(x: frame.origin.x, y: frame.origin.y)
+                    drawCandleChart(&ctx, frame: frame, layout: layout)
+                    drawHunts(&ctx, layout: layout, plot: frame.plotSize)
+                    drawAnnotations(&ctx, plot: frame.plotSize, layout: layout)
                 }
-                ctx.translateBy(x: frame.origin.x, y: frame.origin.y)
-                drawCandleChart(&ctx, frame: frame, layout: layout)
-                drawHunts(&ctx, layout: layout, plot: frame.plotSize)
-                drawAnnotations(&ctx, plot: frame.plotSize, layout: layout)
+                CandleChartPanOverlay(
+                    isDisabled: selectedTool != .pan || crosshairEnabled || longPressCrosshairActive || pinchBase != nil,
+                    isPriceScaleModified: abs(priceScale - 1) > 0.02 || abs(priceOffset) > 1e-12,
+                    classifyTarget: { start in
+                        panTarget(at: start, frame: frame, layout: layout)
+                    },
+                    onBeganOrChanged: { start, location, translation in
+                        handleChartDragChanged(
+                            startLocation: start,
+                            location: location,
+                            translation: translation,
+                            frame: frame,
+                            layout: layout
+                        )
+                    },
+                    onEnded: { start, location, translation in
+                        handleChartDragEnded(
+                            startLocation: start,
+                            location: location,
+                            translation: translation,
+                            frame: frame,
+                            layout: layout
+                        )
+                    },
+                    onCancelled: {
+                        handleChartDragCancelled()
+                    }
+                )
             }
             .task(id: "\(symbol)|\(interval)|\(chartCandles.first?.time ?? 0)|\(chartCandles.last?.time ?? 0)|\(chartCandles.count)|\(analysis != nil)|\(originHunt != nil)") {
                 hunts = []
@@ -2362,228 +2985,26 @@ struct CandleChartCanvas: View {
                     }
             )
             .highPriorityGesture(
-                DragGesture(minimumDistance: selectedTool == .pan && !crosshairEnabled ? 4 : 0)
+                DragGesture(minimumDistance: 0)
                     .onChanged { value in
-                        guard pinchBase == nil else { return }
-                        let mode: ChartDragMode = longPressCrosshairActive
-                            ? .crosshair
-                            : (activeDrag ?? dragMode(at: value.startLocation, frame: frame, layout: layout))
-                        if activeDrag == nil && !longPressCrosshairActive {
-                            activeDrag = mode
-                            if mode != .ignored {
-                                onInteractionChange?(true)
-                            }
-                        }
-                        switch mode {
-                        case .crosshair:
-                            let local = frame.local(value.location)
-                            crosshairState.location = CGPoint(
-                                x: min(max(local.x, 0), frame.plotSize.width),
-                                y: min(max(local.y, 0), frame.plotSize.height)
-                            )
-                        case .priceAxis:
-                            viewportAdjusted = true
-                            let base = priceScaleBase ?? priceScale
-                            priceScaleBase = base
-                            // Dragging the price axis DOWN expands the price range (compresses candles / zooms out).
-                            // In makeLayout(), halfRange scales linearly with priceScale, so positive translation increases scale.
-                            let factor = exp(Double(value.translation.height) / 180)
-                            let updated = min(max(base * factor, 0.2), 5)
-                            if priceScale != updated { priceScale = updated }
-                        case .timeAxis:
-                            // Horizontal drag on the time axis scales the candle count around the viewport center.
-                            viewportAdjusted = true
-                            let base = timeScaleBase ?? visibleCount
-                            let startSB = timeScaleScrollBackBase ?? scrollBack
-                            if timeScaleBase == nil { timeScaleBase = base }
-                            if timeScaleScrollBackBase == nil { timeScaleScrollBackBase = startSB }
-                            let factor = exp(Double(value.translation.width) / 180)
-                            let updated = visibleBarsForZoom(base * factor)
-                            if visibleCount != updated {
-                                visibleCount = updated
-                                if abs(startSB) > 0.5 {
-                                    let rawSB = startSB + zoomShift(from: base, to: updated, anchor: 0.5)
-                                    scrollBack = min(max(rawSB, -futureLimit), maximumScrollBack)
-                                }
-                            }
-                        case .pan:
-                            viewportAdjusted = true
-                            let base = dragBase ?? scrollBack
-                            dragBase = base
-                            let slots = Double(max(layout?.slots ?? 1, 1))
-                            let plotScreenWidth = max(1.0, Double(frame.plotSize.width * frame.scale))
-                            let step = max(0.5, plotScreenWidth / slots)
-                            let proposed = base + Double(value.translation.width) / step
-                            moveViewport(to: proposed)
-
-                            let plotScreenHeight = max(1.0, Double(frame.plotSize.height * frame.scale))
-                            let baseY = priceOffsetBase ?? priceOffset
-                            priceOffsetBase = baseY
-                            if effectiveLogScale, let lo = layout?.lo, let hi = layout?.hi, lo > 0, hi > 0 {
-                                let lSpan = dragSpanBase ?? max(log(hi) - log(lo), 1e-6)
-                                dragSpanBase = lSpan
-                                let deltaLog = Double(value.translation.height) / plotScreenHeight * lSpan
-                                let clampedOffset = min(max(baseY + deltaLog, -lSpan * 4), lSpan * 4)
-                                if priceOffset != clampedOffset { priceOffset = clampedOffset }
-                            } else {
-                                let span = dragSpanBase ?? max((layout?.hi ?? 1) - (layout?.lo ?? 0), 1e-12)
-                                dragSpanBase = span
-                                let deltaPrice = Double(value.translation.height) / plotScreenHeight * span
-                                let clampedOffset = min(max(baseY + deltaPrice, -span * 4), span * 4)
-                                if priceOffset != clampedOffset { priceOffset = clampedOffset }
-                            }
-                        case .drawing:
-                            if selectedTool == .brush, let layout {
-                                appendBrushPoint(at: frame.local(value.location), plot: frame.plotSize, layout: layout)
-                            }
-                        case .dragTarget:
-                            if let pos = position, let layout, let onTargetPriceDrag {
-                                let localY = min(max(frame.local(value.location).y, 0), frame.plotSize.height)
-                                let rawTarget = layout.price(atYFraction: Double(localY / max(frame.plotSize.height, 1)))
-                                let risk = abs(pos.entry - pos.stop)
-                                let isLong = pos.entry >= pos.stop
-                                let minSpan = max(risk * 0.25, abs(pos.entry) * 0.0005)
-                                let maxSpan = max(risk * 25.0, abs(pos.entry) * 0.9)
-                                let clamped: Double
-                                if isLong {
-                                    clamped = min(max(rawTarget, pos.entry + minSpan), pos.entry + maxSpan)
-                                } else {
-                                    clamped = max(min(rawTarget, pos.entry - minSpan), max(pos.entry * 0.02, pos.entry - maxSpan))
-                                }
-                                if clamped.isFinite && clamped > 0 {
-                                    onTargetPriceDrag(clamped)
-                                    let now = Date()
-                                    if now.timeIntervalSince(lastTargetHapticAt) > 0.14 {
-                                        lastTargetHapticAt = now
-                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                    }
-                                }
-                            }
-                        case .dragStop:
-                            if let pos = position, let layout, let onStopPriceDrag {
-                                let localY = min(max(frame.local(value.location).y, 0), frame.plotSize.height)
-                                let rawStop = layout.price(atYFraction: Double(localY / max(frame.plotSize.height, 1)))
-                                let isLong = pos.target >= pos.entry
-                                let minSpan = max(abs(pos.entry) * 0.0005, 1e-8)
-                                let maxSpan = max(abs(pos.entry) * 0.8, minSpan * 20)
-                                let clamped: Double
-                                if isLong {
-                                    clamped = max(min(rawStop, pos.entry - minSpan), max(pos.entry * 0.02, pos.entry - maxSpan))
-                                } else {
-                                    clamped = min(max(rawStop, pos.entry + minSpan), pos.entry + maxSpan)
-                                }
-                                if clamped.isFinite && clamped > 0 {
-                                    onStopPriceDrag(clamped)
-                                    let now = Date()
-                                    if now.timeIntervalSince(lastTargetHapticAt) > 0.14 {
-                                        lastTargetHapticAt = now
-                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                    }
-                                }
-                            }
-                        case .dragManualTarget(let drawingID):
-                            if let idx = drawings.firstIndex(where: { $0.id == drawingID }),
-                               let layout {
-                                let levels = drawings[idx].manualPositionPrices()
-                                let localY = min(max(frame.local(value.location).y, 0), frame.plotSize.height)
-                                let rawTarget = layout.price(atYFraction: Double(localY / max(frame.plotSize.height, 1)))
-                                let minSpan = max(abs(levels.entry) * 0.0005, 1e-8)
-                                let maxSpan = max(abs(levels.entry) * 5.0, minSpan * 50)
-                                let clamped: Double
-                                if levels.isLong {
-                                    clamped = min(max(rawTarget, levels.entry + minSpan), levels.entry + maxSpan)
-                                } else {
-                                    clamped = max(min(rawTarget, levels.entry - minSpan), max(levels.entry * 0.02, levels.entry - maxSpan))
-                                }
-                                if clamped.isFinite && clamped > 0 {
-                                    drawings[idx].targetPrice = clamped
-                                    let now = Date()
-                                    if now.timeIntervalSince(lastTargetHapticAt) > 0.14 {
-                                        lastTargetHapticAt = now
-                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                    }
-                                }
-                            }
-                        case .dragManualStop(let drawingID):
-                            if let idx = drawings.firstIndex(where: { $0.id == drawingID }),
-                               let layout {
-                                let old = drawings[idx]
-                                let levels = old.manualPositionPrices()
-                                let localY = min(max(frame.local(value.location).y, 0), frame.plotSize.height)
-                                let rawStop = layout.price(atYFraction: Double(localY / max(frame.plotSize.height, 1)))
-                                let minSpan = max(abs(levels.entry) * 0.0005, 1e-8)
-                                let maxSpan = max(abs(levels.entry) * 0.9, minSpan * 20)
-                                let clamped: Double
-                                if levels.isLong {
-                                    clamped = max(min(rawStop, levels.entry - minSpan), max(levels.entry * 0.02, levels.entry - maxSpan))
-                                } else {
-                                    clamped = min(max(rawStop, levels.entry + minSpan), levels.entry + maxSpan)
-                                }
-                                if clamped.isFinite && clamped > 0 {
-                                    drawings[idx] = ChartDrawing(
-                                        id: old.id,
-                                        tool: old.tool,
-                                        first: old.first,
-                                        second: DrawingAnchor(time: old.second.time, price: clamped),
-                                        points: old.points,
-                                        targetPrice: old.targetPrice ?? levels.target
-                                    )
-                                    let now = Date()
-                                    if now.timeIntervalSince(lastTargetHapticAt) > 0.14 {
-                                        lastTargetHapticAt = now
-                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                    }
-                                }
-                            }
-                        case .ignored:
-                            break
-                        }
+                        handleChartDragChanged(
+                            startLocation: value.startLocation,
+                            location: value.location,
+                            translation: value.translation,
+                            frame: frame,
+                            layout: layout
+                        )
                     }
                     .onEnded { value in
-                        guard pinchBase == nil, activeDrag != nil || longPressCrosshairActive else { return }
-                        let mode: ChartDragMode = longPressCrosshairActive
-                            ? .crosshair
-                            : (activeDrag ?? dragMode(at: value.startLocation, frame: frame, layout: layout))
-                        if mode == .drawing, let layout {
-                            if selectedTool == .brush {
-                                finishBrushStroke(at: frame.local(value.location), plot: frame.plotSize, layout: layout)
-                            } else if selectedTool == .eraser {
-                                eraseDrawing(at: frame.local(value.location), plot: frame.plotSize, layout: layout)
-                            } else {
-                                let end = frame.local(value.location)
-                                let start = frame.local(value.startLocation)
-                                if selectedTool == .trend, firstAnchor == nil,
-                                   hypot(value.translation.width, value.translation.height) >= 6,
-                                   anchor(at: end, plot: frame.plotSize, layout: layout) != nil {
-                                    firstAnchor = anchor(at: start, plot: frame.plotSize, layout: layout)
-                                }
-                                addAnchor(at: end, plot: frame.plotSize, layout: layout)
-                            }
-                        } else if case .dragManualTarget = mode {
-                            saveDrawings()
-                        } else if case .dragManualStop = mode {
-                            saveDrawings()
-                        }
-                        if mode != .ignored {
-                            onInteractionChange?(false)
-                        }
-                        activeDrag = nil
-                        dragBase = nil
-                        priceOffsetBase = nil
-                        dragSpanBase = nil
-                        priceScaleBase = nil
-                        timeScaleBase = nil
-                        timeScaleScrollBackBase = nil
-                        if longPressCrosshairActive {
-                            longPressCrosshairActive = false
-                            if !crosshairEnabled { crosshairState.location = nil }
-                        }
-                        if mode == .timeAxis {
-                            // Snap once after the axis drag ends; mid-drag stays continuous.
-                            visibleCount = min(max(visibleCount.rounded(), 15), visibleLimit)
-                            pushSynchronizedVisibleBars()
-                        }
-                    }
+                        handleChartDragEnded(
+                            startLocation: value.startLocation,
+                            location: value.location,
+                            translation: value.translation,
+                            frame: frame,
+                            layout: layout
+                        )
+                    },
+                including: (selectedTool != .pan || crosshairEnabled) ? .all : .none
             )
             .simultaneousGesture(
                 MagnifyGesture()
@@ -2666,6 +3087,36 @@ struct CandleChartCanvas: View {
                     .accessibilityLabel(effectiveLogScale ? "غیرفعال کردن مقیاس لگاریتمی" : "فعال کردن مقیاس لگاریتمی")
                     .padding(.trailing, 4)
                     .padding(.bottom, 2)
+                } else {
+                    Button(action: handleResetButtonTap) {
+                        Image(systemName: "arrow.counterclockwise")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(
+                                isViewportModified
+                                    ? Color.white
+                                    : (serverStyle ? ServerChartStyle.axis : .primary)
+                            )
+                            .frame(width: 28, height: 28)
+                            .background(
+                                isViewportModified
+                                    ? Color.accentColor
+                                    : (serverStyle ? Color(white: 0.94) : Color(.secondarySystemBackground).opacity(0.92)),
+                                in: RoundedRectangle(cornerRadius: 7)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 7)
+                                    .stroke(
+                                        isViewportModified
+                                            ? Color.clear
+                                            : (serverStyle ? ServerChartStyle.border : Color.primary.opacity(0.16)),
+                                        lineWidth: 0.7
+                                    )
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("بازنشانی نمای چارت")
+                    .padding(.trailing, 8)
+                    .padding(.bottom, 8)
                 }
             }
             .onAppear {
@@ -2673,10 +3124,10 @@ struct CandleChartCanvas: View {
                 resetViewport()
             }
             .onChange(of: analysisFrameKey, initial: true) {
-                if (framesAnalysisViewport || position != nil), !viewportAdjusted { resetViewport() }
+                if (framesAnalysisViewport || position != nil || !serverStyle), !viewportAdjusted { resetViewport() }
             }
             .onChange(of: chartCandles.count) { oldCount, newCount in
-                if (position != nil || (framesAnalysisViewport && analysis != nil)),
+                if (position != nil || ((framesAnalysisViewport || !serverStyle) && analysis != nil)),
                    !viewportAdjusted, newCount >= 2, (oldCount < 2 || newCount > oldCount + 10) {
                     resetViewport()
                 }
@@ -2692,7 +3143,7 @@ struct CandleChartCanvas: View {
             }
             .onChange(of: synchronizedVisibleBars?.wrappedValue) {
                 guard let value = synchronizedVisibleBars?.wrappedValue, value.isFinite else { return }
-                let bounded = min(max(value, 15), 1500).rounded()
+                let bounded = min(max(value, 15), visibleLimit).rounded()
                 if abs(visibleCount - bounded) > 0.5 {
                     viewportAdjusted = true
                     visibleCount = bounded
@@ -2729,10 +3180,11 @@ struct CandleChartCanvas: View {
                 lastBrushPoint = nil
             }
         }
-        .overlay(alignment: .leading) {
+        .overlay(alignment: .bottomLeading) {
             if !serverStyle {
                 floatingGlassDrawingRail
                     .padding(.leading, 6)
+                    .padding(.bottom, 34)
             }
         }
         .overlay(alignment: .bottomLeading) {
@@ -2763,6 +3215,7 @@ struct CandleChartCanvas: View {
             if !drawings.isEmpty {
                 Button("حذف آخرین رسم") {
                     removeLastDrawing()
+                    collapseDrawingToolbars()
                 }
             }
             Button("انصراف", role: .cancel) {}
@@ -2897,12 +3350,12 @@ struct CandleChartCanvas: View {
     /// mid-drag and stretched the candles (rubber-band look). With this clamp the
     /// slice keeps a constant width, so `step` never changes while panning.
     private var maximumScrollBack: Double {
-        let visibleSlots = Int(min(max(visibleCount, 15), 1500).rounded())
+        let visibleSlots = Int(min(max(visibleCount, 15), 2500).rounded())
         return Double(max(0, chartCandles.count - min(visibleSlots, chartCandles.count)))
     }
 
     /// Upper bound for how many candles can be visible at once.
-    private var visibleLimit: Double { 1500 }
+    private var visibleLimit: Double { 2500 }
 
     // Layout uses whole candle slots. Ignore sub-slot zoom updates while keeping pan fractional.
     private func visibleBarsForZoom(_ proposed: Double) -> Double {
@@ -3036,8 +3489,13 @@ struct CandleChartCanvas: View {
             includeTime(position.entryTime)
             includeTime(position.exitTime)
             includePrice(position.entry)
-            includePrice(position.stop)
-            includePrice(position.target)
+            if position.showsTPStopBands {
+                includePrice(position.stop)
+                includePrice(position.target)
+            }
+            if let exitPrice = position.exitPrice, exitPrice.isFinite, exitPrice > 0 {
+                includePrice(exitPrice)
+            }
         }
         guard minT.isFinite, maxT.isFinite, maxT >= minT else { return nil }
         return SignalBoundingBox(
@@ -3046,6 +3504,36 @@ struct CandleChartCanvas: View {
             minPrice: minP.isFinite ? minP : 0,
             maxPrice: maxP.isFinite ? maxP : 0
         )
+    }
+
+    private var isViewportModified: Bool {
+        viewportAdjusted || abs(priceScale - 1) > 0.01 || abs(priceOffset) > 1e-12 || showsLatestCandles || crosshairEnabled
+    }
+
+    private func handleResetButtonTap() {
+        crosshairState.location = nil
+        crosshairEnabled = false
+        selectedTool = .pan
+        firstAnchor = nil
+        activeDrag = nil
+        pinchBase = nil
+        pinchScrollBackBase = nil
+        pinchAnchorU = nil
+        longPressCrosshairActive = false
+        dragBase = nil
+        priceOffsetBase = nil
+        dragSpanBase = nil
+        priceScaleBase = nil
+        timeScaleBase = nil
+        timeScaleScrollBackBase = nil
+        activeBrushPoints = []
+        lastBrushPoint = nil
+        onInteractionChange?(false)
+        withAnimation(.easeOut(duration: 0.2)) {
+            resetViewport()
+            pushSynchronizedVisibleBars()
+        }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
     }
 
     private func resetViewport() {
@@ -3086,7 +3574,7 @@ struct CandleChartCanvas: View {
             let padLeft = max(10, min(40, Int((Double(rawSpan) * 0.20).rounded(.up))))
             let paddedLeft = max(0, structureIdx - padLeft)
             let paddedRight = min(lastIdx, rightIdx)
-            let targetVisible = min(1200, max(62, paddedRight - paddedLeft + 1))
+            let targetVisible = min(2500, max(62, paddedRight - paddedLeft + 1))
             visibleCount = Double(targetVisible)
             scrollBack = min(maximumScrollBack, Double(max(0, lastIdx - paddedRight)))
             return
@@ -3108,7 +3596,7 @@ struct CandleChartCanvas: View {
                 let padRight = max(4, min(14, Int((Double(rawSpan) * 0.08).rounded(.up))))
                 let paddedLeft = max(0, coreStart - padLeft)
                 let paddedRight = min(lastIdx, coreEnd + padRight)
-                let targetVisible = min(1200, max(62, paddedRight - paddedLeft + 1))
+                let targetVisible = min(2500, max(62, paddedRight - paddedLeft + 1))
                 visibleCount = Double(targetVisible)
                 let desiredBack = max(0, lastIdx - paddedRight)
                 scrollBack = min(maximumScrollBack, Double(desiredBack))
@@ -3126,7 +3614,7 @@ struct CandleChartCanvas: View {
                 let rawSpan = max(1, rightIdx - minIdx + 1)
                 let padLeft = max(8, Int((Double(rawSpan) * 0.13).rounded(.up)))
                 let paddedLeft = max(0, minIdx - padLeft)
-                let targetVisible = min(1200, max(130, rightIdx - paddedLeft + 1))
+                let targetVisible = min(2500, max(130, rightIdx - paddedLeft + 1))
                 visibleCount = Double(targetVisible)
                 scrollBack = 0
                 return
@@ -3139,7 +3627,7 @@ struct CandleChartCanvas: View {
         if !serverStyle && initialVisibleBars == nil {
             count = max(count, 130)
         }
-        visibleCount = Double(min(1500, max(15, count)))
+        visibleCount = Double(min(2500, max(15, count)))
         if snapshotEndTime == nil, focusTime == nil,
            framesAnalysisViewport, position == nil,
            let viewport,
@@ -3150,7 +3638,7 @@ struct CandleChartCanvas: View {
             if let fromIndex = chartCandles.firstIndex(where: { $0.time >= viewport.fromTime }) {
                 let span = max(1, toIndex - fromIndex + 1)
                 if span > Int(visibleCount) {
-                    visibleCount = Double(min(1500, max(15, span)))
+                    visibleCount = Double(min(2500, max(15, span)))
                 }
             }
             let desiredBack = max(0, chartCandles.count - toIndex - 1)
@@ -3192,19 +3680,6 @@ struct CandleChartCanvas: View {
 
     private var floatingGlassDrawingRail: some View {
         VStack(spacing: 4) {
-            Button {
-                withAnimation(.snappy(duration: 0.14)) {
-                    isDrawingRailExpanded.toggle()
-                }
-            } label: {
-                Image(systemName: isDrawingRailExpanded ? "chevron.left" : "pencil.tip.crop.circle")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(isDrawingRailExpanded ? .secondary : Color.accentColor)
-                    .frame(width: 28, height: 26)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(isDrawingRailExpanded ? "بستن ابزارهای رسم" : "باز کردن ابزارهای رسم")
-
             if isDrawingRailExpanded {
                 VStack(spacing: 4) {
                     Divider()
@@ -3235,6 +3710,7 @@ struct CandleChartCanvas: View {
 
                     Button {
                         crosshairEnabled.toggle()
+                        isDrawingRailExpanded = false
                         if !crosshairEnabled { crosshairState.location = nil }
                     } label: {
                         Image(systemName: "scope")
@@ -3275,6 +3751,31 @@ struct CandleChartCanvas: View {
                 }
                 .transition(.opacity)
             }
+            if !isDrawingRailExpanded && selectedTool != .pan {
+                Button {
+                    selectDrawingTool(.pan)
+                } label: {
+                    Image(systemName: DrawingTool.pan.systemImage)
+                        .font(.system(size: 11.5, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 28, height: 26)
+                        .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 7))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(String(localized: DrawingTool.pan.title))
+            }
+            Button {
+                withAnimation(.snappy(duration: 0.14)) {
+                    isDrawingRailExpanded.toggle()
+                }
+            } label: {
+                Image(systemName: isDrawingRailExpanded ? "chevron.left" : "pencil.tip.crop.circle")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(isDrawingRailExpanded ? .secondary : Color.accentColor)
+                    .frame(width: 28, height: 26)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(isDrawingRailExpanded ? "بستن ابزارهای رسم" : "باز کردن ابزارهای رسم")
         }
         .padding(.vertical, 5)
         .padding(.horizontal, 3)
@@ -3377,19 +3878,34 @@ struct CandleChartCanvas: View {
                             }
                         }
                         .frame(maxWidth: 300)
-                    } else if crosshairEnabled {
-                        Button {
-                            crosshairEnabled = false
-                            crosshairState.location = nil
-                        } label: {
-                            Image(systemName: "scope")
-                                .font(.system(size: 11.5, weight: .bold))
-                                .foregroundStyle(.white)
-                                .frame(width: 26, height: 26)
-                                .background(Color.accentColor, in: Circle())
+                    } else {
+                        if selectedTool != .pan {
+                            Button {
+                                selectDrawingTool(.pan)
+                            } label: {
+                                Image(systemName: DrawingTool.pan.systemImage)
+                                    .font(.system(size: 11.5, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 26, height: 26)
+                                    .background(Color.accentColor, in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(String(localized: DrawingTool.pan.title))
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("خاموش کردن نشانگر قیمت")
+                        if crosshairEnabled {
+                            Button {
+                                crosshairEnabled = false
+                                crosshairState.location = nil
+                            } label: {
+                                Image(systemName: "scope")
+                                    .font(.system(size: 11.5, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 26, height: 26)
+                                    .background(Color.accentColor, in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("خاموش کردن نشانگر قیمت")
+                        }
                     }
                 }
                 .padding(.horizontal, isServerDrawingBarExpanded ? 5 : 2)
@@ -3458,13 +3974,20 @@ struct CandleChartCanvas: View {
         saveDrawings()
     }
 
-    private func selectDrawingTool(_ tool: DrawingTool) {
-        crosshairEnabled = false
-        firstAnchor = nil
-        selectedTool = selectedTool == tool ? .pan : tool
+    private func collapseDrawingToolbars() {
         withAnimation(.easeOut(duration: 0.15)) {
             isDrawingRailExpanded = false
             isServerDrawingBarExpanded = false
+        }
+    }
+
+    private func selectDrawingTool(_ tool: DrawingTool) {
+        crosshairEnabled = false
+        firstAnchor = nil
+        let nextTool: DrawingTool = selectedTool == tool ? .pan : tool
+        selectedTool = nextTool
+        if nextTool == .pan {
+            collapseDrawingToolbars()
         }
     }
 
@@ -3477,6 +4000,7 @@ struct CandleChartCanvas: View {
         if selectedTool == .eraser {
             selectedTool = .pan
         }
+        collapseDrawingToolbars()
     }
 
     private func distanceFromPoint(_ p: CGPoint, toSegment a: CGPoint, _ b: CGPoint) -> CGFloat {
@@ -4052,7 +4576,7 @@ struct CandleChartCanvas: View {
 
     private func makeLayout() -> ChartLayout? {
         guard chartCandles.count >= 2 else { return nil }
-        let visibleSlots = Int(min(max(visibleCount, 15), 1500).rounded())
+        let visibleSlots = Int(min(max(visibleCount, 15), 2500).rounded())
         // Continuous (fractional) scroll position, clamped to bounds.
         // `scrollBack > 0` = looking back in history (dragging content RIGHT);
         // `scrollBack < 0` = dragging past the latest candle into empty future space.
@@ -4166,8 +4690,16 @@ struct CandleChartCanvas: View {
             range = max(hi - lo, 1e-12)
         }
         if let visiblePosition {
-            lo = min(lo, visiblePosition.entry, visiblePosition.stop, visiblePosition.target)
-            hi = max(hi, visiblePosition.entry, visiblePosition.stop, visiblePosition.target)
+            lo = min(lo, visiblePosition.entry)
+            hi = max(hi, visiblePosition.entry)
+            if visiblePosition.showsTPStopBands {
+                lo = min(lo, visiblePosition.stop, visiblePosition.target)
+                hi = max(hi, visiblePosition.stop, visiblePosition.target)
+            }
+            if let exitPrice = visiblePosition.exitPrice, exitPrice.isFinite, exitPrice > 0 {
+                lo = min(lo, exitPrice)
+                hi = max(hi, exitPrice)
+            }
             range = max(hi - lo, 1e-12)
         }
         let viewport = analysis?.viewport
@@ -4201,16 +4733,13 @@ struct CandleChartCanvas: View {
         }
 
         var labels: [ChartTimeLabel] = []
-        let visibleCountInSlice = slice.count - hiddenLeft
-        if serverStyle, visibleCountInSlice >= 6 {
-            let tickStep = max(3, Int((Double(visibleCountInSlice) / 7).rounded()))
-            for index in stride(from: hiddenLeft + tickStep / 2, to: slice.count, by: tickStep) {
-                labels.append(ChartTimeLabel(index: index, text: timeText(slice[index].time)))
-            }
-        } else if visibleCountInSlice >= 6 {
-            // Evenly spaced inner labels (20%...80%) so none is clamped against the plot edge.
-            for k in 1...4 {
-                let idx = hiddenLeft + k * (visibleCountInSlice - 1) / 5
+        let candlePad = Double(serverStyle ? 0 : max(0, visibleSlots - slice.count)) - futureC + fracShift
+        let slotCount = (serverStyle ? end - start : visibleSlots) + margin
+        // Reserve the rightmost visible candle's date before spacing older labels.
+        let right = min(slice.count - 1, Int(floor(Double(slotCount) - candlePad - 0.5)))
+        if right >= hiddenLeft {
+            let step = max(1, (right - hiddenLeft) / (serverStyle ? 7 : 4))
+            for idx in stride(from: right, through: hiddenLeft, by: -step) {
                 labels.append(ChartTimeLabel(index: idx, text: timeText(slice[idx].time)))
             }
         }
@@ -4218,8 +4747,8 @@ struct CandleChartCanvas: View {
         let latest = serverStyle ? slice[slice.count - 1] : chartCandles[chartCandles.count - 1]
         return ChartLayout(
             slice: slice,
-            pad: Double(serverStyle ? 0 : max(0, visibleSlots - slice.count)) - futureC + fracShift,
-            slots: (serverStyle ? end - start : visibleSlots) + margin,
+            pad: candlePad,
+            slots: slotCount,
             lo: lo,
             hi: hi,
             lastPrice: latest.close,
@@ -5163,16 +5692,16 @@ private struct NativeChartsView: View {
     var isActive = true
 
     @Environment(\.scenePhase) private var scenePhase
-    // Persisted chart state so reopening the chart tab restores the exact symbol,
-    // timeframe and layer settings instead of resetting to defaults.
+    // Session-scoped chart selection so launching the app always opens Crypto -> BTCUSDT (1D)
+    // unless the user picks another symbol/category or jumps from a signal.
     @State private var showManualDemo = false
     @State private var showNobitex = false
     @State private var showVenueCenter = false
-    @AppStorage("charts_tab_symbol") private var symbol: String = "BTCUSDT"
-    @AppStorage("charts_tab_interval") private var interval: String = "1d"
-    @AppStorage("charts_tab_last_non_iran_interval") private var lastNonIranInterval: String = "1d"
-    @AppStorage("charts_tab_category") private var selectedCategory: ChartMarketCategory = .crypto
-    @AppStorage("charts_tab_manual_symbol") private var hasManualSymbolSelection = false
+    @State private var symbol: String = "BTCUSDT"
+    @State private var interval: String = "1d"
+    @State private var lastNonIranInterval: String = "1d"
+    @State private var selectedCategory: ChartMarketCategory = .crypto
+    @State private var hasManualSymbolSelection = false
     @AppStorage("chart_show_analysis_layers") private var showAnalysisLayers = true
     @AppStorage("chart_show_alignment_layers") private var showAlignmentLayers = true
     @State private var selectedSignalID: String?
@@ -5344,6 +5873,15 @@ private struct NativeChartsView: View {
 
     private func syncSmartDefaultSymbol(in category: ChartMarketCategory, force: Bool = false) {
         guard force || !hasManualSymbolSelection else { return }
+        if !force && category == .crypto {
+            let btcSignal = liveSignals(for: "BTCUSDT").first(where: { $0.timeframe == "1d" })
+                ?? liveSignals(for: "BTCUSDT").first
+            let targetTF = btcSignal?.timeframe ?? "1d"
+            if symbol.uppercased() != "BTCUSDT" || effectiveInterval != targetTF || selectedSignalID != btcSignal?.id {
+                selectSymbol("BTCUSDT", forcedInterval: targetTF, signalID: btcSignal?.id)
+            }
+            return
+        }
         if let top = preferredActiveSignal(in: category) {
             let targetTF = top.isIranStock ? "1d" : top.timeframe
             if force || symbol.uppercased() != top.symbol.uppercased() || effectiveInterval != targetTF || selectedSignalID != top.id {

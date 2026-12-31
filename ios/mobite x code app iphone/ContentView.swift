@@ -103,15 +103,19 @@ struct MainPageSignalRef: Codable {
         .precision(.fractionLength(0))
 
     private static func formatPrice(_ value: Double, category: String? = nil) -> String {
-        if let cat = category?.lowercased(), ["iran_stocks", "iran_stock", "bourse", "tse"].contains(cat) {
+        if let cat = category?.lowercased(), ["iran_stocks", "iran_stock", "bourse", "tse", "iran_crypto", "iran_fx", "rial"].contains(cat) {
             return value.formatted(iranPriceStyle)
         }
+        guard value.isFinite else { return "—" }
         let absVal = abs(value)
-        if absVal >= 1000 { return String(format: "%.2f", value) }
-        if absVal >= 1 { return String(format: "%.4f", value) }
-        if absVal >= 0.01 { return String(format: "%.5f", value) }
-        if absVal >= 0.0001 { return String(format: "%.7f", value) }
-        return String(format: "%.8f", value)
+        if absVal == 0 { return "0" }
+        let raw: String
+        if absVal >= 1000 { raw = String(format: "%.2f", value) }
+        else if absVal >= 1 { raw = String(format: "%.4f", value) }
+        else if absVal >= 0.01 { raw = String(format: "%.5f", value) }
+        else if absVal >= 0.0001 { raw = String(format: "%.7f", value) }
+        else { raw = String(format: "%.8f", value) }
+        return chartTrimTrailingZeros(raw)
     }
 }
 
@@ -260,7 +264,8 @@ nonisolated struct OteSignal: Codable, Identifiable, Hashable {
 
     var displayPriceText: String? {
         if let priceFormatted, !priceFormatted.isEmpty {
-            return isIranStock && !priceFormatted.contains("ریال") ? "\(priceFormatted) ریال" : priceFormatted
+            let cleaned = chartTrimTrailingZerosInText(priceFormatted)
+            return isIranStock && !cleaned.contains("ریال") ? "\(cleaned) ریال" : cleaned
         }
         if isIranStock {
             return price.formatted(Self.iranDisplayPriceStyle) + " ریال"
@@ -272,6 +277,11 @@ nonisolated struct OteSignal: Codable, Identifiable, Hashable {
         let sym = symbol.uppercased().replacingOccurrences(of: " ", with: "")
         guard !sym.isEmpty else { return nil }
         if isIranStock { return .iranStocks }
+        if cat == "iran_crypto" || cat == "iran_fx" ||
+            ["IRR", "IRT", "TMN", "RLS"].contains(where: { sym.hasSuffix($0) }) ||
+            (sym.hasSuffix("IR") && (cat == "crypto" || cat == "forex" || cat == nil)) {
+            return .rialPairs
+        }
         if cat == "forex" { return .forex }
         if cat == "indices" || cat == "index" { return .indices }
         guard cat == nil || cat == "crypto" || cat == "crypto_btc" else { return nil }
@@ -1748,7 +1758,7 @@ struct CryptoWeekendReminder: View {
 nonisolated struct MarketSignalCounts {
     enum Group: Hashable {
         case bitcoin, altBitcoin, altDollar, forex, indices, iranStocks
-        case dollarPairs
+        case dollarPairs, rialPairs
 
         func includes(_ market: Group?) -> Bool {
             if self == .dollarPairs { return market == .bitcoin || market == .altDollar }
@@ -1791,6 +1801,7 @@ private struct MarketSignalSummary: View {
                 group("بیت‌کوین", .bitcoin)
                 group("آلت/دلار", .altDollar)
                 group("آلت/BTC", .altBitcoin)
+                group("ریالی", .rialPairs)
                 group("فارکس", .forex)
                 group("شاخص‌ها", .indices)
                 group("بورس", .iranStocks)
@@ -1852,6 +1863,7 @@ struct SignalsListView: View {
         } label: {
             Text(title)
                 .font(.subheadline.weight(selected ? .semibold : .regular))
+                .lineLimit(1).minimumScaleFactor(0.7)
                 .frame(maxWidth: .infinity, minHeight: 36)
                 .background(selected ? Color.accentColor.opacity(0.16) : Color.secondary.opacity(0.08), in: Capsule())
                 .foregroundStyle(selected ? Color.accentColor : .primary)
@@ -1879,9 +1891,10 @@ struct SignalsListView: View {
                 }
 
                 HStack(spacing: 6) {
-                    pairFilter("همهٔ بازارها", group: nil)
+                    pairFilter("همه", group: nil)
                     pairFilter("دلاری", group: .dollarPairs)
                     pairFilter("بیت‌کوینی", group: .altBitcoin)
+                    pairFilter("ریالی", group: .rialPairs)
                     Button {
                         withAnimation(.easeInOut(duration: 0.15)) {
                             vm.onlyTrendlineBreaks.toggle()
@@ -3953,10 +3966,6 @@ struct SignalDetailSheet: View {
     @State private var showChartComparison = false
     @State private var comparisonVisibleBars = 180.0
     @State private var isChartInteracting = false
-    private enum CompareFocusMode {
-        case auto, primary, pair
-    }
-    @State private var compareFocus: CompareFocusMode = .auto
     @State private var pairedAnalysis: AnalysisWitness?
     @State private var loadedAnalysis: AnalysisGeometry?
     @State private var resolvedTrendline: AnalysisTrendlineBreak?
@@ -4004,33 +4013,13 @@ struct SignalDetailSheet: View {
                     let levels = registeredTrade.map { TradePositionLevels(trade: $0) }
                         ?? (try? preview.get()).map { TradePositionLevels(plan: $0) }
 
-                    let prioritizePair: Bool = {
-                        guard showChartComparison else { return false }
-                        switch compareFocus {
-                        case .pair: return true
-                        case .primary: return false
-                        case .auto:
-                            let mainDirNorm = signal.isBuy ? "bullish" : "bearish"
-                            if let w = pairedAnalysis,
-                               w.status == "in_ote" || w.status == "ambiguous_ote"
-                                || (w.actualDirection == mainDirNorm && (w.geometry != nil || w.pendingOte != nil)) {
-                                return true
-                            }
-                            return signal.confluence?.status == "strong_ote" || signal.confluence?.pairHunt == true
-                        }
-                    }()
-
-                    if showChartComparison, let pair = pairedSymbol {
-                        comparisonHeaderBar(pair: pair, prioritizePair: prioritizePair)
-                    }
-
                     let primaryChartView = SignalPositionChart(
                         signal: signal,
                         baseURL: vm.cleanedBaseURL,
                         levels: levels,
                         trade: registeredTrade,
                         witness: $pairedAnalysis,
-                        chartHeight: showChartComparison ? (prioritizePair ? 260 : 305) : 305,
+                        chartHeight: 305,
                         isComparing: showChartComparison,
                         onChartInteractionChange: { active in
                             if isChartInteracting != active { isChartInteracting = active }
@@ -4088,8 +4077,11 @@ struct SignalDetailSheet: View {
                     )
                     .id(signal.id)
 
+                    primaryChartView
+
                     if showChartComparison, let pair = pairedSymbol {
-                        let pairedChartView = PairedSignalChartSheet(
+                        comparisonHeaderBar(pair: pair)
+                        PairedSignalChartSheet(
                             baseURL: vm.cleanedBaseURL,
                             pair: pair,
                             timeframe: signal.timeframe,
@@ -4100,18 +4092,12 @@ struct SignalDetailSheet: View {
                             signals: vm.signals,
                             decisionForSignal: { vm.effectiveDecision(for: $0) },
                             compact: true,
-                            chartHeight: prioritizePair ? 305 : 260,
+                            chartHeight: 305,
+                            onChartInteractionChange: { active in
+                                if isChartInteracting != active { isChartInteracting = active }
+                            },
                             onOpenLiveSignal: onSelectSignal
                         )
-                        if prioritizePair {
-                            pairedChartView
-                            primaryChartView
-                        } else {
-                            primaryChartView
-                            pairedChartView
-                        }
-                    } else {
-                        primaryChartView
                     }
 
                     if let tl = resolvedTrendline ?? loadedAnalysis?.trendlineBreak ?? vm.effectiveTrendlineBreak(for: signal) {
@@ -4152,7 +4138,6 @@ struct SignalDetailSheet: View {
             .task(id: signal.id) {
                 customRRRatio = nil
                 customStopPrice = nil
-                compareFocus = .auto
                 resolvedTrendline = signal.trendlineBreak ?? vm.effectiveTrendlineBreak(for: signal)
                 let baseURL = vm.cleanedBaseURL
                 let pairToPrefetch = pairedSymbol
@@ -4233,38 +4218,20 @@ struct SignalDetailSheet: View {
     }
 
     @ViewBuilder
-    private func comparisonHeaderBar(pair: String, prioritizePair: Bool) -> some View {
+    private func comparisonHeaderBar(pair: String) -> some View {
         let pairTicker = ChartSymbolCatalog.displayTicker(for: pair)
         HStack(spacing: 6) {
-            Text("بزرگ‌نمایی:")
+            Text("مقایسه با")
                 .font(.caption2.bold())
                 .foregroundStyle(.secondary)
 
-            Button {
-                withAnimation(.easeInOut(duration: 0.18)) { compareFocus = .primary }
-            } label: {
-                Text(signal.ticker)
-                    .font(.caption2.bold().monospaced())
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 4)
-                    .background(!prioritizePair ? Color.accentColor : Color.secondary.opacity(0.14), in: Capsule())
-                    .foregroundStyle(!prioritizePair ? .white : .primary)
-                    .environment(\.layoutDirection, .leftToRight)
-            }
-            .buttonStyle(.plain)
-
-            Button {
-                withAnimation(.easeInOut(duration: 0.18)) { compareFocus = .pair }
-            } label: {
-                Text(pairTicker)
-                    .font(.caption2.bold().monospaced())
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 4)
-                    .background(prioritizePair ? Color.accentColor : Color.secondary.opacity(0.14), in: Capsule())
-                    .foregroundStyle(prioritizePair ? .white : .primary)
-                    .environment(\.layoutDirection, .leftToRight)
-            }
-            .buttonStyle(.plain)
+            Text(pairTicker)
+                .font(.caption2.bold().monospaced())
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Color.accentColor, in: Capsule())
+                .foregroundStyle(.white)
+                .environment(\.layoutDirection, .leftToRight)
 
             Spacer()
 
@@ -4820,6 +4787,7 @@ private struct PairedSignalChartSheet: View {
     var compact = false
     var chartHeight: CGFloat? = nil
     var synchronizedVisibleBars: Binding<Double>? = nil
+    var onChartInteractionChange: ((Bool) -> Void)? = nil
     var onOpenLiveSignal: ((OteSignal) -> Void)? = nil
     var onOpenInChartsTab: ((String, String, String?) -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
@@ -4850,6 +4818,7 @@ private struct PairedSignalChartSheet: View {
         compact: Bool = false,
         chartHeight: CGFloat? = nil,
         synchronizedVisibleBars: Binding<Double>? = nil,
+        onChartInteractionChange: ((Bool) -> Void)? = nil,
         onOpenLiveSignal: ((OteSignal) -> Void)? = nil,
         onOpenInChartsTab: ((String, String, String?) -> Void)? = nil
     ) {
@@ -4865,6 +4834,7 @@ private struct PairedSignalChartSheet: View {
         self.compact = compact
         self.chartHeight = chartHeight
         self.synchronizedVisibleBars = synchronizedVisibleBars
+        self.onChartInteractionChange = onChartInteractionChange
         self.onOpenLiveSignal = onOpenLiveSignal
         self.onOpenInChartsTab = onOpenInChartsTab
         _selectedTimeframe = State(initialValue: timeframe)
@@ -5109,7 +5079,8 @@ private struct PairedSignalChartSheet: View {
                     analysis: geometry
                 ),
                 comparisonVisibleBars: nil,
-                synchronizedVisibleBars: nil
+                synchronizedVisibleBars: nil,
+                onChartInteractionChange: onChartInteractionChange
             )
             .id("\(pair)|\(activeInterval)")
 
@@ -5426,7 +5397,7 @@ struct SettingsSheet: View {
     private var venueSummary: String {
         var parts: [String] = []
         parts.append(NobitexStore.shared.authenticated ? "نوبیتکس ✓" : "نوبیتکس —")
-        if let snap = MT5Store.shared.snapshot {
+        if MT5Store.shared.snapshot != nil {
             parts.append("\(MT5Store.shared.brokerDisplayName) ✓")
         } else {
             parts.append("MT5 —")
@@ -5814,7 +5785,7 @@ struct FullscreenChartSheet: View {
             .toolbarBackground(.visible, for: .navigationBar)
             .toolbarBackground(Color.black.opacity(0.85), for: .navigationBar)
             .toolbar {
-                if image != nil, scale > 1.05 {
+                if image != nil {
                     ToolbarItem(placement: .topBarLeading) {
                         Button("بازنشانی") {
                             resetZoom()

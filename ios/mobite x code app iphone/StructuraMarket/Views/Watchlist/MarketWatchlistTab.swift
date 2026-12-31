@@ -14,6 +14,7 @@ struct MarketWatchlistTab: View {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var watchlistVM = WatchlistViewModel()
     @State private var selectedSymbol: MarketSymbol?
+    @State private var showingDetail = false
     @State private var switcherSymbols: [MarketSymbol] = []
     @State private var showSettings = false
     /// Only updated when the set of symbols with live signals actually changes,
@@ -41,11 +42,14 @@ struct MarketWatchlistTab: View {
                     let visible = watchlistVM.sections(signalSymbols: signalSymbols).flatMap(\.items)
                     switcherSymbols = visible.contains(where: { $0.id == symbol.id }) ? visible : [symbol] + visible
                     selectedSymbol = symbol
+                    showingDetail = true
                 },
                 onOpenSettings: { showSettings = true }
             )
             .toolbar(.hidden, for: .navigationBar)
-            .navigationDestination(item: $selectedSymbol) { symbol in
+        }
+        .sheet(isPresented: $showingDetail, onDismiss: { selectedSymbol = nil }) {
+            if let symbol = selectedSymbol {
                 let normalizedID = MarketDataService.normalize(symbol.id)
                 let matchingTrades = vm.tradeStore.trades.filter {
                     MarketDataService.normalize($0.symbol) == normalizedID
@@ -61,15 +65,19 @@ struct MarketWatchlistTab: View {
                     },
                     onOpenFullscreenChart: nil,
                     onTrade: { target in
+                        showingDetail = false
                         vm.openChart(symbol: target.id, timeframe: vm.preferredChartTimeframe(for: target.id))
                     },
                     activeSignals: vm.liveSignals(forSymbol: symbol.id),
                     symbolTrades: matchingTrades,
                     onOpenSignalChart: { sig in
+                        showingDetail = false
                         vm.openChart(symbol: sig.symbol, timeframe: sig.timeframe, signalID: sig.id)
                     }
                 )
                 .id(symbol.id)
+                .presentationDragIndicator(.visible)
+                .presentationDetents([.large])
             }
         }
         .environment(\.layoutDirection, .leftToRight)
