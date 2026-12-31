@@ -62,6 +62,7 @@ struct MarketWatchlistRow: View {
                         .font(.marketText(12.5, weight: .regular))
                         .foregroundStyle(MarketTheme.secondaryText)
                         .lineLimit(1)
+                    VenueChipsView(symbol: symbol.id, category: symbol.isIranStock ? "iran_stocks" : nil, compact: true, maxCount: 3)
                 }
 
                 Spacer(minLength: 10)

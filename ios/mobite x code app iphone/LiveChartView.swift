@@ -5167,6 +5167,7 @@ private struct NativeChartsView: View {
     // timeframe and layer settings instead of resetting to defaults.
     @State private var showManualDemo = false
     @State private var showNobitex = false
+    @State private var showVenueCenter = false
     @AppStorage("charts_tab_symbol") private var symbol: String = "BTCUSDT"
     @AppStorage("charts_tab_interval") private var interval: String = "1d"
     @AppStorage("charts_tab_last_non_iran_interval") private var lastNonIranInterval: String = "1d"
@@ -5561,6 +5562,9 @@ private struct NativeChartsView: View {
         .sheet(isPresented: $showManualDemo) {
             ManualDemoSheet(baseURL: vm.cleanedBaseURL, initialSymbol: symbol)
         }
+        .sheet(isPresented: $showVenueCenter) {
+            VenueCenterView(initialSymbol: symbol)
+        }
         .onAppear {
             sanitizePersistedChartState()
         }
@@ -5798,6 +5802,43 @@ private struct NativeChartsView: View {
         )
     }
 
+    /// Live "where can I trade this chart symbol?" strip across all three venues.
+    @ViewBuilder
+    private var venueStrip: some View {
+        let ctx = VenueContext.current(nobitex: NobitexStore.shared, mt5: MT5Store.shared)
+        let venues = ctx.visibleVenues(for: symbol)
+        if !venues.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(venues) { kind in
+                        let avail = ctx.availability(kind: kind, symbol: symbol)
+                        Button {
+                            showVenueCenter = true
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: kind.systemImage)
+                                    .font(.system(size: 9.5, weight: .bold))
+                                Text(kind.shortTitle)
+                                    .font(.system(size: 10.5, weight: .bold))
+                                Image(systemName: avail.isTradeable ? "checkmark.circle.fill" : (avail == .unsupported ? "minus.circle" : "circle.dashed"))
+                                    .font(.system(size: 9.5, weight: .bold))
+                            }
+                            .foregroundStyle(avail.isTradeable ? kind.tint : (avail == .unsupported ? Color.secondary : kind.tint.opacity(0.8)))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(avail.isTradeable ? kind.tint.opacity(0.14) : Color.secondary.opacity(0.08), in: Capsule())
+                            .overlay(Capsule().stroke(avail.isTradeable ? kind.tint.opacity(0.45) : Color.secondary.opacity(0.2), lineWidth: 0.6))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("\(kind.title): \(avail.isTradeable ? "آماده" : (avail == .unsupported ? "ناموجود" : "غیرفعال"))")
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
+            .environment(\.layoutDirection, .leftToRight)
+        }
+    }
+
     @ViewBuilder
     private var controlsHeader: some View {
         VStack(spacing: 5) {
@@ -5946,6 +5987,8 @@ private struct NativeChartsView: View {
             }
             .font(.subheadline.bold())
             .buttonStyle(.bordered)
+
+            venueStrip
 
             // Always-Visible 3-Tab Category Picker (Zero Horizontal Scroll) + Collapsible Quick Symbol Strip
             Picker("بازار", selection: marketCategoryPickerBinding) {

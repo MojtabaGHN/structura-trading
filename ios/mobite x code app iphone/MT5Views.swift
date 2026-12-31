@@ -14,7 +14,6 @@ private func mtAutoNumber(_ value: Double) -> String {
 
 struct MT5SettingsView: View {
     private let store = MT5Store.shared
-    @AppStorage("mt5.demo.selected") private var selected = false
     @State private var code = ""
     @State private var error = ""
     @State private var showAllQuotes = false
@@ -22,7 +21,6 @@ struct MT5SettingsView: View {
     var body: some View {
         Form {
             Section("حساب آزمایشی \(store.brokerDisplayName)") {
-                Toggle("استفاده از متاتریدر برای سیگنال‌ها", isOn: $selected)
                 Text("حساب‌های دموی Vittaverse و WM Markets و همهٔ نمادهای فعال بروکر (کریپتو، طلا، نقره و فارکس) پشتیبانی می‌شوند.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
@@ -37,7 +35,6 @@ struct MT5SettingsView: View {
                         try store.pair(code)
                         error = ""
                         code = ""
-                        selected = true
                         Task { await store.refresh() }
                     } catch { self.error = error.localizedDescription }
                 }.disabled(code.isEmpty || store.sending)
@@ -248,60 +245,106 @@ nonisolated enum MT5SymbolHelper {
     }
 }
 
+/// Unified "where can I trade this signal?" panel: shows Nobitex, WM Markets and Vittaverse
+/// with live availability chips and lets the user open the matching order form inline.
 struct SignalExecutionCard: View {
     let signal: OteSignal
     let entryPrice: Double
     let stopLoss: Double
     let rrRatio: Double
     let onOrderSubmitted: (() -> Void)?
-    @AppStorage("mt5.demo.selected") private var mt5Selected = false
-    @AppStorage("nobitex.margin.enabled") private var nobitexSelected = false
+
+    private let nobitexStore = NobitexStore.shared
+    private let mt5Store = MT5Store.shared
+    @State private var expandedVenue: VenueKind?
+    @State private var showVenueCenter = false
 
     var body: some View {
-        let mt5Store = MT5Store.shared
-        let nobitexStore = NobitexStore.shared
-        let matchedQuote = mt5Store.snapshot.flatMap { MT5SymbolHelper.matchQuote(for: signal.symbol, in: $0.quotes) }
-        let nobitexSymbol = NobitexSymbolHelper.resolve(signal.symbol, markets: nobitexStore.markets)
+        let ctx = VenueContext.current(nobitex: nobitexStore, mt5: mt5Store)
+        let venues = ctx.visibleVenues(for: signal.symbol, category: signal.category)
+        if !venues.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Label("محل معامله", systemImage: "arrow.triangle.branch")
+                        .font(.caption.bold())
+                        .foregroundStyle(.primary)
+                    Spacer(minLength: 4)
+                    Button {
+                        showVenueCenter = true
+                    } label: {
+                        Label("مدیریت اتصال‌ها", systemImage: "gearshape")
+                            .font(.caption2.bold())
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
 
-        VStack(alignment: .leading, spacing: 10) {
-            if mt5Selected, !ChartSymbolCatalog.isIranStock(signal.symbol) {
-                if let quote = matchedQuote {
-                    MT5TradeCard(orderID: signal.id, quote: quote,
-                                 buy: signal.isBuy, entry: entryPrice, stop: stopLoss, rr: rrRatio)
-                        .id("mt5-\(signal.id)-\(quote.symbol)")
-                } else if !mt5Store.paired {
-                    GroupBox {
-                        Text("برای معاملهٔ دمو در تنظیمات متاتریدر کد اتصال مک را وارد کنید.")
-                            .font(.caption).foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                ForEach(venues) { kind in
+                    let avail = ctx.availability(kind: kind, symbol: signal.symbol, category: signal.category)
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 8) {
+                            VenueChip(kind: kind, availability: avail, compact: false, showTitle: true)
+                            Text(ctx.explanation(kind: kind, availability: avail))
+                                .font(.caption2)
+                                .foregroundStyle(avail.isTradeable ? .green : .secondary)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                            Spacer(minLength: 4)
+                            if avail.isTradeable {
+                                Button(expandedVenue == kind ? "بستن" : "سفارش") {
+                                    withAnimation(.easeInOut(duration: 0.15)) {
+                                        expandedVenue = expandedVenue == kind ? nil : kind
+                                    }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(kind.tint)
+                                .controlSize(.small)
+                                .font(.caption.bold())
+                            }
+                        }
+
+                        if expandedVenue == kind {
+                            switch kind {
+                            case .nobitex:
+                                if let marginSymbol = avail.underlyingSymbol {
+                                    NobitexSignalTradeCard(
+                                        orderID: signal.id,
+                                        symbol: marginSymbol,
+                                        buy: signal.isBuy,
+                                        entry: entryPrice,
+                                        stop: stopLoss,
+                                        rr: rrRatio
+                                    )
+                                    .id("nbx-\(signal.id)-\(marginSymbol)")
+                                }
+                            case .wm, .vittaverse:
+                                if let brokerSymbol = avail.underlyingSymbol,
+                                   let quote = mt5Store.snapshot?.quotes.first(where: { $0.symbol == brokerSymbol }) {
+                                    MT5TradeCard(orderID: signal.id, quote: quote,
+                                                 buy: signal.isBuy, entry: entryPrice, stop: stopLoss, rr: rrRatio)
+                                        .id("mt5-\(signal.id)-\(quote.symbol)")
+                                }
+                            }
+                        }
                     }
-                    .environment(\.layoutDirection, .rightToLeft)
-                } else if let demo = mt5Store.snapshot {
-                    GroupBox {
-                        Text("نماد \(signal.symbol) روی \(demo.server) در فهرست قابل معاملهٔ دلاری موجود نیست.")
-                            .font(.caption).foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .environment(\.layoutDirection, .rightToLeft)
+                    .padding(10)
+                    .background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10)
+                            .stroke(avail.isTradeable ? kind.tint.opacity(0.35) : Color.secondary.opacity(0.18), lineWidth: 0.7)
+                    )
                 }
             }
-
-            if nobitexSelected, let nobitexSymbol {
-                NobitexSignalTradeCard(
-                    orderID: signal.id,
-                    symbol: nobitexSymbol,
-                    buy: signal.isBuy,
-                    entry: entryPrice,
-                    stop: stopLoss,
-                    rr: rrRatio
-                )
-                .id("nbx-\(signal.id)-\(nobitexSymbol)")
+            .environment(\.layoutDirection, .rightToLeft)
+            .onChange(of: signal.id) { _, _ in expandedVenue = nil }
+            .sheet(isPresented: $showVenueCenter) {
+                VenueCenterView(initialSymbol: signal.symbol, initialCategory: signal.category)
             }
         }
     }
 }
 
-private struct MT5TradeCard: View {
+struct MT5TradeCard: View {
     let orderID: String
     let quote: MT5Quote
     let buy: Bool
@@ -313,8 +356,7 @@ private struct MT5TradeCard: View {
 
     var body: some View {
         let symbol = quote.symbol
-        GroupBox {
-            VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     Text("متاتریدر ۵ • \(store.brokerDisplayName)").bold().foregroundStyle(.blue)
                     Spacer()
@@ -348,8 +390,11 @@ private struct MT5TradeCard: View {
                 } else {
                     Text(store.message.isEmpty ? "در حال اتصال به مک…" : store.message)
                 }
-            }.frame(maxWidth: .infinity, alignment: .leading)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .background(Color.blue.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.blue.opacity(0.25), lineWidth: 0.7))
         .environment(\.layoutDirection, .rightToLeft)
         .alert(item: $confirm) { plan in
             let side = plan.buy ? "خرید" : "فروش"
@@ -396,10 +441,12 @@ struct ManualDemoSheet: View {
     @State private var buy = true
     private let store = MT5Store.shared
 
-    init(baseURL: String, initialSymbol: String) {
+    init(baseURL: String, initialSymbol: String, forcedBrokerSymbol: String? = nil) {
         self.baseURL = baseURL
         let quotes = MT5Store.shared.snapshot?.quotes ?? []
-        if let matched = MT5SymbolHelper.matchQuote(for: initialSymbol, in: quotes) {
+        if let forced = forcedBrokerSymbol, !forced.isEmpty {
+            _selectedSymbol = State(initialValue: forced)
+        } else if let matched = MT5SymbolHelper.matchQuote(for: initialSymbol, in: quotes) {
             _selectedSymbol = State(initialValue: matched.symbol)
         } else if let first = quotes.first?.symbol {
             _selectedSymbol = State(initialValue: first)
@@ -646,7 +693,6 @@ nonisolated enum NobitexSymbolHelper {
 struct NobitexPanel: View {
     var initialSymbol = ""
     private let store = NobitexStore.shared
-    @AppStorage("nobitex.margin.enabled") private var showInSignals = false
     @AppStorage("nobitex.margin.maxBudget") private var maxBudgetUSDT = 10.0
     @AppStorage("nobitex.margin.defaultLeverage") private var defaultLeverage = 1
     @AppStorage("nobitex.margin.maxSpreadPct") private var maxSpreadPct = 0.15
@@ -654,106 +700,41 @@ struct NobitexPanel: View {
     @State private var secretInput = ""
     @State private var query = ""
     @State private var orderSheetSymbol: String?
+    @State private var showVenueCenter = false
+
+    private var quickSymbol: String? {
+        guard !initialSymbol.isEmpty,
+              !ChartSymbolCatalog.isIranStock(initialSymbol) else { return nil }
+        let resolved = VenueRoute.nobitexMarginSymbol(for: initialSymbol, markets: store.markets)
+            ?? NobitexSymbolHelper.resolve(initialSymbol, markets: store.markets)
+        guard let resolved, let market = store.markets[resolved],
+              market.buyEnabled || market.sellEnabled else { return nil }
+        return resolved
+    }
 
     var body: some View {
         List {
-            Section("نوبیتکس • معاملات تعهدی واقعی") {
-                Toggle("نمایش کارت سفارش تعهدی در سیگنال‌ها", isOn: $showInSignals)
-                Text("کلید خصوصی به‌صورت رمزنگاری‌شده در Keychain خود آیفون ذخیره می‌شود (بدون بکاپ iCloud) تا هر بار نیاز به واردکردن مجدد نباشد. توصیه: دسترسی برداشت را در نوبیتکس غیرفعال نگه دارید.")
-                    .font(.footnote).foregroundStyle(.secondary)
-                if !store.authenticated {
-                    if store.hasSavedSecret {
-                        Button {
-                            Task { await store.reconnectSavedSecret() }
-                        } label: {
-                            Label("اتصال مجدد با کلید ذخیره‌شده", systemImage: "arrow.triangle.2.circlepath")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.green)
-                        .disabled(store.loading)
-                    }
-                    Text(store.hasSavedSecret
-                         ? "برای تغییر کلید، Secret Key جدید را وارد کنید:"
-                         : "برای دیدن موجودی تعهدی و ثبت سفارش، یک‌بار Secret Key را وارد کنید تا در Keychain ذخیره شود.")
-                        .font(.caption).foregroundStyle(.orange)
-                    SecureField("Secret Key (فقط خواندن/معاملهٔ تعهدی)", text: $secretInput)
-                        .textInputAutocapitalization(.never).autocorrectionDisabled()
-                        .environment(\.layoutDirection, .leftToRight)
-                        .disabled(store.loading)
-                    Button("ذخیره و اتصال امن به نوبیتکس") {
-                        let key = secretInput
-                        secretInput = ""
-                        Task { await store.connect(secret: key) }
-                    }
-                    .disabled(secretInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.loading)
-                } else {
-                    HStack {
-                        Label("متصل (کلید در Keychain ذخیره شد)", systemImage: "checkmark.shield.fill")
+            Section {
+                if store.authenticated {
+                    HStack(spacing: 8) {
+                        Label("متصل", systemImage: "checkmark.seal.fill")
                             .foregroundStyle(.green)
-                            .font(.subheadline)
+                            .font(.subheadline.bold())
                         Spacer()
-                        Button("قطع اتصال و حذف کلید", role: .destructive) {
+                        Button("قطع اتصال", role: .destructive) {
                             store.clearSecrets(removeSaved: true)
                         }
                         .font(.caption.bold())
                     }
-                }
-                if store.loading { ProgressView() }
-                if !store.message.isEmpty { Text(store.message).foregroundStyle(.orange) }
-                if let updated = store.updated {
-                    LabeledContent("آخرین دریافت", value: updated.formatted(date: .omitted, time: .standard))
-                }
-                if !initialSymbol.isEmpty,
-                   let quickSymbol = NobitexSymbolHelper.resolve(initialSymbol, markets: store.markets),
-                   let market = store.markets[quickSymbol],
-                   market.buyEnabled || market.sellEnabled {
-                    Button {
-                        orderSheetSymbol = quickSymbol
-                    } label: {
-                        Label("سفارش سریع تعهدی \(quickSymbol)", systemImage: "bolt.fill")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.orange)
-                }
-            }
-
-            Section("تنظیمات ریسک و اسپرد نوبیتکس") {
-                Picker("سقف بودجه هر سفارش", selection: $maxBudgetUSDT) {
-                    Text("۱۰ تتر").tag(10.0)
-                    Text("۲۵ تتر").tag(25.0)
-                    Text("۵۰ تتر").tag(50.0)
-                    Text("۱۰۰ تتر").tag(100.0)
-                }
-                Picker("اهرم پیش‌فرض", selection: $defaultLeverage) {
-                    Text("۱× (بدون اهرم)").tag(1)
-                    Text("۲×").tag(2)
-                    Text("۳×").tag(3)
-                    Text("۵×").tag(5)
-                }
-                Picker("سقف اسپرد مجاز", selection: $maxSpreadPct) {
-                    Text("۰٫۱۵٪ (سخت‌گیرانه)").tag(0.15)
-                    Text("۰٫۲۵٪ (متعادل)").tag(0.25)
-                    Text("۰٫۵۰٪ (باز)").tag(0.50)
-                }
-            }
-
-            if store.authenticated {
-                Section("حساب تعهدی نوبیتکس") {
-                    if !store.walletError.isEmpty {
-                        Text(store.walletError)
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                    }
-                    LabeledContent("موجودی کل تعهدی (USDT)") {
-                        Text(store.usdtBalance.map { "\($0) USDT" } ?? "—")
-                            .bold()
-                            .monospacedDigit()
-                            .environment(\.layoutDirection, .leftToRight)
+                    if let balance = store.usdtBalance {
+                        LabeledContent("موجودی کل تعهدی") {
+                            Text("\(balance) USDT")
+                                .bold().monospacedDigit()
+                                .environment(\.layoutDirection, .leftToRight)
+                        }
                     }
                     if let active = store.usdtActiveBalance {
-                        LabeledContent("آزاد / قابل معامله (USDT)") {
+                        LabeledContent("آزاد / قابل معامله") {
                             Text("\(active) USDT")
                                 .foregroundStyle(.green)
                                 .monospacedDigit()
@@ -761,7 +742,7 @@ struct NobitexPanel: View {
                         }
                     }
                     if let blocked = store.usdtBlockedBalance, (NobitexDecimal.parse(blocked) ?? 0) > 0 {
-                        LabeledContent("درگیر در سفارش/پوزیشن (USDT)") {
+                        LabeledContent("درگیر در سفارش/پوزیشن") {
                             Text("\(blocked) USDT")
                                 .foregroundStyle(.orange)
                                 .monospacedDigit()
@@ -769,7 +750,7 @@ struct NobitexPanel: View {
                         }
                     }
                     if let spot = store.spotUsdtBalance {
-                        LabeledContent("موجودی اسپات (USDT)") {
+                        LabeledContent("موجودی اسپات") {
                             Text("\(spot) USDT")
                                 .foregroundStyle(.secondary)
                                 .monospacedDigit()
@@ -777,52 +758,91 @@ struct NobitexPanel: View {
                         }
                         if (NobitexDecimal.parse(store.usdtBalance ?? "0") ?? 0) == 0,
                            (NobitexDecimal.parse(spot) ?? 0) > 0 {
-                            Text("موجودی تتر شما در کیف‌پول اسپات است؛ برای معاملهٔ تعهدی آن را در نوبیتکس به کیف‌پول تعهدی منتقل کنید.")
+                            Text("تتر شما در کیف‌پول اسپات است؛ برای معاملهٔ تعهدی آن را در نوبیتکس به کیف‌پول تعهدی منتقل کنید.")
                                 .font(.caption)
                                 .foregroundStyle(.orange)
                         }
                     }
-                    let otherWallets = store.marginWallets.filter { $0.currency != "USDT" }
-                    if !otherWallets.isEmpty {
-                        ForEach(otherWallets) { wallet in
-                            LabeledContent("تعهدی \(wallet.currency)") {
-                                Text("\(wallet.balance) \(wallet.currency)")
-                                    .monospacedDigit()
-                                    .environment(\.layoutDirection, .leftToRight)
-                            }
-                        }
+                    if !store.walletError.isEmpty {
+                        Text(store.walletError).font(.caption).foregroundStyle(.orange)
                     }
-                    if !store.positionsError.isEmpty {
-                        Text(store.positionsError)
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                    } else if store.positions.isEmpty {
-                        Text("موقعیت تعهدی فعالی ندارید.").foregroundStyle(.secondary)
-                    } else {
-                        ForEach(store.positions) { position in
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack {
-                                    Text(position.srcCurrency.uppercased() + "/" + position.dstCurrency.uppercased()).bold()
-                                    Spacer()
-                                    Text("\(position.side.uppercased()) • \(position.leverage ?? "—")×")
-                                        .font(.caption.bold())
-                                }
-                                if let entry = position.entryPrice, let amount = position.amount {
-                                    Text("مقدار \(amount) • ورود \(entry)")
-                                        .font(.caption).foregroundStyle(.secondary)
-                                }
-                                if let pnl = position.unrealizedPNL {
-                                    Text("سود/زیان شناور: \(pnl) USDT \(position.unrealizedPNLPercent.map { "(\($0)٪)" } ?? "")")
-                                        .font(.caption)
-                                        .foregroundStyle(pnl.hasPrefix("-") ? .red : .green)
-                                }
-                            }
+                } else {
+                    Text("Secret Key را یک‌بار وارد کنید تا روی همان گوشی ذخیره بماند و هر بار وارد نکنید.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    SecureField("Secret Key نوبیتکس", text: $secretInput)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .environment(\.layoutDirection, .leftToRight)
+                    Button("ذخیره و اتصال") {
+                        let key = secretInput
+                        secretInput = ""
+                        Task { await store.connect(secret: key) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(secretInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.loading)
+                    if store.hasSavedSecret {
+                        Button("اتصال مجدد با کلید ذخیره‌شده") {
+                            Task { await store.reconnectSavedSecret() }
                         }
-                        if store.hasMorePositions {
-                            Text("فقط صفحهٔ اول نمایش داده شده است.").font(.caption).foregroundStyle(.secondary)
+                        .font(.caption)
+                    }
+                }
+                if store.loading { ProgressView() }
+                if !store.message.isEmpty {
+                    Text(store.message).font(.caption).foregroundStyle(.orange)
+                }
+                if let updated = store.updated {
+                    LabeledContent("آخرین دریافت", value: updated.formatted(date: .omitted, time: .standard))
+                        .font(.caption)
+                }
+            } header: {
+                Text("حساب تعهدی نوبیتکس • USDT")
+            }
+
+            if let quickSymbol {
+                Section {
+                    Button {
+                        orderSheetSymbol = quickSymbol
+                    } label: {
+                        Label("سفارش تعهدی \(quickSymbol)", systemImage: "bolt.fill")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.orange)
+                }
+            }
+
+            Section {
+                ForEach(store.positions) { position in
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text(position.srcCurrency.uppercased() + "/" + position.dstCurrency.uppercased()).bold()
+                            Spacer()
+                            Text("\(position.side.uppercased()) • \(position.leverage ?? "—")×")
+                                .font(.caption.bold())
+                        }
+                        if let entry = position.entryPrice, let amount = position.amount {
+                            Text("مقدار \(amount) • ورود \(entry)")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        if let pnl = position.unrealizedPNL {
+                            Text("سود/زیان شناور: \(pnl) USDT \(position.unrealizedPNLPercent.map { "(\($0)٪)" } ?? "")")
+                                .font(.caption)
+                                .foregroundStyle(pnl.hasPrefix("-") ? .red : .green)
                         }
                     }
                 }
+                if !store.positionsError.isEmpty {
+                    Text(store.positionsError).font(.caption).foregroundStyle(.orange)
+                } else if store.positions.isEmpty {
+                    Text("موقعیت تعهدی فعالی ندارید.").foregroundStyle(.secondary)
+                }
+                if store.hasMorePositions {
+                    Text("فقط صفحهٔ اول نمایش داده شده است.").font(.caption).foregroundStyle(.secondary)
+                }
+            } header: {
+                Text("موقعیت‌های باز")
             }
 
             if !store.receipts.isEmpty {
@@ -836,61 +856,79 @@ struct NobitexPanel: View {
                             }
                             Text("حجم \(receipt.amount) • ورود \(receipt.price) • بودجه \(receipt.budgetUSDT) USDT")
                                 .font(.caption)
-                            Text("TP \(receipt.tp) • SL \(receipt.sl) (لیمیت \(receipt.slLimit))")
+                            Text(receipt.exitSummary)
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     }
                 }
             }
 
+            Section("تنظیمات") {
+                Picker("سقف بودجه هر سفارش", selection: $maxBudgetUSDT) {
+                    Text("۱۰ تتر").tag(10.0)
+                    Text("۲۵ تتر").tag(25.0)
+                    Text("۵۰ تتر").tag(50.0)
+                    Text("۱۰۰ تتر").tag(100.0)
+                }
+                Picker("اهرم پیش‌فرض", selection: $defaultLeverage) {
+                    Text("۱× (بدون اهرم)").tag(1)
+                    Text("۲×").tag(2)
+                    Text("۳×").tag(3)
+                    Text("۵×").tag(5)
+                }
+                Picker("سقف اسپرد مجاز", selection: $maxSpreadPct) {
+                    Text("۰٫۱۵٪").tag(0.15)
+                    Text("۰٫۲۵٪").tag(0.25)
+                    Text("۰٫۵۰٪").tag(0.50)
+                }
+            }
+
             let symbols = store.usdtMarketSymbols
             if !symbols.isEmpty {
-                Section("تعهدی تتری • \(symbols.count) بازار") {
+                Section {
                     TextField("جستجوی نماد", text: $query).autocorrectionDisabled()
                     ForEach(symbols.filter { query.isEmpty || $0.localizedCaseInsensitiveContains(query) }, id: \.self) { symbol in
                         if let market = store.markets[symbol] {
                             let book = store.books[symbol]
-                            VStack(alignment: .leading, spacing: 6) {
+                            VStack(alignment: .leading, spacing: 4) {
                                 HStack {
                                     Text(verbatim: symbol).bold()
                                     Spacer()
-                                    Text("سقف اهرم \(market.maxLeverage)×")
+                                    Text("اهرم تا \(market.maxLeverage)×")
                                         .font(.caption).foregroundStyle(.secondary)
-                                }
-                                Text("Bid \(book?.bids.first?.first ?? "—")  ·  Ask \(book?.asks.first?.first ?? "—")")
-                                    .monospacedDigit().environment(\.layoutDirection, .leftToRight)
-                                HStack {
-                                    if let spread = book?.spreadPct {
-                                        Text("اسپرد \(mtNumber(spread, digits: 4))٪")
-                                            .foregroundStyle(spread <= maxSpreadPct ? Color.secondary : Color.orange)
-                                    } else {
-                                        Text("قیمت دوطرفه موجود نیست").foregroundStyle(.secondary)
-                                    }
-                                    Spacer()
                                     if market.buyEnabled || market.sellEnabled {
-                                        Button("سفارش تعهدی") {
-                                            orderSheetSymbol = symbol
-                                        }
-                                        .buttonStyle(.bordered)
-                                        .controlSize(.small)
+                                        Button("سفارش") { orderSheetSymbol = symbol }
+                                            .buttonStyle(.bordered)
+                                            .controlSize(.small)
+                                            .font(.caption)
                                     }
                                 }
-                                if !market.buyEnabled { Text("خرید غیرفعال").font(.caption).foregroundStyle(.orange) }
-                                if !market.sellEnabled { Text("فروش غیرفعال").font(.caption).foregroundStyle(.orange) }
+                                Text("خرید \(book?.asks.first?.first ?? "—")  ·  فروش \(book?.bids.first?.first ?? "—")")
+                                    .font(.caption).foregroundStyle(.secondary)
+                                    .monospacedDigit().environment(\.layoutDirection, .leftToRight)
+                                if let spread = book?.spreadPct {
+                                    Text("اسپرد \(mtNumber(spread, digits: 4))٪")
+                                        .font(.caption2)
+                                        .foregroundStyle(spread <= maxSpreadPct ? Color.secondary : Color.orange)
+                                }
                             }
                             .font(.subheadline)
                             .padding(.vertical, 2)
                         }
                     }
+                } header: {
+                    Text("بازارهای تعهدی تتری • \(symbols.count)")
                 }
             }
         }
-        .navigationTitle("نوبیتکس • تعهدی")
+        .navigationTitle("نوبیتکس")
         .environment(\.layoutDirection, .rightToLeft)
         .toolbar {
-            Button("تازه‌سازی", systemImage: "arrow.clockwise") {
-                Task { await store.refresh() }
-            }.disabled(store.loading)
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("تازه‌سازی", systemImage: "arrow.clockwise") {
+                    Task { await store.refresh() }
+                }.disabled(store.loading)
+            }
         }
         .sheet(item: Binding(
             get: { orderSheetSymbol.map { IdentifiableString(id: $0) } },
@@ -929,10 +967,9 @@ private struct NobitexSignalTradeCard: View {
     @State private var feedback = ""
 
     var body: some View {
-        GroupBox {
-            VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    Text("نوبیتکس • تعهدی واقعی").bold().foregroundStyle(.orange)
+                    Text("نوبیتکس • تعهدی").bold().foregroundStyle(.orange)
                     Spacer()
                     Text(symbol).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
@@ -942,12 +979,12 @@ private struct NobitexSignalTradeCard: View {
                         Label("سفارش #\(receipt.orderID) ثبت شد", systemImage: "checkmark.circle.fill")
                             .foregroundStyle(.green).bold()
                         Text("حجم \(receipt.amount) • ورود \(receipt.price) • اهرم \(receipt.leverage)×")
-                        Text("TP \(receipt.tp) • SL \(receipt.sl) (لیمیت \(receipt.slLimit))")
+                        Text(receipt.exitSummary)
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     .font(.subheadline)
                 } else if !store.authenticated {
-                    Text("برای ارسال سفارش واقعی در نوبیتکس، از بخش تنظیمات → نوبیتکس Secret Key خود را متصل کنید.")
+                    Text("برای ارسال سفارش واقعی، از بخش «محل معامله» یا تنظیمات، کلید نوبیتکس را متصل کنید.")
                         .font(.caption).foregroundStyle(.secondary)
                 } else if let market = store.markets[symbol],
                           let book = store.books[symbol],
@@ -965,7 +1002,7 @@ private struct NobitexSignalTradeCard: View {
                             .font(.caption).foregroundStyle(.orange)
                     }
                     if let bid = book.bestBid, let ask = book.bestAsk, let spread = book.spreadPct {
-                        Text("Bid \(NobitexDecimal.format(bid)) · Ask \(NobitexDecimal.format(ask)) • اسپرد \(mtNumber(spread, digits: 4))٪")
+                        Text("خرید \(NobitexDecimal.format(ask)) · فروش \(NobitexDecimal.format(bid)) • اسپرد \(mtNumber(spread, digits: 4))٪")
                             .font(.caption.monospacedDigit())
                     }
                     let maxLev = min(5, max(1, market.maxLeverageValue))
@@ -992,17 +1029,27 @@ private struct NobitexSignalTradeCard: View {
 
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("تارگت (TP) — الزامی").font(.caption2).foregroundStyle(.secondary)
-                            TextField("TP", text: $tpText)
+                            Text("تارگت (TP)").font(.caption2).foregroundStyle(.secondary)
+                            TextField("اختیاری", text: $tpText)
                                 .keyboardType(.decimalPad).textFieldStyle(.roundedBorder)
                                 .environment(\.layoutDirection, .leftToRight)
                         }
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("استاپ‌لاس (SL) — الزامی").font(.caption2).foregroundStyle(.secondary)
-                            TextField("SL", text: $slText)
+                            Text("استاپ‌لاس (SL)").font(.caption2).foregroundStyle(.secondary)
+                            TextField("اختیاری", text: $slText)
                                 .keyboardType(.decimalPad).textFieldStyle(.roundedBorder)
                                 .environment(\.layoutDirection, .leftToRight)
                         }
+                    }
+                    if !tpText.isEmpty || !slText.isEmpty {
+                        Button("حذف TP/SL (سفارش بدون حد)") {
+                            tpText = ""
+                            slText = ""
+                        }
+                        .font(.caption2)
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .tint(.red)
                     }
 
                     previewPlan(market: market, book: book, options: options)
@@ -1019,9 +1066,11 @@ private struct NobitexSignalTradeCard: View {
                 if !feedback.isEmpty {
                     Text(feedback).font(.caption).foregroundStyle(.orange)
                 }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .background(Color.orange.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.orange.opacity(0.28), lineWidth: 0.7))
         .environment(\.layoutDirection, .rightToLeft)
         .onAppear {
             budget = min(budget, maxBudgetUSDT)
@@ -1037,7 +1086,10 @@ private struct NobitexSignalTradeCard: View {
         }
         .alert(item: $confirmPlan) { plan in
             let side = plan.buy ? "خرید (لانگ)" : "فروش (شورت)"
-            let msg = "\(side) \(plan.symbol) • اهرم \(plan.leverage)×\nبودجه \(NobitexDecimal.format(plan.budgetUSDT)) USDT (ارزش معامله \(plan.notionalString) USDT)\nحجم \(plan.amountString) • ورود لیمیت \(plan.entryString)\nحد سود \(plan.tpString) • حد ضرر \(plan.slString) (لیمیت \(plan.slLimitString))\n⚠️ سفارش واقعی است و خروج‌ها پس از پر شدن کامل فعال می‌شوند."
+            let riskLine: String = plan.hasExits
+                ? "حجم \(plan.amountString) • ورود لیمیت \(plan.entryString) • TP \(plan.tpString) • SL \(plan.slString)"
+                : "حجم \(plan.amountString) • ورود لیمیت \(plan.entryString)\n⚠️ بدون حد سود و حد ضرر"
+            let msg = "\(side) \(plan.symbol) • اهرم \(plan.leverage)×\nبودجه \(NobitexDecimal.format(plan.budgetUSDT)) USDT (ارزش \(plan.notionalString) USDT)\n\(riskLine)\nشروع لیکوئیدیشن حدود \(plan.liquidationString)"
             return Alert(
                 title: Text("تأیید نهایی سفارش واقعی نوبیتکس"),
                 message: Text(msg),
@@ -1079,10 +1131,12 @@ private struct NobitexSignalTradeCard: View {
 
     @ViewBuilder
     private func previewPlan(market: NobitexMarginMarket, book: NobitexOrderbook, options: NobitexOptionsData) -> some View {
-        let parsedTP = NobitexDecimal.parse(tpText) ?? 0
-        let parsedSL = NobitexDecimal.parse(slText) ?? 0
-        if parsedTP <= 0 || parsedSL <= 0 {
-            Text("وارد کردن تارگت (TP) و استاپ‌لاس (SL) الزامی است.")
+        let parsedTP = NobitexDecimal.parse(tpText)
+        let parsedSL = NobitexDecimal.parse(slText)
+        let hasTP = (parsedTP ?? 0) > 0
+        let hasSL = (parsedSL ?? 0) > 0
+        if hasTP != hasSL {
+            Text("حد سود و حد ضرر باید هر دو با هم وارد شوند، یا هر دو خالی بمانند.")
                 .font(.caption).foregroundStyle(.orange)
         } else {
             let result = Result<NobitexMarginPlan, Error> {
@@ -1093,8 +1147,8 @@ private struct NobitexSignalTradeCard: View {
                     maxBudgetUSDT: Decimal(maxBudgetUSDT),
                     leverage: leverage,
                     rawEntry: Decimal(entry),
-                    rawTP: parsedTP,
-                    rawSL: parsedSL,
+                    rawTP: hasTP ? parsedTP : nil,
+                    rawSL: hasSL ? parsedSL : nil,
                     maxSpreadPct: maxSpreadPct,
                     market: market,
                     book: book,
@@ -1110,15 +1164,21 @@ private struct NobitexSignalTradeCard: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("حجم \(plan.amountString) • ارزش \(plan.notionalString) USDT • ورود \(plan.entryString)")
                         .font(.caption.monospacedDigit())
-                    Text("TP \(plan.tpString) • SL \(plan.slString) (لیمیت \(plan.slLimitString))")
-                        .font(.caption.monospacedDigit())
-                    Text("ریسک تخمینی ~\(mtNumber(plan.estimatedLossUSDT)) USDT • سود تخمینی ~\(mtNumber(plan.estimatedProfitUSDT)) USDT (R:R \(mtNumber(plan.rrRatio)))")
-                        .font(.caption).foregroundStyle(.secondary)
-                    Button("بررسی سفارش واقعی نوبیتکس") {
+                    if plan.hasExits {
+                        Text("TP \(plan.tpString) • SL \(plan.slString) (لیمیت \(plan.slLimitString))")
+                            .font(.caption.monospacedDigit())
+                        Text("ریسک ~\(mtNumber(plan.estimatedLossUSDT ?? 0)) USDT • سود ~\(mtNumber(plan.estimatedProfitUSDT ?? 0)) USDT (R:R \(mtNumber(plan.rrRatio ?? 0)))")
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        Text("⚠️ بدون حد سود و حد ضرر — در صورت حرکت مخالف، پوزیشن حدود \(plan.liquidationString) لیکویید می‌شود.")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                    Button(plan.hasExits ? "بررسی سفارش واقعی نوبیتکس" : "بررسی سفارش بدون حد ضرر") {
                         confirmPlan = plan
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(.orange)
+                    .tint(plan.hasExits ? .orange : .red)
                     .disabled(store.submitting)
                 }
             }
@@ -1126,7 +1186,7 @@ private struct NobitexSignalTradeCard: View {
     }
 }
 
-private struct NobitexManualOrderSheet: View {
+struct NobitexManualOrderSheet: View {
     let symbol: String
     @Environment(\.dismiss) private var dismiss
     private let store = NobitexStore.shared
@@ -1145,6 +1205,7 @@ private struct NobitexManualOrderSheet: View {
     @State private var confirmPlan: NobitexMarginPlan?
     @State private var receipt: NobitexOrderReceipt?
     @State private var feedback = ""
+    @State private var secretInput = ""
 
     var body: some View {
         NavigationStack {
@@ -1155,12 +1216,12 @@ private struct NobitexManualOrderSheet: View {
                             .foregroundStyle(.green)
                         Text("\(receipt.symbol) • \(receipt.buy ? "خرید" : "فروش") • \(receipt.leverage)×")
                         Text("حجم \(receipt.amount) • ورود \(receipt.price)")
-                        Text("TP \(receipt.tp) • SL \(receipt.sl) (لیمیت \(receipt.slLimit))")
-                        Text("وضعیت نهایی و فعال‌شدن حد سود/ضرر را در نوبیتکس بررسی کنید.")
+                        Text(receipt.exitSummary)
+                        Text("وضعیت نهایی را در نوبیتکس بررسی کنید.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 } else {
-                    Section("پارامترهای سفارش • \(symbol)") {
+                    Section("سفارش \(symbol)") {
                         Picker("جهت", selection: $buy) {
                             Text("خرید (لانگ)").tag(true)
                             Text("فروش (شورت)").tag(false)
@@ -1188,32 +1249,67 @@ private struct NobitexManualOrderSheet: View {
                             .keyboardType(.decimalPad).environment(\.layoutDirection, .leftToRight)
                         TextField("قیمت ورود لیمیت", text: $entryText)
                             .keyboardType(.decimalPad).environment(\.layoutDirection, .leftToRight)
-                        TextField("تارگت / حد سود (TP) — الزامی", text: $tpText)
+                    }
+
+                    Section {
+                        TextField("تارگت / حد سود (TP) — اختیاری", text: $tpText)
                             .keyboardType(.decimalPad).environment(\.layoutDirection, .leftToRight)
-                        TextField("استاپ‌لاس / حد ضرر (SL) — الزامی", text: $slText)
+                        TextField("استاپ‌لاس / حد ضرر (SL) — اختیاری", text: $slText)
                             .keyboardType(.decimalPad).environment(\.layoutDirection, .leftToRight)
-                        HStack {
-                            Text("درصد سریع:")
-                                .font(.caption).foregroundStyle(.secondary)
+                        HStack(spacing: 6) {
                             Button("SL 0.5% / TP 1.5%") { applyPreset(slPct: 0.005, tpPct: 0.015) }
                             Button("SL 1% / TP 2%") { applyPreset(slPct: 0.01, tpPct: 0.02) }
                             Button("SL 2% / TP 4%") { applyPreset(slPct: 0.02, tpPct: 0.04) }
                         }
                         .font(.caption2)
                         .buttonStyle(.bordered)
-                        .controlSize(.mini)
+                        .controlSize(.small)
+                        Button("پاک کردن TP/SL (بدون حد)") {
+                            tpText = ""
+                            slText = ""
+                            slLimitText = ""
+                        }
+                        .font(.caption2)
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                         TextField("لیمیت استاپ (SL Limit — اختیاری)", text: $slLimitText)
                             .keyboardType(.decimalPad).environment(\.layoutDirection, .leftToRight)
+                    } header: {
+                        Text("حد سود و حد ضرر (اختیاری)")
+                    } footer: {
+                        Text("اگر TP/SL خالی بماند، سفارش بدون حد ثبت می‌شود و در صورت حرکت مخالف بازار، پوزیشن با ضرر کامل مارجین لیکویید می‌شود. برای تعیین سریع، یکی از دکمه‌های بالا را بزنید.")
                     }
 
                     Section("پیش‌نمایش و ارسال") {
                         if !store.authenticated {
-                            Text("برای ارسال سفارش ابتدا در صفحهٔ نوبیتکس Secret Key خود را متصل کنید.")
+                            Text("Secret Key نوبیتکس را یک‌بار وارد کنید؛ روی همین گوشی ذخیره می‌ماند.")
+                                .font(.caption)
                                 .foregroundStyle(.orange)
+                            SecureField("Secret Key نوبیتکس", text: $secretInput)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .environment(\.layoutDirection, .leftToRight)
+                            Button("ذخیره و اتصال") {
+                                let key = secretInput
+                                secretInput = ""
+                                Task {
+                                    await store.connect(secret: key)
+                                    if store.authenticated {
+                                        limits = try? await store.fetchDelegationLimits(symbol: symbol)
+                                    } else {
+                                        feedback = store.message
+                                    }
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(secretInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.loading)
                         } else if let market = store.markets[symbol],
                                   let book = store.books[symbol],
                                   let options = store.options {
                             buildPreview(market: market, book: book, options: options)
+                        } else {
+                            Text("در حال بارگذاری بازار \(symbol)…")
+                                .font(.caption).foregroundStyle(.secondary)
                         }
                         if !feedback.isEmpty { Text(feedback).foregroundStyle(.orange) }
                     }
@@ -1237,9 +1333,12 @@ private struct NobitexManualOrderSheet: View {
             }
             .alert(item: $confirmPlan) { plan in
                 let side = plan.buy ? "خرید" : "فروش"
+                let exitText: String = plan.hasExits
+                    ? "TP \(plan.tpString) (+~\(mtNumber(plan.estimatedProfitUSDT ?? 0)) USDT)\nSL \(plan.slString) (-~\(mtNumber(plan.estimatedLossUSDT ?? 0)) USDT) • لیمیت \(plan.slLimitString)"
+                    : "⚠️ بدون حد سود و حد ضرر\nشروع لیکوئیدیشن حدود \(plan.liquidationString)"
                 return Alert(
                     title: Text("تأیید نهایی سفارش واقعی نوبیتکس"),
-                    message: Text("\(side) \(plan.symbol) • اهرم \(plan.leverage)×\nحجم \(plan.amountString) • ورود \(plan.entryString)\nTP \(plan.tpString) (+~\(mtNumber(plan.estimatedProfitUSDT)) USDT)\nSL \(plan.slString) (-~\(mtNumber(plan.estimatedLossUSDT)) USDT) • لیمیت \(plan.slLimitString)"),
+                    message: Text("\(side) \(plan.symbol) • اهرم \(plan.leverage)×\nحجم \(plan.amountString) • ورود \(plan.entryString)\n\(exitText)"),
                     primaryButton: .destructive(Text("ارسال سفارش واقعی")) {
                         Task {
                             do {
@@ -1272,7 +1371,7 @@ private struct NobitexManualOrderSheet: View {
         guard let book = store.books[symbol],
               let entry = buy ? book.bestAsk : book.bestBid else { return }
         entryText = NobitexDecimal.format(entry)
-        // Leave TP and SL empty so the user always explicitly sets or picks both targets.
+        // TP/SL intentionally stay empty: the user can pick a preset or trade without exits (with warning).
         tpText = ""
         slText = ""
         slLimitText = ""
@@ -1298,14 +1397,16 @@ private struct NobitexManualOrderSheet: View {
     private func buildPreview(market: NobitexMarginMarket, book: NobitexOrderbook, options: NobitexOptionsData) -> some View {
         let budget = NobitexDecimal.parse(budgetText) ?? 0
         let entry = NobitexDecimal.parse(entryText) ?? 0
-        let tp = NobitexDecimal.parse(tpText) ?? 0
-        let sl = NobitexDecimal.parse(slText) ?? 0
+        let tp = NobitexDecimal.parse(tpText)
+        let sl = NobitexDecimal.parse(slText)
         let rawSLLimit = slLimitText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? nil
             : NobitexDecimal.parse(slLimitText)
+        let hasTP = (tp ?? 0) > 0
+        let hasSL = (sl ?? 0) > 0
 
-        if tp <= 0 || sl <= 0 {
-            Text("برای ثبت سفارش، وارد کردن تارگت (TP) و استاپ‌لاس (SL) الزامی است.")
+        if hasTP != hasSL {
+            Text("حد سود و حد ضرر باید هر دو با هم وارد شوند، یا هر دو خالی بمانند.")
                 .foregroundStyle(.orange)
         } else {
             let result = Result<NobitexMarginPlan, Error> {
@@ -1316,8 +1417,8 @@ private struct NobitexManualOrderSheet: View {
                     maxBudgetUSDT: Decimal(maxBudgetUSDT),
                     leverage: leverage,
                     rawEntry: entry,
-                    rawTP: tp,
-                    rawSL: sl,
+                    rawTP: hasTP ? tp : nil,
+                    rawSL: hasSL ? sl : nil,
                     rawSLLimit: rawSLLimit,
                     maxSpreadPct: maxSpreadPct,
                     market: market,
@@ -1332,25 +1433,33 @@ private struct NobitexManualOrderSheet: View {
             case .success(let plan):
                 LabeledContent("حجم محاسبه‌شده", value: plan.amountString)
                 LabeledContent("ارزش معامله", value: "\(plan.notionalString) USDT")
-                LabeledContent("حد لیمیت استاپ", value: plan.slLimitString)
-                LabeledContent("سود تخمینی تا TP") {
-                    Text("+~\(mtNumber(plan.estimatedProfitUSDT)) USDT")
-                        .foregroundStyle(.green)
-                        .monospacedDigit()
-                        .environment(\.layoutDirection, .leftToRight)
-                }
-                LabeledContent("ضرر تخمینی تا SL") {
-                    Text("-~\(mtNumber(plan.estimatedLossUSDT)) USDT")
+                LabeledContent("شروع لیکوئیدیشن (تخمینی)", value: plan.liquidationString)
+                if plan.hasExits {
+                    LabeledContent("حد لیمیت استاپ", value: plan.slLimitString)
+                    LabeledContent("سود تخمینی تا TP") {
+                        Text("+~\(mtNumber(plan.estimatedProfitUSDT ?? 0)) USDT")
+                            .foregroundStyle(.green)
+                            .monospacedDigit()
+                            .environment(\.layoutDirection, .leftToRight)
+                    }
+                    LabeledContent("ضرر تخمینی تا SL") {
+                        Text("-~\(mtNumber(plan.estimatedLossUSDT ?? 0)) USDT")
+                            .foregroundStyle(.red)
+                            .monospacedDigit()
+                            .environment(\.layoutDirection, .leftToRight)
+                    }
+                    LabeledContent("R:R", value: "1 : \(mtNumber(plan.rrRatio ?? 0))")
+                } else {
+                    Text("⚠️ شما بدون حد ضرر و حد سود وارد می‌شوید. در صورت حرکت مخالف بازار، پوزیشن حدود \(plan.liquidationString) لیکویید می‌شود و کل مارجین از دست می‌رود.")
+                        .font(.callout.bold())
                         .foregroundStyle(.red)
-                        .monospacedDigit()
-                        .environment(\.layoutDirection, .leftToRight)
+                        .padding(.vertical, 4)
                 }
-                LabeledContent("R:R", value: "1 : \(mtNumber(plan.rrRatio))")
-                Button("تأیید و ارسال سفارش واقعی") {
+                Button(plan.hasExits ? "تأیید و ارسال سفارش واقعی" : "ثبت سفارش بدون حد ضرر (با هشدار)") {
                     confirmPlan = plan
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(.orange)
+                .tint(plan.hasExits ? .orange : .red)
                 .disabled(store.submitting)
             }
         }

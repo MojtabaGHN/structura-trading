@@ -59,6 +59,7 @@ nonisolated struct NobitexMarginMarket: Decodable, Sendable {
     let buyEnabled, sellEnabled: Bool
     let srcCurrency: String?
     let dstCurrency: String?
+    let positionFeeRate: String?
 
     var maxLeverageValue: Int {
         Int(Double(maxLeverage) ?? 1)
@@ -106,6 +107,16 @@ nonisolated struct NobitexPosition: Decodable, Identifiable, Sendable {
     let unrealizedPNLPercent: String?
 }
 
+nonisolated struct NobitexPositionsReply: Decodable, Sendable {
+    let positions: [NobitexPosition]
+    let hasNext: Bool?
+}
+
+nonisolated struct NobitexAddOrderReply: Decodable, Sendable {
+    struct OrderObj: Decodable, Sendable { let id: Int? }
+    let order: OrderObj?
+}
+
 nonisolated struct NobitexDelegationTier: Decodable, Sendable {
     let leverage: String
     let limit: String
@@ -139,9 +150,14 @@ struct NobitexOrderReceipt: Identifiable, Sendable {
     let tp: String
     let sl: String
     let slLimit: String
+    let hasExits: Bool
     let leverage: Int
     let budgetUSDT: String
     let createdAt: Date
+
+    var exitSummary: String {
+        hasExits ? "TP \(tp) • SL \(sl) (لیمیت \(slLimit))" : "بدون حد سود و حد ضرر"
+    }
 }
 
 struct NobitexMarginPlan: Identifiable, Sendable {
@@ -154,19 +170,23 @@ struct NobitexMarginPlan: Identifiable, Sendable {
     let amount: Decimal
     let notionalUSDT: Decimal
     let entryPrice: Decimal
-    let tpPrice: Decimal
-    let slPrice: Decimal
-    let slLimitPrice: Decimal
+    let tpPrice: Decimal?
+    let slPrice: Decimal?
+    let slLimitPrice: Decimal?
     let spreadPct: Double
-    let estimatedLossUSDT: Double
-    let estimatedProfitUSDT: Double
-    let rrRatio: Double
+    let estimatedLossUSDT: Double?
+    let estimatedProfitUSDT: Double?
+    let rrRatio: Double?
+    let feeRate: Double
+    let liquidationPrice: Decimal
 
+    var hasExits: Bool { tpPrice != nil && slPrice != nil }
     var amountString: String { NobitexDecimal.format(amount) }
     var entryString: String { NobitexDecimal.format(entryPrice) }
-    var tpString: String { NobitexDecimal.format(tpPrice) }
-    var slString: String { NobitexDecimal.format(slPrice) }
-    var slLimitString: String { NobitexDecimal.format(slLimitPrice) }
+    var tpString: String { tpPrice.map(NobitexDecimal.format) ?? "—" }
+    var slString: String { slPrice.map(NobitexDecimal.format) ?? "—" }
+    var slLimitString: String { slLimitPrice.map(NobitexDecimal.format) ?? "—" }
+    var liquidationString: String { NobitexDecimal.format(liquidationPrice) }
     var notionalString: String { NobitexDecimal.format(notionalUSDT) }
 
     init(
@@ -176,8 +196,8 @@ struct NobitexMarginPlan: Identifiable, Sendable {
         maxBudgetUSDT: Decimal,
         leverage: Int,
         rawEntry: Decimal,
-        rawTP: Decimal,
-        rawSL: Decimal,
+        rawTP: Decimal?,
+        rawSL: Decimal?,
         rawSLLimit: Decimal? = nil,
         maxSpreadPct: Double,
         market: NobitexMarginMarket,
@@ -224,19 +244,30 @@ struct NobitexMarginPlan: Identifiable, Sendable {
             throw NobitexError("قیمت ورود باید بین بهترین خرید و فروش لحظه‌ای باشد.")
         }
 
-        guard rawTP > 0, rawSL > 0 else {
-            throw NobitexError("وارد کردن تارگت (TP) و استاپ‌لاس (SL) الزامی است.")
+        // TP/SL are optional: a naked position is allowed, but the UI must warn about liquidation.
+        let hasTP = (rawTP ?? 0) > 0
+        let hasSL = (rawSL ?? 0) > 0
+        guard hasTP == hasSL else {
+            throw NobitexError("حد سود و حد ضرر باید هر دو با هم وارد شوند یا هر دو خالی باشند.")
         }
-        let tp = NobitexDecimal.snapNearest(rawTP, tick: tick)
-        let sl = NobitexDecimal.snapNearest(rawSL, tick: tick)
-        let defaultLimitRaw: Decimal = buy ? (sl * Decimal(string: "0.998")!) : (sl * Decimal(string: "1.002")!)
-        var slLimit = NobitexDecimal.snapNearest(rawSLLimit ?? defaultLimitRaw, tick: tick)
-        if buy && slLimit >= sl { slLimit = max(tick, sl - tick) }
-        if !buy && slLimit <= sl { slLimit = sl + tick }
+        var tp: Decimal?
+        var sl: Decimal?
+        var slLimit: Decimal?
+        if hasTP, hasSL, let rawTP, let rawSL {
+            let tpSnap = NobitexDecimal.snapNearest(rawTP, tick: tick)
+            let slSnap = NobitexDecimal.snapNearest(rawSL, tick: tick)
+            let defaultLimitRaw: Decimal = buy ? (slSnap * Decimal(string: "0.998")!) : (slSnap * Decimal(string: "1.002")!)
+            var limitSnap = NobitexDecimal.snapNearest(rawSLLimit ?? defaultLimitRaw, tick: tick)
+            if buy && limitSnap >= slSnap { limitSnap = max(tick, slSnap - tick) }
+            if !buy && limitSnap <= slSnap { limitSnap = slSnap + tick }
 
-        guard buy ? (slLimit < sl && sl < entry && entry < tp)
-                  : (tp < entry && entry < sl && sl < slLimit) else {
-            throw NobitexError("ترتیب قیمت ورود، حد ضرر، حد لیمیت و حد سود معتبر نیست.")
+            guard buy ? (limitSnap < slSnap && slSnap < entry && entry < tpSnap)
+                      : (tpSnap < entry && entry < slSnap && slSnap < limitSnap) else {
+                throw NobitexError("ترتیب قیمت ورود، حد ضرر، حد لیمیت و حد سود معتبر نیست.")
+            }
+            tp = tpSnap
+            sl = slSnap
+            slLimit = limitSnap
         }
 
         let positionBudget = budgetUSDT * Decimal(leverage)
@@ -256,12 +287,25 @@ struct NobitexMarginPlan: Identifiable, Sendable {
         }
 
         let entryD = NSDecimalNumber(decimal: entry).doubleValue
-        let tpD = NSDecimalNumber(decimal: tp).doubleValue
-        let slD = NSDecimalNumber(decimal: sl).doubleValue
         let amtD = NSDecimalNumber(decimal: amount).doubleValue
-        let lossUSDT = abs(entryD - slD) * amtD
-        let profitUSDT = abs(tpD - entryD) * amtD
-        let rr = lossUSDT > 0 ? profitUSDT / lossUSDT : 0
+        var lossUSDT: Double?
+        var profitUSDT: Double?
+        var rr: Double?
+        if let tp, let sl {
+            let loss = abs(entryD - NSDecimalNumber(decimal: sl).doubleValue) * amtD
+            let profit = abs(NSDecimalNumber(decimal: tp).doubleValue - entryD) * amtD
+            lossUSDT = loss
+            profitUSDT = profit
+            rr = loss > 0 ? profit / loss : 0
+        }
+
+        // Isolated-margin estimate: maintenance margin is approximated at half the position fee rate.
+        // The exchange's exact liquidation engine (which may use cross margin) can differ.
+        let feeRate = max(0, Double(market.positionFeeRate ?? "0.0005") ?? 0.0005)
+        let maintenance = feeRate * 0.5
+        let liqMove = entryD * max(0, 1 / Double(leverage) - maintenance)
+        let rawLiq = buy ? entryD - liqMove : entryD + liqMove
+        let liqSnap = NobitexDecimal.snapNearest(Decimal(max(0, rawLiq)), tick: tick)
 
         self.srcCurrency = src
         self.buy = buy
@@ -277,10 +321,12 @@ struct NobitexMarginPlan: Identifiable, Sendable {
         self.estimatedLossUSDT = lossUSDT
         self.estimatedProfitUSDT = profitUSDT
         self.rrRatio = rr
+        self.feeRate = feeRate
+        self.liquidationPrice = liqSnap
     }
 
     func payload(clientOrderID: String) -> [String: Any] {
-        [
+        var body: [String: Any] = [
             "type": buy ? "buy" : "sell",
             "execution": "limit",
             "srcCurrency": srcCurrency,
@@ -288,15 +334,16 @@ struct NobitexMarginPlan: Identifiable, Sendable {
             "amount": amountString,
             "price": entryString,
             "leverage": String(leverage),
-            "clientOrderId": clientOrderID,
-            "exitOrders": [
-                [
-                    "price": tpString,
-                    "stopPrice": slString,
-                    "stopLimitPrice": slLimitString
-                ]
-            ]
+            "clientOrderId": clientOrderID
         ]
+        if hasExits, let tpPrice, let slPrice, let slLimitPrice {
+            body["exitOrders"] = [[
+                "price": NobitexDecimal.format(tpPrice),
+                "stopPrice": NobitexDecimal.format(slPrice),
+                "stopLimitPrice": NobitexDecimal.format(slLimitPrice)
+            ]]
+        }
+        return body
     }
 }
 
@@ -340,7 +387,9 @@ final class NobitexStore {
     private(set) var message = ""
     private(set) var receipts: [NobitexOrderReceipt] = []
 
-    /// Stored securely in the iOS Keychain (`WhenUnlockedThisDeviceOnly`, not backed up to iCloud).
+    /// The Secret Key is persisted locally on the device (UserDefaults) and loaded once at launch.
+    /// Keychain is still tried first as a fallback for older installs.
+    private static let savedSecretKey = "nobitex.margin.secret.v1"
     private var secretSeed: String = ""
     private(set) var authenticated = false
     private(set) var hasSavedSecret = false
@@ -362,7 +411,7 @@ final class NobitexStore {
         }
     }
 
-    private func readSavedSecret() -> String? {
+    private func readKeychainSecret() -> String? {
         var query = keychainQuery
         query[kSecReturnData as String] = true
         var result: CFTypeRef?
@@ -375,20 +424,28 @@ final class NobitexStore {
         return trimmed.isEmpty ? nil : trimmed
     }
 
-    private func saveSecretToKeychain(_ secret: String) -> Bool {
-        let attributes: [String: Any] = [
+    private func readSavedSecret() -> String? {
+        if let stored = UserDefaults.standard.string(forKey: Self.savedSecretKey) {
+            let trimmed = stored.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        return readKeychainSecret()
+    }
+
+    private func saveSecret(_ secret: String) -> Bool {
+        UserDefaults.standard.set(secret, forKey: Self.savedSecretKey)
+        // Best-effort Keychain copy for compatibility with earlier installs.
+        SecItemDelete(keychainQuery as CFDictionary)
+        let entry: [String: Any] = keychainQuery.merging([
             kSecValueData as String: Data(secret.utf8),
             kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        ]
-        var status = SecItemUpdate(keychainQuery as CFDictionary, attributes as CFDictionary)
-        if status == errSecItemNotFound {
-            let entry = keychainQuery.merging(attributes) { _, new in new }
-            status = SecItemAdd(entry as CFDictionary, nil)
-        }
-        return status == errSecSuccess
+        ]) { _, new in new }
+        _ = SecItemAdd(entry as CFDictionary, nil)
+        return true
     }
 
     private func deleteSavedSecret() {
+        UserDefaults.standard.removeObject(forKey: Self.savedSecretKey)
         SecItemDelete(keychainQuery as CFDictionary)
     }
 
@@ -459,9 +516,8 @@ final class NobitexStore {
         authenticated = true
         await load(secret: trimmed)
         if authenticated && !secretSeed.isEmpty {
-            if saveSecretToKeychain(trimmed) {
-                hasSavedSecret = true
-            }
+            _ = saveSecret(trimmed)
+            hasSavedSecret = true
         } else {
             hasSavedSecret = previousSaved
             secretSeed = ""
@@ -500,8 +556,8 @@ final class NobitexStore {
         maxBudgetUSDT: Decimal,
         leverage: Int,
         entry: Decimal,
-        tp: Decimal,
-        sl: Decimal,
+        tp: Decimal?,
+        sl: Decimal?,
         slLimit: Decimal?,
         maxSpreadPct: Double
     ) async throws -> NobitexOrderReceipt {
@@ -558,11 +614,7 @@ final class NobitexStore {
         }
 
         let rawResponse = try await request("/margin/orders/add", body: bodyString, authenticated: true, secretOverride: secretSeed)
-        struct AddOrderReply: Decodable {
-            struct OrderObj: Decodable { let id: Int? }
-            let order: OrderObj?
-        }
-        let decoded = try JSONDecoder().decode(AddOrderReply.self, from: rawResponse)
+        let decoded = try JSONDecoder().decode(NobitexAddOrderReply.self, from: rawResponse)
         guard let orderID = decoded.order?.id else {
             throw NobitexError("وضعیت سفارش نامشخص است؛ پیش از تلاش دوباره سفارش‌های نوبیتکس را بررسی کنید.")
         }
@@ -578,6 +630,7 @@ final class NobitexStore {
             tp: plan.tpString,
             sl: plan.slString,
             slLimit: plan.slLimitString,
+            hasExits: plan.hasExits,
             leverage: plan.leverage,
             budgetUSDT: NobitexDecimal.format(plan.budgetUSDT),
             createdAt: Date()
@@ -625,11 +678,6 @@ final class NobitexStore {
             walletError = ""
             positionsError = ""
 
-            struct PositionsReply: Decodable {
-                let positions: [NobitexPosition]
-                let hasNext: Bool?
-            }
-
             // Fetch margin wallets, spot USDT, and active positions independently so one failure
             // never hides the user's actual margin balance.
             async let marginOutcome: Result<[NobitexWalletBalance], Error> = {
@@ -639,10 +687,10 @@ final class NobitexStore {
             async let spotOutcome: String? = {
                 try? await self.fetchSpotUSDT(secret: secret)
             }()
-            async let positionsOutcome: Result<PositionsReply, Error> = {
+            async let positionsOutcome: Result<NobitexPositionsReply, Error> = {
                 do {
                     let data = try await self.request("/positions/list?status=active", authenticated: true, secretOverride: secret)
-                    return .success(try JSONDecoder().decode(PositionsReply.self, from: data))
+                    return .success(try JSONDecoder().decode(NobitexPositionsReply.self, from: data))
                 } catch {
                     return .failure(error)
                 }

@@ -490,6 +490,10 @@ final class SignalsViewModel: ObservableObject {
     @Published var onlyTrendlineBreaks: Bool = false {
         didSet { if oldValue != onlyTrendlineBreaks { recomputeDerivedFilters() } }
     }
+    /// Venue filter: nil = all, or restrict the list to signals tradeable/listed on that venue.
+    @Published var selectedVenueFilter: VenueKind? = nil {
+        didSet { if oldValue != selectedVenueFilter { recomputeDerivedFilters() } }
+    }
     @Published private(set) var cachedTrendlineCount: Int = 0
     @Published private(set) var resolvedTrendlineBySignalID: [String: AnalysisTrendlineBreak] = [:]
     @Published var searchText: String = "" {
@@ -935,6 +939,12 @@ final class SignalsViewModel: ObservableObject {
         Self.normalizeBaseURL(baseURL)
     }
 
+    /// Re-run the list filter when venue availability changes (Nobitex key added/removed,
+    /// MT5 bridge paired or switched broker).
+    func refreshVenueFilter() {
+        recomputeDerivedFilters()
+    }
+
     private static func normalizeBaseURL(_ raw: String) -> String {
         var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if let components = URLComponents(string: value),
@@ -1015,6 +1025,12 @@ final class SignalsViewModel: ObservableObject {
             // Keep historical confirmed/rejected items, but enforce impulse > pullback on active/pending signals.
             guard decision != "pending" || sig.returnHunt == true || sig.hasSlowPullbackPower else { continue }
             let inGroup = selectedMarketGroup?.includes(sig.marketGroup) ?? true
+            let inVenue: Bool = {
+                guard let venue = selectedVenueFilter else { return true }
+                let availability = VenueFilterContext.availability(venue, for: sig)
+                return availability != .unsupported
+            }()
+            guard inVenue else { continue }
             let hasTL = effectiveTrendlineBreak(for: sig) != nil
             if inGroup {
                 allCount += 1
@@ -1896,6 +1912,59 @@ struct SignalsListView: View {
                 .padding(.horizontal)
                 .padding(.vertical, 5)
 
+                // Venue filter: which bar can I trade this signal on? (Nobitex / WM / Vittaverse)
+                let venueContext = VenueContext.current(nobitex: NobitexStore.shared, mt5: MT5Store.shared)
+                HStack(spacing: 6) {
+                    Text("محل معامله:")
+                        .font(.caption2.bold())
+                        .foregroundStyle(.secondary)
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.15)) { vm.selectedVenueFilter = nil }
+                    } label: {
+                        Text("همه")
+                            .font(.caption2.weight(vm.selectedVenueFilter == nil ? .bold : .semibold))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(vm.selectedVenueFilter == nil ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.10), in: Capsule())
+                            .foregroundStyle(vm.selectedVenueFilter == nil ? Color.accentColor : .primary)
+                    }
+                    .buttonStyle(.plain)
+                    ForEach(VenueKind.allCases) { venue in
+                        let count = {
+                            let active = vm.signals.filter {
+                                vm.effectiveDecision(for: $0) != "reject"
+                                    && ($0.returnHunt == true || $0.hasSlowPullbackPower)
+                                    && venueContext.availability(kind: venue, symbol: $0.symbol, category: $0.category) != .unsupported
+                            }.count
+                            return active
+                        }()
+                        let selected = vm.selectedVenueFilter == venue
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.15)) {
+                                vm.selectedVenueFilter = selected ? nil : venue
+                            }
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: venue.systemImage)
+                                    .font(.system(size: 9, weight: .bold))
+                                Text("\(venue.shortTitle) \(count)")
+                                    .font(.caption2.weight(selected ? .bold : .semibold))
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(selected ? venue.tint.opacity(0.18) : Color.secondary.opacity(0.10), in: Capsule())
+                            .overlay(Capsule().stroke(selected ? venue.tint.opacity(0.5) : Color.clear, lineWidth: 0.8))
+                            .foregroundStyle(selected ? venue.tint : .primary)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(count == 0 && !selected)
+                        .opacity(count == 0 && !selected ? 0.45 : 1)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal)
+                .padding(.bottom, 5)
+
                 // Filter Segmented Control with live counts
                 HStack(spacing: 3) {
                     ForEach(SignalFilter.allCases) { filter in
@@ -2166,8 +2235,21 @@ struct SignalsListView: View {
             .sheet(isPresented: $showSettings) {
                 SettingsSheet(vm: vm)
             }
+            .onChange(of: venueAvailabilityToken) { _, _ in
+                vm.refreshVenueFilter()
+            }
+            .onAppear {
+                Task { await NobitexStore.shared.refresh() }
+            }
         }
         .environment(\.layoutDirection, .rightToLeft)
+    }
+
+    /// Changes whenever any venue's connection/availability state changes.
+    private var venueAvailabilityToken: String {
+        let nobx = NobitexStore.shared
+        let mt5 = MT5Store.shared
+        return "\(nobx.authenticated)-\(nobx.markets.count)-\(mt5.paired)-\(mt5.snapshot?.server ?? "")-\(mt5.snapshot?.enabled ?? false)"
     }
 }
 
@@ -2831,6 +2913,8 @@ struct SignalCardRow: View {
 
                 // Row 3: Evidence strip + optional paired shortcut on same compact footer
                 HStack(alignment: .center, spacing: 6) {
+                    VenueChipsView(symbol: signal.symbol, category: signal.category, compact: true, maxCount: 2)
+
                     SignalEvidenceStrip(
                         summary: SignalEvidenceSummary.build(for: signal, pairedLiveSignal: pairedLiveSignal)
                     )
@@ -3627,6 +3711,11 @@ private struct SignalHeroPrimaryRow: View {
 
             DecisionBadge(decision: decision)
         }
+        .overlay(alignment: .bottomLeading) {
+            VenueChipsView(symbol: signal.symbol, category: signal.category, compact: true, maxCount: 3)
+                .offset(y: 22)
+        }
+        .padding(.bottom, 22)
     }
 }
 
@@ -5333,6 +5422,18 @@ struct SettingsSheet: View {
         return ids.map(MarketSymbol.resolve)
     }
 
+    /// One-line summary of which venues are connected right now.
+    private var venueSummary: String {
+        var parts: [String] = []
+        parts.append(NobitexStore.shared.authenticated ? "نوبیتکس ✓" : "نوبیتکس —")
+        if let snap = MT5Store.shared.snapshot {
+            parts.append("\(MT5Store.shared.brokerDisplayName) ✓")
+        } else {
+            parts.append("MT5 —")
+        }
+        return parts.joined(separator: " • ")
+    }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -5348,15 +5449,28 @@ struct SettingsSheet: View {
                             Label("قوانین معامله (R:R و حد ضرر)", systemImage: "slider.horizontal.3")
                         }
                     }
+                }
+                Section("محل‌های معامله") {
+                    NavigationLink {
+                        VenueCenterView()
+                    } label: {
+                        LabeledContent {
+                            Text(venueSummary)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } label: {
+                            Label("مدیریت اتصال‌ها (نوبیتکس / WM / Vittaverse)", systemImage: "arrow.triangle.branch")
+                        }
+                    }
                     NavigationLink {
                         MT5SettingsView()
                     } label: {
-                        Label("بروکر MT5 • دمو (Vittaverse / WM)", systemImage: "desktopcomputer")
+                        Label("متاتریدر ۵ • دمو و حساب‌های WM/Vittaverse", systemImage: "desktopcomputer")
                     }
                     NavigationLink {
                         NobitexPanel()
                     } label: {
-                        Label("نوبیتکس • معاملات تعهدی", systemImage: "chart.bar.xaxis")
+                        Label("نوبیتکس • حساب، موجودی و بازارها", systemImage: "chart.bar.xaxis")
                     }
                 }
                 Section("ظاهر برنامه") {

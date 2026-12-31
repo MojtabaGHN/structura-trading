@@ -197,8 +197,16 @@ final class WatchlistViewModel: ObservableObject {
             } else {
                 let upper = item.id.uppercased()
                 let isCryptoMajor = item.assetClass == .crypto && (upper.hasSuffix("USDT") || upper.hasSuffix("BTC"))
+                let nobitexMarkets = NobitexStore.shared.markets
                 if isCryptoMajor && signalSymbols.contains(upper) {
                     kind = .buy
+                } else if !nobitexMarkets.isEmpty {
+                    // Use the live Nobitex USDT-margin market list instead of a hard-coded coin list.
+                    if VenueRoute.nobitexMarginSymbol(for: item.id, markets: nobitexMarkets) != nil {
+                        kind = .nobitex
+                    } else {
+                        kind = .market
+                    }
                 } else if isCryptoMajor && (upper == "BTCUSDT" || upper == "ETHUSDT" || upper == "SOLUSDT" || upper == "XRPUSDT" || upper == "BNBUSDT" || upper == "ADAUSDT" || upper == "DOGEUSDT" || upper == "LDOUSDT") {
                     kind = .nobitex
                 } else {
