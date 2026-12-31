@@ -1,4 +1,5 @@
 import type {
+  AnalysisTrendlineBreak,
   BreakType,
   Candle,
   OteLabel,
@@ -14,6 +15,7 @@ import type {
   TrendDirection,
   WitnessPendingOte,
 } from '../types/market.ts';
+export type { AnalysisTrendlineBreak };
 import { evaluateWitnessOte, formatPrice, TIMEFRAME_LABELS } from './marketStructure.ts';
 import type { SignalReasonInfo, SignalStrategyInfo } from './signalStrategy.ts';
 import type { SymbolDefinition } from './symbolCatalog.ts';
@@ -657,23 +659,6 @@ export interface AnalysisPowerCallout {
   bgHex: string;
   borderHex: string;
   textHex: string;
-}
-
-export interface AnalysisTrendlineBreak {
-  direction: 'bullish' | 'bearish';
-  startTime: number; // Unix seconds (anchor 1)
-  startPrice: number;
-  touchTime: number; // Unix seconds (anchor 2)
-  touchPrice: number;
-  breakTime: number; // Unix seconds (first body-confirmed breakout bar)
-  breakPrice: number;
-  endTime: number; // Unix seconds (short visual projection past breakout)
-  endPrice: number;
-  touches: number;
-  bodyConfirmed: boolean;
-  label: string;
-  badgeTextFa: string;
-  colorHex: string;
 }
 
 export interface AnalysisRenderRules {

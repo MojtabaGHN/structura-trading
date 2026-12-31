@@ -2,7 +2,7 @@ import type {
   SignalReasonInfo,
   SignalStrategyInfo,
 } from '../engine/signalStrategy.ts';
-import type { AnalysisTrendlineBreak, ChartAnalysisGeometry } from '../engine/signalAnalysis.ts';
+import type { ChartAnalysisGeometry } from '../engine/signalAnalysis.ts';
 
 export type SymbolId = string;
 
@@ -357,6 +357,23 @@ export interface OtePairConfluence {
   totalLeaders?: number;
   marketWitnesses?: OteMarketWitness[];
   noteFa: string;
+}
+
+export interface AnalysisTrendlineBreak {
+  direction: 'bullish' | 'bearish';
+  startTime: number; // Unix seconds (anchor 1)
+  startPrice: number;
+  touchTime: number; // Unix seconds (anchor 2)
+  touchPrice: number;
+  breakTime: number; // Unix seconds (first body-confirmed breakout bar)
+  breakPrice: number;
+  endTime: number; // Unix seconds (short visual projection past breakout)
+  endPrice: number;
+  touches: number;
+  bodyConfirmed: boolean;
+  label: string;
+  badgeTextFa: string;
+  colorHex: string;
 }
 
 export interface OteScanHit {
