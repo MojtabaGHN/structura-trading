@@ -74,3 +74,6 @@
 - npm run lint, npm run build, 3 chart framing tests, 34 iOS ForwardServer tests and Xcode BuildProject passed.
 - Run node scripts/check-structura-health.mjs and node scripts/check-chart-structure.mjs separately. Public health passed while the chart endpoint returned HTTP 404. Studio export lacked the server handler and geometry builder. Check the published URL again after Studio deployment.
 - .github/workflows/operations.yml schedules checks every 10 minutes and a verified Git source bundle daily (14 days). Check Actions runs and notification settings. This does not back up databases, runtime journals or credentials.
+
+### Studio publication follow-up — 2026-12-31
+Republished Remix Remix Structura at the existing public URL. The previously missing chart/structure endpoint returned HTTP 200 with populated geometry for BTCUSDT 15m and 1M, ETHUSDT 1w, USDTIR 1d and THETABTC 15m. After the cold start the scanner reported 41 active signals. The first Actions run predates this fix and produced a 496 MB source backup. Studio still showed unpublished changes after deployment, so check UI parity separately before syncing. Do not overwrite iOS from the older Studio export.
