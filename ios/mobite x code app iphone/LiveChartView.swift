@@ -17,6 +17,13 @@ nonisolated struct Candle: Codable, Identifiable, Hashable {
     let close: Double
     let volume: Double?
 
+    // Wallex repeats the previous close in empty minutes during trading gaps.
+    func isEmptyTetherBar(symbol: String, interval: String) -> Bool {
+        guard ["USDTTMN", "USDTIR"].contains(symbol.uppercased()),
+              ["5m", "15m", "30m", "1h", "4h"].contains(interval) else { return false }
+        return volume == 0 && open == close && high == close && low == close
+    }
+
     var id: Double { time }
     var isUp: Bool { close >= open }
 }
@@ -300,7 +307,7 @@ final class CandleFeed: ObservableObject {
             }
         }
         guard let best else { return nil }
-        let mapped = best.candles.map {
+        let mapped = best.candles.filter { !$0.isEmptyTetherBar(symbol: symbol, interval: interval) }.map {
             MarketCandle(time: $0.time, open: $0.open, high: $0.high, low: $0.low, close: $0.close, volume: $0.volume)
         }
         return (mapped, best.savedAt)
@@ -440,7 +447,7 @@ final class CandleFeed: ObservableObject {
         guard let list = decoded.candles, !list.isEmpty else {
             return .failure(.message("داده‌ای برای این نماد/تایم‌فریم نیست."))
         }
-        let sorted = sanitizeCandles(list)
+        let sorted = sanitizeCandles(list.filter { !$0.isEmptyTetherBar(symbol: symbol, interval: interval) })
         guard !sorted.isEmpty else {
             return .failure(.message("داده‌ای برای این نماد/تایم‌فریم نیست."))
         }
@@ -997,7 +1004,7 @@ final class CandleFeed: ObservableObject {
         // Paint immediately from memory or shared MarketDataService cache (stale-while-revalidate);
         // freshness is validated asynchronously during `load(...)`.
         if let cached = Self.readCachedMemory(for: cacheKey, interval: interval, requiresFreshCrypto: false) {
-            candles = cached.candles
+            candles = cached.candles.filter { !$0.isEmptyTetherBar(symbol: symbol, interval: interval) }
             isDisplayingCached = Date().timeIntervalSince(cached.savedAt) >= 6
         } else if !includeHistory,
                   let shared = MarketDataService.shared.cachedCandles(symbol: symbol, interval: interval),
@@ -1023,7 +1030,7 @@ final class CandleFeed: ObservableObject {
         if candles.isEmpty,
            let cached = await Self.readCachedAsync(for: cacheKey, interval: interval, requiresFreshCrypto: false) {
             if Task.isCancelled { return }
-            candles = cached.candles
+            candles = cached.candles.filter { !$0.isEmptyTetherBar(symbol: symbol, interval: interval) }
             isDisplayingCached = Date().timeIntervalSince(cached.savedAt) >= 6
         }
         // Skip immediate duplicate network hit if prefetched within the last 5 seconds
@@ -1031,15 +1038,16 @@ final class CandleFeed: ObservableObject {
            let mem = Self.recentCandles[cacheKey],
            Date().timeIntervalSince(mem.savedAt) < 5,
            mem.candles.count >= 120 {
-            if candles != mem.candles { candles = mem.candles }
+            let current = mem.candles.filter { !$0.isEmptyTetherBar(symbol: symbol, interval: interval) }
+            if candles != current { candles = current }
             hasLoadedFreshNetworkData = true
             isDisplayingCached = false
             if errorMessage != nil { errorMessage = nil }
             return
         }
 
-        let isDeltaRefresh = hasLoadedFreshNetworkData && !includeHistory && candles.count >= 200
-        let requestLimit = includeHistory ? "1500" : (isDeltaRefresh ? "120" : "500")
+        let isDeltaRefresh = hasLoadedFreshNetworkData && candles.count >= (includeHistory ? 1500 : 200)
+        let requestLimit = isDeltaRefresh ? "120" : (includeHistory ? "1500" : "500")
         let result = await Self.fetchSharedCandles(
             baseURL: baseURL, symbol: symbol, interval: interval,
             requestLimit: requestLimit, cacheKey: cacheKey, requiresFreshCrypto: requiresFreshCrypto
@@ -1048,7 +1056,7 @@ final class CandleFeed: ObservableObject {
         switch result {
         case .success(let sorted):
             let updated: [Candle]
-            if includeHistory || !isDeltaRefresh {
+            if !isDeltaRefresh {
                 updated = sorted
             } else {
                 updated = Self.mergeCandles(
@@ -2057,6 +2065,7 @@ nonisolated enum DrawingTool: String, Codable, CaseIterable {
     /// Curated toolbar order (keeps `vertical` and `fibonacciExtension` for saved-data Codable compatibility).
     static let toolbarTools: [DrawingTool] = [
         .pan,
+        .brush,
         .trend,
         .horizontal,
         .rectangle,
@@ -2064,7 +2073,6 @@ nonisolated enum DrawingTool: String, Codable, CaseIterable {
         .longPosition,
         .shortPosition,
         .ruler,
-        .brush,
         .eraser
     ]
 
@@ -2262,12 +2270,15 @@ private enum CandleChartPanTarget {
     case panBody, verticalAxis, horizontalAxis, directHandle, ignore
 }
 
-/// UIKit pan overlay so unzoomed vertical drags on the chart body return `false`
-/// from `gestureRecognizerShouldBegin(_:)` and immediately hand the live touch to
-/// the enclosing `ScrollView` / `UISheetPresentationController` pull-to-dismiss gesture.
+extension EnvironmentValues {
+    @Entry var openSignalChart: (() -> Void)? = nil
+    @Entry var signalChartPull: ((CGFloat, Bool) -> Void)? = nil
+}
+
 private struct CandleChartPanOverlay: UIViewRepresentable {
     let isDisabled: Bool
     let isPriceScaleModified: Bool
+    let onPull: ((CGFloat, Bool) -> Void)?
     let classifyTarget: (CGPoint) -> CandleChartPanTarget
     let onBeganOrChanged: (CGPoint, CGPoint, CGSize) -> Void
     let onEnded: (CGPoint, CGPoint, CGSize) -> Void
@@ -2295,6 +2306,7 @@ private struct CandleChartPanOverlay: UIViewRepresentable {
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         var parent: CandleChartPanOverlay
+        private var pullHandler: ((CGFloat, Bool) -> Void)?
         private var startLocation: CGPoint = .zero
 
         init(parent: CandleChartPanOverlay) {
@@ -2313,6 +2325,7 @@ private struct CandleChartPanOverlay: UIViewRepresentable {
             let dx = useTranslation ? tr.x : vel.x
             let dy = useTranslation ? tr.y : vel.y
 
+            pullHandler = nil
             switch parent.classifyTarget(start) {
             case .directHandle:
                 startLocation = start
@@ -2326,6 +2339,10 @@ private struct CandleChartPanOverlay: UIViewRepresentable {
                 startLocation = start
                 return true
             case .panBody:
+                if dy > abs(dx) * 1.25, let pull = parent.onPull {
+                    pullHandler = pull
+                    return true
+                }
                 guard abs(dx) > abs(dy) || parent.isPriceScaleModified else { return false }
                 startLocation = start
                 return true
@@ -2358,6 +2375,21 @@ private struct CandleChartPanOverlay: UIViewRepresentable {
             let location = pan.location(in: view)
             let tr = pan.translation(in: view)
             let translation = CGSize(width: tr.x, height: tr.y)
+            if let pull = pullHandler {
+                // Screen coordinates stay stable as the sheet content follows the finger.
+                let delta = pan.translation(in: view.window)
+                switch pan.state {
+                case .began, .changed: pull(max(0, delta.y), false)
+                case .ended:
+                    pullHandler = nil
+                    pull(delta.y > abs(delta.x) * 1.25 ? delta.y : 0, true)
+                case .failed, .cancelled:
+                    pullHandler = nil
+                    pull(0, true)
+                default: break
+                }
+                return
+            }
             switch pan.state {
             case .began:
                 startLocation = CGPoint(x: location.x - tr.x, y: location.y - tr.y)
@@ -2376,6 +2408,8 @@ private struct CandleChartPanOverlay: UIViewRepresentable {
 }
 
 struct CandleChartCanvas: View {
+    @Environment(\.openSignalChart) private var openSignalChart
+    @Environment(\.signalChartPull) private var signalChartPull
     let candles: [Candle]
     let interval: String
     let symbol: String
@@ -2400,6 +2434,7 @@ struct CandleChartCanvas: View {
     /// Notifies the host (e.g. a ScrollView) while a chart pan/pinch is active so
     /// vertical scrolling can be paused and never hijack the gesture.
     var onInteractionChange: ((Bool) -> Void)? = nil
+    var onRequestHistory: (() -> Void)? = nil
     var onTargetPriceDrag: ((Double) -> Void)? = nil
     var onStopPriceDrag: ((Double) -> Void)? = nil
 
@@ -2440,7 +2475,7 @@ struct CandleChartCanvas: View {
     @State private var lastBrushPoint: CGPoint? = nil
     @State private var selectedTool: DrawingTool = .pan
     @State private var firstAnchor: DrawingAnchor?
-    @State private var showClearDrawingsDialog = false
+
     @State private var isDrawingRailExpanded = false
     @State private var isServerDrawingBarExpanded = false
     @State private var logScaleOverride: Bool? = nil
@@ -2495,6 +2530,7 @@ struct CandleChartCanvas: View {
     private func dragMode(at point: CGPoint, frame: CandleChartFrame, layout: ChartLayout?) -> ChartDragMode {
         let location = frame.local(point)
         guard location.x >= 0, location.y >= 0 else { return .ignored }
+        if selectedTool == .eraser { return .drawing }
         if location.y >= frame.plotSize.height {
             return location.x < frame.plotSize.width ? .timeAxis : .ignored
         }
@@ -2831,11 +2867,11 @@ struct CandleChartCanvas: View {
             if selectedTool == .brush {
                 finishBrushStroke(at: frame.local(location), plot: frame.plotSize, layout: layout)
             } else if selectedTool == .eraser {
-                eraseDrawing(at: frame.local(location), plot: frame.plotSize, layout: layout)
+                eraseDrawing(at: frame.local(location), plot: frame.plotSize, layout: layout, tolerance: 18 / max(frame.scale, 0.01))
             } else {
                 let end = frame.local(location)
                 let start = frame.local(startLocation)
-                if selectedTool == .trend, firstAnchor == nil,
+                if (selectedTool == .trend || selectedTool == .fibonacci), firstAnchor == nil,
                    hypot(translation.width, translation.height) >= 6,
                    anchor(at: end, plot: frame.plotSize, layout: layout) != nil {
                     firstAnchor = anchor(at: start, plot: frame.plotSize, layout: layout)
@@ -2903,7 +2939,8 @@ struct CandleChartCanvas: View {
                 }
                 CandleChartPanOverlay(
                     isDisabled: selectedTool != .pan || crosshairEnabled || longPressCrosshairActive || pinchBase != nil,
-                    isPriceScaleModified: abs(priceScale - 1) > 0.02 || abs(priceOffset) > 1e-12,
+                    isPriceScaleModified: (serverStyle && (signalChartPull == nil || isViewportModified)) || abs(priceScale - 1) > 0.02 || abs(priceOffset) > 1e-12,
+                    onPull: isViewportModified ? nil : signalChartPull,
                     classifyTarget: { start in
                         panTarget(at: start, frame: frame, layout: layout)
                     },
@@ -2943,6 +2980,11 @@ struct CandleChartCanvas: View {
             .accessibilityHidden(position != nil)
             .contentShape(Rectangle())
             .onTapGesture(count: 2) {
+                guard selectedTool == .pan else { return }
+                if let openSignalChart {
+                    openSignalChart()
+                    return
+                }
                 crosshairState.location = nil
                 crosshairEnabled = false
                 withAnimation(.easeOut(duration: 0.2)) {
@@ -3208,18 +3250,7 @@ struct CandleChartCanvas: View {
                     .padding(.bottom, 22)
             }
         }
-        .confirmationDialog("حذف رسم‌ها", isPresented: $showClearDrawingsDialog, titleVisibility: .visible) {
-            Button("پاک کردن همه رسم‌ها (\(drawings.count))", role: .destructive) {
-                clearAllDrawings()
-            }
-            if !drawings.isEmpty {
-                Button("حذف آخرین رسم") {
-                    removeLastDrawing()
-                    collapseDrawingToolbars()
-                }
-            }
-            Button("انصراف", role: .cancel) {}
-        }
+
     }
 
     private var analysisFrameKey: String {
@@ -3355,16 +3386,18 @@ struct CandleChartCanvas: View {
     }
 
     /// Upper bound for how many candles can be visible at once.
-    private var visibleLimit: Double { 2500 }
+    private var visibleLimit: Double { min(2500, Double(max(15, chartCandles.count))) }
 
     // Layout uses whole candle slots. Ignore sub-slot zoom updates while keeping pan fractional.
     private func visibleBarsForZoom(_ proposed: Double) -> Double {
-        min(max(proposed, 15), visibleLimit).rounded()
+        if proposed >= Double(chartCandles.count) * 0.85 { onRequestHistory?() }
+        return min(max(proposed, 15), visibleLimit).rounded()
     }
 
     private func moveViewport(to barsBack: Double) {
         // Continuous (no rounding) so panning follows the finger smoothly; the
         // renderer rounds the slice boundaries and the chart never jumps.
+        if barsBack > 0 && barsBack >= maximumScrollBack - 20 { onRequestHistory?() }
         let updated = min(max(barsBack, -futureLimit), maximumScrollBack)
         guard abs(scrollBack - updated) > 0.0001 else { return }
         scrollBack = updated
@@ -3672,7 +3705,7 @@ struct CandleChartCanvas: View {
         case .ruler:
             return firstAnchor == nil ? "شروع متر" : "پایان متر"
         case .fibonacci:
-            return firstAnchor == nil ? "شروع فیبو (0)" : "پایان فیبو (1)"
+            return firstAnchor == nil ? "مبدأ موج" : "انتهای موج"
         default:
             return firstAnchor == nil ? "نقطه اول" : "نقطه دوم"
         }
@@ -3727,18 +3760,7 @@ struct CandleChartCanvas: View {
 
                     if !drawings.isEmpty {
                         Button {
-                            removeLastDrawing()
-                        } label: {
-                            Image(systemName: "arrow.uturn.backward")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(.orange)
-                                .frame(width: 28, height: 26)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("حذف آخرین رسم")
-
-                        Button {
-                            showClearDrawingsDialog = true
+                            clearAllDrawings()
                         } label: {
                             Image(systemName: "trash")
                                 .font(.system(size: 11, weight: .semibold))
@@ -3751,25 +3773,12 @@ struct CandleChartCanvas: View {
                 }
                 .transition(.opacity)
             }
-            if !isDrawingRailExpanded && selectedTool != .pan {
-                Button {
-                    selectDrawingTool(.pan)
-                } label: {
-                    Image(systemName: DrawingTool.pan.systemImage)
-                        .font(.system(size: 11.5, weight: .bold))
-                        .foregroundStyle(.white)
-                        .frame(width: 28, height: 26)
-                        .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 7))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(String(localized: DrawingTool.pan.title))
-            }
             Button {
                 withAnimation(.snappy(duration: 0.14)) {
                     isDrawingRailExpanded.toggle()
                 }
             } label: {
-                Image(systemName: isDrawingRailExpanded ? "chevron.left" : "pencil.tip.crop.circle")
+                Image(systemName: isDrawingRailExpanded ? "chevron.left" : (selectedTool == .pan ? "pencil.tip.crop.circle" : selectedTool.systemImage))
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(isDrawingRailExpanded ? .secondary : Color.accentColor)
                     .frame(width: 28, height: 26)
@@ -3802,7 +3811,7 @@ struct CandleChartCanvas: View {
                             isServerDrawingBarExpanded.toggle()
                         }
                     } label: {
-                        Image(systemName: isServerDrawingBarExpanded ? "xmark" : (selectedTool == .pan ? "pencil.tip.crop.circle" : selectedTool.systemImage))
+                        Image(systemName: isServerDrawingBarExpanded ? "xmark" : (crosshairEnabled ? "scope" : selectedTool == .pan ? "pencil.tip.crop.circle" : selectedTool.systemImage))
                             .font(.system(size: isServerDrawingBarExpanded ? 11 : 13, weight: .semibold))
                             .foregroundStyle(isServerDrawingBarExpanded ? .secondary : (selectedTool == .pan ? Color.primary : Color.accentColor))
                             .frame(width: 30, height: 30)
@@ -3810,6 +3819,15 @@ struct CandleChartCanvas: View {
                     .buttonStyle(.plain)
                     .accessibilityLabel(isServerDrawingBarExpanded ? "بستن ابزارهای رسم" : "ابزارهای رسم")
 
+                    if isServerDrawingBarExpanded && !drawings.isEmpty {
+                        Button(action: clearAllDrawings) {
+                            Image(systemName: "trash")
+                                .foregroundStyle(.red)
+                                .frame(width: 32, height: 32)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("پاک کردن همهٔ رسم‌های این نمودار")
+                    }
                     if isServerDrawingBarExpanded {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 2) {
@@ -3837,7 +3855,10 @@ struct CandleChartCanvas: View {
                                     .padding(.horizontal, 2)
 
                                 Button {
+                                    selectedTool = .pan
+                                    firstAnchor = nil
                                     crosshairEnabled.toggle()
+                                    collapseDrawingToolbars()
                                     if !crosshairEnabled { crosshairState.location = nil }
                                 } label: {
                                     Image(systemName: "scope")
@@ -3852,60 +3873,10 @@ struct CandleChartCanvas: View {
                                 .buttonStyle(.plain)
                                 .accessibilityLabel("نشانگر قیمت (Crosshair)")
 
-                                if !drawings.isEmpty {
-                                    Button {
-                                        removeLastDrawing()
-                                    } label: {
-                                        Image(systemName: "arrow.uturn.backward")
-                                            .font(.system(size: 11, weight: .semibold))
-                                            .foregroundStyle(.orange)
-                                            .frame(width: 28, height: 28)
-                                    }
-                                    .buttonStyle(.plain)
-                                    .accessibilityLabel("حذف آخرین رسم")
 
-                                    Button {
-                                        showClearDrawingsDialog = true
-                                    } label: {
-                                        Image(systemName: "trash")
-                                            .font(.system(size: 11, weight: .semibold))
-                                            .foregroundStyle(.red)
-                                            .frame(width: 28, height: 28)
-                                    }
-                                    .buttonStyle(.plain)
-                                    .accessibilityLabel("پاک کردن رسم‌ها")
-                                }
                             }
                         }
                         .frame(maxWidth: 300)
-                    } else {
-                        if selectedTool != .pan {
-                            Button {
-                                selectDrawingTool(.pan)
-                            } label: {
-                                Image(systemName: DrawingTool.pan.systemImage)
-                                    .font(.system(size: 11.5, weight: .bold))
-                                    .foregroundStyle(.white)
-                                    .frame(width: 26, height: 26)
-                                    .background(Color.accentColor, in: Circle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel(String(localized: DrawingTool.pan.title))
-                        }
-                        if crosshairEnabled {
-                            Button {
-                                crosshairEnabled = false
-                                crosshairState.location = nil
-                            } label: {
-                                Image(systemName: "scope")
-                                    .font(.system(size: 11.5, weight: .bold))
-                                    .foregroundStyle(.white)
-                                    .frame(width: 26, height: 26)
-                                    .background(Color.accentColor, in: Circle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("خاموش کردن نشانگر قیمت")
-                        }
                     }
                 }
                 .padding(.horizontal, isServerDrawingBarExpanded ? 5 : 2)
@@ -3923,24 +3894,16 @@ struct CandleChartCanvas: View {
                         selectDrawingTool(tool)
                     }
                 }
+                if !drawings.isEmpty {
+                    Button("پاک کردن رسم‌ها", systemImage: "trash", role: .destructive, action: clearAllDrawings)
+                }
             } label: {
                 Label { Text(selectedTool.title) } icon: { Image(systemName: "pencil.tip.crop.circle") }
             }
             if selectedTool != .pan {
                 Text(toolPromptText)
             }
-            if !drawings.isEmpty {
-                Button("حذف آخرین رسم", systemImage: "arrow.uturn.backward") {
-                    removeLastDrawing()
-                }
-                .labelStyle(.iconOnly)
 
-                Button("پاک کردن رسم‌ها", systemImage: "trash", role: .destructive) {
-                    showClearDrawingsDialog = true
-                }
-                .labelStyle(.iconOnly)
-                .foregroundStyle(.red)
-            }
         }
         .font(serverStyle ? .caption : .caption2)
         .foregroundStyle(.white)
@@ -3968,12 +3931,6 @@ struct CandleChartCanvas: View {
         UserDefaults.standard.set(data, forKey: storageKey)
     }
 
-    private func removeLastDrawing() {
-        guard !drawings.isEmpty else { return }
-        drawings.removeLast()
-        saveDrawings()
-    }
-
     private func collapseDrawingToolbars() {
         withAnimation(.easeOut(duration: 0.15)) {
             isDrawingRailExpanded = false
@@ -3985,21 +3942,22 @@ struct CandleChartCanvas: View {
         crosshairEnabled = false
         firstAnchor = nil
         let nextTool: DrawingTool = selectedTool == tool ? .pan : tool
+        activeBrushPoints.removeAll()
+        lastBrushPoint = nil
+        crosshairState.location = nil
         selectedTool = nextTool
-        if nextTool == .pan {
-            collapseDrawingToolbars()
-        }
+        collapseDrawingToolbars()
     }
 
     private func clearAllDrawings() {
+        crosshairEnabled = false
+        crosshairState.location = nil
         drawings.removeAll()
         firstAnchor = nil
         activeBrushPoints = []
         lastBrushPoint = nil
         saveDrawings()
-        if selectedTool == .eraser {
-            selectedTool = .pan
-        }
+        selectedTool = .pan
         collapseDrawingToolbars()
     }
 
@@ -4078,7 +4036,7 @@ struct CandleChartCanvas: View {
         return "\(minutes)m"
     }
 
-    private func eraseDrawing(at point: CGPoint, plot: CGSize, layout: ChartLayout) {
+    private func eraseDrawing(at point: CGPoint, plot: CGSize, layout: ChartLayout, tolerance: CGFloat) {
         guard !drawings.isEmpty, plot.width > 0, plot.height > 0, layout.slice.count > 1 else { return }
         func x(_ time: Double) -> CGFloat {
             plotX(for: time, plotWidth: plot.width, layout: layout)
@@ -4087,7 +4045,7 @@ struct CandleChartCanvas: View {
             plot.height * CGFloat(layout.yFraction(for: price))
         }
 
-        let threshold: CGFloat = 22
+        let threshold = tolerance
         var bestIndex: Int?
         var bestDistance: CGFloat = threshold
 
@@ -4148,6 +4106,7 @@ struct CandleChartCanvas: View {
         }
         if let bestIndex {
             drawings.remove(at: bestIndex)
+            if drawings.isEmpty { selectedTool = .pan }
             saveDrawings()
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
         }
@@ -4219,8 +4178,15 @@ struct CandleChartCanvas: View {
                     let dy = plot.height * CGFloat(layout.yFraction(for: firstAnchor.price)) - point.y
                     guard hypot(dx, dy) >= 3 else { return }
                 }
-                drawings.append(ChartDrawing(tool: selectedTool, first: firstAnchor, second: anchor))
-                if selectedTool == .trend { selectedTool = .pan }
+                if selectedTool == .fibonacci {
+                    // Stored Fib anchors run from 0 to 1. User input runs from launch to extreme.
+                    guard firstAnchor.price != anchor.price, firstAnchor.time != anchor.time else { return }
+                    drawings.append(ChartDrawing(tool: .fibonacci, first: anchor, second: firstAnchor))
+                    selectedTool = .pan
+                } else {
+                    drawings.append(ChartDrawing(tool: selectedTool, first: firstAnchor, second: anchor))
+                    if selectedTool == .trend { selectedTool = .pan }
+                }
                 self.firstAnchor = nil
                 saveDrawings()
             }
@@ -4733,8 +4699,10 @@ struct CandleChartCanvas: View {
         }
 
         var labels: [ChartTimeLabel] = []
-        let candlePad = Double(serverStyle ? 0 : max(0, visibleSlots - slice.count)) - futureC + fracShift
-        let slotCount = (serverStyle ? end - start : visibleSlots) + margin
+        // Reserve actual empty slots, even when the feed has no earlier candles.
+        let leadingSlots = openSignalChart == nil ? 0 : 4
+        let candlePad = Double(leadingSlots) + Double(serverStyle ? 0 : max(0, visibleSlots - slice.count)) - futureC + fracShift
+        let slotCount = (serverStyle ? end - start : visibleSlots) + margin + leadingSlots
         // Reserve the rightmost visible candle's date before spacing older labels.
         let right = min(slice.count - 1, Int(floor(Double(slotCount) - candlePad - 0.5)))
         if right >= hiddenLeft {
@@ -4846,6 +4814,7 @@ struct CandleChartCanvas: View {
 // MARK: - Live Chart Panel (header + chart + auto refresh every 5s)
 
 struct LiveChartPanel: View {
+    @Environment(\.openSignalChart) private var openSignalChart
     let baseURL: String
     let symbol: String
     let interval: String
@@ -4909,9 +4878,9 @@ struct LiveChartPanel: View {
     }
 
     @ViewBuilder
-    private func waveValues(_ calls: AnalysisCallouts, approach: Double?, trendlineBreak: AnalysisTrendlineBreak?) -> some View {
+    private func waveValues(_ calls: AnalysisCallouts, approach: Double?) -> some View {
         if let value = calls.impulse?.value {
-            Text("موج اصلی \(value, specifier: "%.1f")")
+            Text("قدرت موج \(value, specifier: "%.1f")")
         }
         if let approach {
             Text("تا هانت \(approach, specifier: "%.1f")").foregroundStyle(.indigo)
@@ -4920,17 +4889,10 @@ struct LiveChartPanel: View {
             if analysis?.oteZone?.returnHunt == true {
                 Text("پس از هانت \(value, specifier: "%.1f")")
             } else {
-                Text("اصلاح \(value, specifier: "%.1f")")
+                Text("برگشت \(value, specifier: "%.1f")")
             }
         }
-        if let tl = trendlineBreak {
-            Text("✓ خط روند \(tl.direction == "bearish" ? "↘" : "↗")")
-                .font(.caption.bold())
-                .foregroundStyle(Color(red: 0.008, green: 0.518, blue: 0.780))
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(Color(red: 0.878, green: 0.949, blue: 0.996), in: Capsule())
-        }
+
     }
 
     private var intervalSecondsValue: Double {
@@ -4958,16 +4920,6 @@ struct LiveChartPanel: View {
             direction: signal.direction,
             analysis: effectiveAnalysis
         )
-    }
-
-    @ViewBuilder
-    private func trendlinePill(_ tl: AnalysisTrendlineBreak) -> some View {
-        Text("✓ خط روند \(tl.direction == "bearish" ? "↘" : "↗")")
-            .font(.caption.bold())
-            .foregroundStyle(Color(red: 0.008, green: 0.518, blue: 0.780))
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(Color(red: 0.878, green: 0.949, blue: 0.996), in: Capsule())
     }
 
     @ViewBuilder
@@ -5007,21 +4959,29 @@ struct LiveChartPanel: View {
             HStack(alignment: .center, spacing: 8) {
                 if let calls = effectiveAnalysis?.powerCallouts {
                     ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 8) { waveValues(calls, approach: approach, trendlineBreak: tlBreak) }
-                        VStack(alignment: .leading, spacing: 3) { waveValues(calls, approach: approach, trendlineBreak: tlBreak) }
+                        HStack(spacing: 8) { waveValues(calls, approach: approach) }
+                        VStack(alignment: .leading, spacing: 3) { waveValues(calls, approach: approach) }
                     }
                     .font(.subheadline.bold().monospacedDigit())
-                } else if let tlBreak {
-                    trendlinePill(tlBreak)
                 }
                 Spacer(minLength: 4)
+                if let openSignalChart {
+                    Button(action: openSignalChart) {
+                        Label("تب چارت", systemImage: "chart.xyaxis.line")
+                            .labelStyle(.iconOnly)
+                            .frame(width: 32, height: 32)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityHint("نمایش همین نماد و تایم‌فریم در تب چارت")
+                }
                 panelLogToggleButton(isOn: panelUseLog)
             }
             .environment(\.layoutDirection, .rightToLeft)
         } else if signal != nil, let calls = effectiveAnalysis?.powerCallouts {
             ViewThatFits(in: .horizontal) {
-                HStack(spacing: 10) { waveValues(calls, approach: approach, trendlineBreak: tlBreak) }
-                VStack(alignment: .leading, spacing: 3) { waveValues(calls, approach: approach, trendlineBreak: tlBreak) }
+                HStack(spacing: 10) { waveValues(calls, approach: approach) }
+                VStack(alignment: .leading, spacing: 3) { waveValues(calls, approach: approach) }
             }
             .font(.subheadline.bold().monospacedDigit())
             .environment(\.layoutDirection, .rightToLeft)
@@ -5052,6 +5012,9 @@ struct LiveChartPanel: View {
                     synchronizedVisibleBars: synchronizedVisibleBars,
                     useLogScale: panelUseLog,
                     onInteractionChange: onChartInteractionChange,
+                    onRequestHistory: {
+                        if !needsFullHistory { needsFullHistory = true }
+                    },
                     onTargetPriceDrag: onTargetPriceDrag,
                     onStopPriceDrag: onStopPriceDrag
                 )
@@ -5109,7 +5072,8 @@ struct LiveChartPanel: View {
 
     var body: some View {
         let effectiveAnalysis: AnalysisGeometry? = analysis ?? (allowLocalStructureFallback ? feed.localAnalysis() : nil)
-        let tlBreak = effectiveAnalysis?.resolvedTrendlineBreak(in: feed.candles, intervalSeconds: intervalSecondsValue)
+        let displayedLine = effectiveAnalysis?.resolvedTrendlineBreak(in: feed.candles, intervalSeconds: intervalSecondsValue, includePreview: signal != nil)
+        let tlBreak = displayedLine?.isPreview == true ? nil : displayedLine
         let panelUseLog = panelLogScaleOverride ?? !usesServerStyle
         let approach = effectiveAnalysis?.approachPower(in: feed.candles)
         VStack(alignment: .leading, spacing: 4) {
@@ -5136,7 +5100,10 @@ struct LiveChartPanel: View {
             panelChartPlot(
                 effectiveAnalysis: effectiveAnalysis.map { geometry in
                     var resolved = geometry
-                    resolved.trendlineBreak = tlBreak
+                    if signal != nil {
+                        resolved.structuralFib = StructuralFib.resolve(geometry, candles: feed.candles)
+                    }
+                    resolved.trendlineBreak = displayedLine
                     return resolved
                 },
                 approach: approach,
@@ -5176,7 +5143,7 @@ struct LiveChartPanel: View {
                     includeHistory: needsFullHistory,
                     requiresFreshCrypto: crypto
                 )
-                if needsFullHistory {
+                if needsFullHistory && !Task.isCancelled {
                     didAttemptFullHistory = true
                 }
                 let sleepSeconds: Int

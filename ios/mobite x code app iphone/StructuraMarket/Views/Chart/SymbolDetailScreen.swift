@@ -15,6 +15,7 @@ struct MarketSymbolDetailScreen: View {
     let symbolTrades: [ConfirmedTrade]
     let onOpenSignalChart: ((OteSignal) -> Void)?
 
+    @State private var pullDistance: CGFloat = 0
     @State private var isFullscreen = false
     @State private var isChartInteracting = false
     @State private var showAlertsSheet = false
@@ -45,7 +46,7 @@ struct MarketSymbolDetailScreen: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
-                    PriceHeaderView(symbol: vm.symbol, cell: vm.quoteCell, allTimeChange: vm.allTimeChange)
+                    PriceHeaderView(symbol: vm.symbol, cell: vm.quoteCell, chart: vm.chart, range: vm.range, allTimeChange: vm.allTimeChange)
                         .padding(.horizontal, 16)
                         .padding(.top, 10)
                         .padding(.bottom, 10)
@@ -80,6 +81,14 @@ struct MarketSymbolDetailScreen: View {
                                 isFullscreen = true
                             }
                         },
+                        onPull: { distance, ended in
+                            if ended {
+                                if distance >= 58 { dismiss() }
+                                else { withAnimation(.easeOut(duration: 0.18)) { pullDistance = 0 } }
+                            } else {
+                                pullDistance = min(distance, 260)
+                            }
+                        },
                         onInteractionChange: { interacting in
                             isChartInteracting = interacting
                         }
@@ -100,11 +109,13 @@ struct MarketSymbolDetailScreen: View {
                                 }
                         )
 
-                    if onTrade != nil {
-                        tradeButton
-                            .padding(.horizontal, 16)
-                            .padding(.bottom, 16)
+                    HStack(spacing: 10) {
+                        if switcherSymbols.count > 1 { switchButton(1) }
+                        if onTrade != nil { tradeButton }
+                        if switcherSymbols.count > 1 { switchButton(-1) }
                     }
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 16)
 
                     if !activeSignals.isEmpty {
                         VStack(alignment: .leading, spacing: 8) {
@@ -126,6 +137,7 @@ struct MarketSymbolDetailScreen: View {
             .scrollDisabled(isChartInteracting)
         }
         .background(MarketTheme.canvas)
+        .offset(y: pullDistance)
         .interactiveDismissDisabled(isChartInteracting)
         .sensoryFeedback(.selection, trigger: vm.range)
         .environment(\.layoutDirection, .rightToLeft)
@@ -201,32 +213,6 @@ struct MarketSymbolDetailScreen: View {
 
             Spacer()
 
-            if switcherSymbols.count > 1 {
-                HStack(spacing: 2) {
-                    Button {
-                        if let prev = adjacentSymbol(delta: -1) { onSwitchSymbol?(prev) }
-                    } label: {
-                        Image(systemName: "chevron.up")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(MarketTheme.secondaryText)
-                            .frame(width: 36, height: 42)
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel("نماد قبلی")
-
-                    Button {
-                        if let next = adjacentSymbol(delta: 1) { onSwitchSymbol?(next) }
-                    } label: {
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(MarketTheme.secondaryText)
-                            .frame(width: 36, height: 42)
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel("نماد بعدی")
-                }
-            }
-
             SymbolDetailAlertBellButton(symbolID: vm.symbol.id) {
                 showAlertsSheet = true
             }
@@ -271,6 +257,19 @@ struct MarketSymbolDetailScreen: View {
     }
 
     // MARK: Trade CTA
+
+    private func switchButton(_ delta: Int) -> some View {
+        Button {
+            if let target = adjacentSymbol(delta: delta) { onSwitchSymbol?(target) }
+        } label: {
+            Image(systemName: delta < 0 ? "chevron.up" : "chevron.down")
+                .font(.title3.bold())
+                .frame(width: 56, height: 48)
+                .background(Color.secondary.opacity(0.12), in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(delta < 0 ? "نماد قبلی" : "نماد بعدی")
+    }
 
     private var tradeButton: some View {
         Button {
@@ -338,6 +337,7 @@ private struct ChartSectionView: View {
     let range: MarketTimeRange
     let onRetry: () -> Void
     let onExpand: () -> Void
+    let onPull: (CGFloat, Bool) -> Void
     let onInteractionChange: (Bool) -> Void
 
     var body: some View {
@@ -349,6 +349,7 @@ private struct ChartSectionView: View {
             initialVisibleBars: range.fetchLimit,
             priceAxisOnLeading: false,
             onExpand: onExpand,
+            onPull: onPull,
             onInteractionChange: onInteractionChange
         )
         .frame(height: 330)
@@ -412,11 +413,20 @@ private struct ShareMenuButton: View {
 private struct PriceHeaderView: View {
     let symbol: MarketSymbol
     @ObservedObject var cell: MarketDataService.SymbolQuoteCell
+    @ObservedObject var chart: MarketDataService.ChartStore
+    let range: MarketTimeRange
+
+    private var displayedQuote: MarketQuote? {
+        guard chart.loadedKey == MarketDataService.chartKey(symbol: symbol.id, range: range),
+              let bar = chart.candles.last else { return cell.quote }
+        return cell.quote?.applyingPrice(bar.close) ?? MarketQuote(symbol: symbol.id, price: bar.close, updatedAt: Date(timeIntervalSince1970: bar.time))
+    }
+
     let allTimeChange: (delta: Double, percent: Double)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            if let quote = cell.quote {
+            if let quote = displayedQuote {
                 HStack(alignment: .firstTextBaseline, spacing: 7) {
                     Text(MarketFormat.price(quote.price, symbol: symbol))
                         .font(.marketPrice(36, weight: .bold))
@@ -433,7 +443,9 @@ private struct PriceHeaderView: View {
                 .environment(\.layoutDirection, .leftToRight)
 
                 VStack(alignment: .leading, spacing: 3) {
-                    changeLine(delta: quote.change, percent: quote.changePercent, label: "امروز", primary: true)
+                    if quote.previousClose != nil {
+                        changeLine(delta: quote.change, percent: quote.changePercent, label: "امروز", primary: true)
+                    }
                     if let allTime = allTimeChange, allTime.delta.isFinite, allTime.percent.isFinite {
                         changeLine(delta: allTime.delta, percent: allTime.percent, label: "کل تاریخچه", primary: false)
                     }

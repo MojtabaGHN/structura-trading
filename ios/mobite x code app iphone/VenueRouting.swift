@@ -103,10 +103,16 @@ struct VenueContext {
     }
 
     var activeMT5Venue: VenueKind? {
-        let lower = mt5Server.lowercased()
+        let lower = mt5Server.lowercased().filter { $0.isLetter || $0.isNumber }
         if lower.contains("wmmarkets") { return .wm }
         if lower.contains("vittaverse") { return .vittaverse }
         return nil
+    }
+
+    // A snapshot only describes the connected broker’s catalogue.
+    func matchesSignalFilter(_ kind: VenueKind, signal: OteSignal) -> Bool {
+        guard kind == .nobitex || activeMT5Venue == kind else { return false }
+        return availability(kind: kind, symbol: signal.symbol, category: signal.category) != .unsupported
     }
 
     func availability(kind: VenueKind, symbol rawSymbol: String, category: String? = nil) -> VenueAvailability {
@@ -230,7 +236,8 @@ struct VenueChipsView: View {
     var body: some View {
         let ctx = VenueContext.current(nobitex: nobitex, mt5: mt5)
         let venues = ctx.visibleVenues(for: symbol, category: category)
-        let shown = maxCount.map { Array(venues.prefix($0)) } ?? venues
+        let visible = venues.filter { !compact || ctx.availability(kind: $0, symbol: symbol, category: category).isTradeable }
+        let shown = maxCount.map { Array(visible.prefix($0)) } ?? visible
         if !shown.isEmpty {
             HStack(spacing: 4) {
                 ForEach(shown) { kind in

@@ -172,7 +172,7 @@ nonisolated final class RESTMarketDataProvider: MarketDataProvider {
             mapped.reserveCapacity(list.count)
             var isSorted = true
             var prevTime = -Double.infinity
-            for c in list {
+            for c in list where !c.isEmptyTetherBar(symbol: symbol, interval: interval) {
                 if c.time < prevTime { isSorted = false }
                 prevTime = c.time
                 mapped.append(MarketCandle(time: c.time, open: c.open, high: c.high, low: c.low, close: c.close, volume: c.volume))
@@ -389,9 +389,11 @@ nonisolated final class RESTMarketDataProvider: MarketDataProvider {
                         let results: [(String, Double)] = await withTaskGroup(of: (String, Double)?.self) { group in
                             for sym in chunk {
                                 group.addTask {
-                                    let interval = RESTMarketDataProvider.isSyntheticCryptoIndex(sym) ? "15m" : "5m"
+                                    let interval = ChartSymbolCatalog.isIranStock(sym) ? "1d" : RESTMarketDataProvider.isSyntheticCryptoIndex(sym) ? "15m" : "5m"
                                     guard let candles = try? await provider.fetchCandles(symbol: sym, interval: interval, limit: 1),
                                           let last = candles.last else { return nil }
+                                    let age = Date().timeIntervalSince1970 - last.time
+                                    guard age >= 0, age < (interval == "1d" ? 86400 : interval == "15m" ? 900 : 300) else { return nil }
                                     return (sym, last.close)
                                 }
                             }
@@ -1081,6 +1083,25 @@ final class MarketDataService: ObservableObject {
     private var auxWSTask: Task<Void, Never>?
     private var auxStreamOwners: [String: Set<String>] = [:]
     private var activeAuxSymbols: Set<String> = []
+    // Cache hydration never counts as a live tick. Read on a timer in the badge only.
+    private var receivedAt: [String: Date] = [:]
+    private var socketAt: [String: Date] = [:]
+    private var pendingSocketKeys: Set<String> = []
+
+    enum QuoteFreshness { case offline, waiting, delayed, current, live }
+
+    func freshness(for symbols: Set<String>, at now: Date) -> QuoteFreshness {
+        guard lastPathSatisfied != false else { return .offline }
+        guard symbols.contains(where: { receivedAt[$0] != nil }) else { return .waiting }
+        guard symbols.allSatisfy({ now.timeIntervalSince(receivedAt[$0] ?? .distantPast) < 75 }) else {
+            return .delayed
+        }
+        let streaming = connection.isWebSocketLive && symbols.allSatisfy {
+            now.timeIntervalSince(socketAt[$0] ?? .distantPast) < 15
+        }
+        return streaming ? .live : .current
+    }
+
     private var subscribedSymbols: Set<String> = []
     private var isPollingActive = true
     private var chartTask: Task<Void, Never>?
@@ -1316,6 +1337,9 @@ final class MarketDataService: ObservableObject {
             }
         }
         targetCell.apply(normalized)
+        if quote.updatedAt > (receivedAt[key] ?? .distantPast) {
+            receivedAt[key] = min(Date(), quote.updatedAt)
+        }
         if activeAuxSymbols.contains(key) {
             auxPulse.version &+= 1
         }
@@ -1369,6 +1393,12 @@ final class MarketDataService: ObservableObject {
             pending.append(key)
         }
         guard !pending.isEmpty else { return }
+        // Start the bulk endpoint and independent markets together.
+        let bulk = pending.filter(Self.isBinanceStreamable)
+        if provider is RESTMarketDataProvider, !bulk.isEmpty, bulk.count < pending.count {
+            hydrateQuotes(symbols: bulk)
+            pending.removeAll(where: Self.isBinanceStreamable)
+        }
         let batchID = UUID()
         for key in pending {
             hydratingSymbols.insert(key)
@@ -1627,7 +1657,7 @@ final class MarketDataService: ObservableObject {
             auxWSTask = Task { [weak self] in
                 for await tick in wsStream {
                     if Task.isCancelled { return }
-                    self?.enqueue(tick)
+                    self?.enqueue(tick, socket: true)
                 }
             }
         }
@@ -1651,7 +1681,7 @@ final class MarketDataService: ObservableObject {
                 wsTask = Task { [weak self] in
                     for await tick in wsStream {
                         if Task.isCancelled { return }
-                        self?.enqueue(tick)
+                        self?.enqueue(tick, socket: true)
                     }
                 }
             } else if connection.isWebSocketLive {
@@ -1662,8 +1692,11 @@ final class MarketDataService: ObservableObject {
         }
     }
 
-    private func enqueue(_ tick: MarketTick) {
+    private func enqueue(_ tick: MarketTick, socket: Bool = false) {
         let key = Self.normalize(tick.symbol)
+        guard tick.price.isFinite, tick.price > 0,
+              tick.timestamp >= (pendingTicks[key]?.timestamp ?? receivedAt[key] ?? .distantPast) else { return }
+        if socket { pendingSocketKeys.insert(key) } else { pendingSocketKeys.remove(key) }
         pendingTicks[key] = tick
         scheduleFlushIfNeeded()
     }
@@ -1683,6 +1716,8 @@ final class MarketDataService: ObservableObject {
     private func flushPendingTicks() {
         guard !pendingTicks.isEmpty else { return }
         let ticks = pendingTicks
+        let socketKeys = pendingSocketKeys
+        pendingSocketKeys.removeAll(keepingCapacity: true)
         pendingTicks.removeAll(keepingCapacity: true)
         var didUpdateAux = false
         for (key, tick) in ticks {
@@ -1725,6 +1760,9 @@ final class MarketDataService: ObservableObject {
                 }
             }
             cell.apply(next)
+            if socketKeys.contains(key) { socketAt[key] = min(Date(), tick.timestamp) }
+            receivedAt[key] = min(Date(), tick.timestamp)
+            updateCurrentBar(key: key, tick: tick)
             if activeAuxSymbols.contains(key) { didUpdateAux = true }
             PriceAlertStore.shared.evaluate(symbol: key, price: tick.price)
         }
@@ -1732,6 +1770,29 @@ final class MarketDataService: ObservableObject {
             auxPulse.version &+= 1
         }
     }
+
+    private func updateCurrentBar(key: String, tick: MarketTick) {
+        guard chart.loadedKey.hasPrefix(key + "|"),
+              let range = MarketTimeRange(rawValue: String(chart.loadedKey.dropFirst(key.count + 1))),
+              let bar = chart.candles.last else { return }
+        let interval = Self.interval(for: key, range: range)
+        let duration: Double = interval == "15m" ? 900 : interval == "4h" ? 14400 : 86400
+        let elapsed = tick.timestamp.timeIntervalSince1970 - bar.time
+        guard elapsed >= 0 else { return }
+        if elapsed >= duration {
+            if !chart.isLoading && Date().timeIntervalSince(lastRolloverAttempt) > 30 {
+                lastRolloverAttempt = Date()
+                reloadChart(symbol: key, range: range)
+            }
+            return
+        }
+        guard tick.price != bar.close else { return }
+        chart.candles[chart.candles.count - 1] = MarketCandle(
+            time: bar.time, open: bar.open, high: max(bar.high, tick.price),
+            low: min(bar.low, tick.price), close: tick.price, volume: bar.volume)
+    }
+
+    private var lastRolloverAttempt = Date.distantPast
 
     // MARK: Chart / OHLCV
 

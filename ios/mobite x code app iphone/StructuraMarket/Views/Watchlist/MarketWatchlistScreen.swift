@@ -148,7 +148,7 @@ struct MarketWatchlistScreen: View {
                     .foregroundStyle(MarketTheme.text)
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
-                LiveConnectionBadge(connection: vm.service.connection)
+                LiveConnectionBadge(service: vm.service, symbols: Set(vm.visibleSymbols.map { MarketDataService.normalize($0.id) }))
                     .fixedSize()
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -450,13 +450,24 @@ struct MarketWatchlistScreen: View {
 // MARK: - Live connection badge (isolated observer so ticks never re-render the list)
 
 private struct LiveConnectionBadge: View {
-    @ObservedObject var connection: MarketDataService.ConnectionStore
+    let service: MarketDataService
+    let symbols: Set<String>
 
     var body: some View {
-        Circle()
-            .fill(connection.isWebSocketLive ? MarketTheme.bullish : Color.orange.opacity(0.85))
-            .frame(width: 6, height: 6)
-            .accessibilityLabel(connection.isWebSocketLive ? "WebSocket زنده متصل" : "در حال دریافت REST")
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            let status = service.freshness(for: symbols, at: context.date)
+            let badge: (LocalizedStringKey, Color) = switch status {
+            case .offline: ("قطع", .red)
+            case .waiting: ("در انتظار", .secondary)
+            case .delayed: ("با تأخیر", .orange)
+            case .current: ("تازه", MarketTheme.bullish)
+            case .live: ("زنده", MarketTheme.bullish)
+            }
+            Text(badge.0)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(badge.1)
+                .lineLimit(1)
+        }
     }
 }
 

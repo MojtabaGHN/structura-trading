@@ -266,9 +266,11 @@ struct SignalExecutionCard: View {
 
     var body: some View {
         let ctx = VenueContext.current(nobitex: nobitexStore, mt5: mt5Store)
-        let venues = ctx.visibleVenues(for: signal.symbol, category: signal.category)
-        if !venues.isEmpty {
-            VStack(alignment: .leading, spacing: 8) {
+        let venues = ctx.visibleVenues(for: signal.symbol, category: signal.category).filter {
+            ctx.matchesSignalFilter($0, signal: signal)
+        }
+        if !ChartSymbolCatalog.isIranStock(signal.symbol) {
+            VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
                     Label("محل معامله", systemImage: "arrow.triangle.branch")
                         .font(.caption.bold())
@@ -284,6 +286,11 @@ struct SignalExecutionCard: View {
                     .controlSize(.mini)
                 }
 
+                if venues.isEmpty {
+                    Text(ctx.mt5Paired ? "برای این نماد بازار منطبق پیدا نشد" : "بازار منطبق پیدا نشد · متاتریدر متصل نیست")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
                 ForEach(venues) { kind in
                     let avail = ctx.availability(kind: kind, symbol: signal.symbol, category: signal.category)
                     VStack(alignment: .leading, spacing: 8) {
@@ -308,7 +315,7 @@ struct SignalExecutionCard: View {
                             }
                         }
 
-                        if expandedVenue == kind {
+                        if expandedVenue == kind && avail.isTradeable {
                             switch kind {
                             case .nobitex:
                                 if let marginSymbol = avail.underlyingSymbol {
@@ -332,7 +339,8 @@ struct SignalExecutionCard: View {
                             }
                         }
                     }
-                    .padding(10)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
                     .background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))
                     .overlay(
                         RoundedRectangle(cornerRadius: 10)

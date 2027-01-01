@@ -37,6 +37,7 @@ struct MarketCandleChartView: View {
     /// Places the price Y-axis on the leading (left) edge (matches TradingView overview chart).
     var priceAxisOnLeading: Bool = false
     var onExpand: (() -> Void)? = nil
+    var onPull: ((CGFloat, Bool) -> Void)? = nil
     var onInteractionChange: ((Bool) -> Void)? = nil
 
     // Visible window: number of bars shown and how many bars back from the latest.
@@ -354,6 +355,7 @@ struct MarketCandleChartView: View {
                     priceAxisOnLeading: priceAxisOnLeading,
                     rangeZoomMode: rangeZoomMode,
                     isPriceScaleModified: abs(priceScale - 1.0) > 0.02,
+                    onPull: isViewportModified ? nil : onPull,
                     isCrosshairActive: crosshair.isActive,
                     isPinching: isPinching,
                     onBeganOrChanged: { start, location, translation in
@@ -1232,6 +1234,7 @@ private struct MarketChartPanOverlay: UIViewRepresentable {
     let priceAxisOnLeading: Bool
     let rangeZoomMode: Bool
     let isPriceScaleModified: Bool
+    let onPull: ((CGFloat, Bool) -> Void)?
     let isCrosshairActive: Bool
     let isPinching: Bool
     let onBeganOrChanged: (CGPoint, CGPoint, CGSize) -> Void
@@ -1260,6 +1263,7 @@ private struct MarketChartPanOverlay: UIViewRepresentable {
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         var parent: MarketChartPanOverlay
+        private var pullHandler: ((CGFloat, Bool) -> Void)?
         private var startLocation: CGPoint = .zero
 
         init(parent: MarketChartPanOverlay) {
@@ -1269,6 +1273,7 @@ private struct MarketChartPanOverlay: UIViewRepresentable {
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
             guard let pan = gestureRecognizer as? UIPanGestureRecognizer,
                   let view = pan.view else { return false }
+            pullHandler = nil
             if parent.isCrosshairActive || parent.isPinching {
                 return false
             }
@@ -1295,6 +1300,10 @@ private struct MarketChartPanOverlay: UIViewRepresentable {
             }
             if start.y > parent.plotRect.maxY && abs(dx) >= abs(dy) {
                 startLocation = start
+                return true
+            }
+            if parent.plotRect.contains(start), dy > abs(dx) * 1.25, let pull = parent.onPull {
+                pullHandler = pull
                 return true
             }
             // Chart body: always pan horizontally; only capture vertical drags after the price axis is zoomed.
@@ -1331,6 +1340,21 @@ private struct MarketChartPanOverlay: UIViewRepresentable {
             guard let view = pan.view else { return }
             let location = pan.location(in: view)
             let tr = pan.translation(in: view)
+            if let pull = pullHandler {
+                // Screen coordinates stay stable as the sheet content follows the finger.
+                let delta = pan.translation(in: view.window)
+                switch pan.state {
+                case .began, .changed: pull(max(0, delta.y), false)
+                case .ended:
+                    pullHandler = nil
+                    pull(delta.y > abs(delta.x) * 1.25 ? delta.y : 0, true)
+                case .failed, .cancelled:
+                    pullHandler = nil
+                    pull(0, true)
+                default: break
+                }
+                return
+            }
             switch pan.state {
             case .began:
                 startLocation = CGPoint(x: location.x - tr.x, y: location.y - tr.y)

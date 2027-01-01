@@ -2055,11 +2055,18 @@ async function fetchIranFxTomanCandles(
       const wallexQueryRes: '15' | '60' | '240' =
         interval === '4h' ? '240' : interval === '30m' ? '15' : '15';
       const rawWallex = await fetchWallexOhlcToman('USDTTMN', wallexQueryRes, fromSec, nowSec);
-      baseBars = resampleCandlesToStepSec(rawWallex, stepSec);
-      if (baseBars.length < 20) {
+      // Skip carry-forward minutes before aggregation so a resumption candle
+      // starts at its first trade instead of a price from before the gap.
+      const traded = rawWallex.filter(b => !(b.volume === 0 && b.open === b.close &&
+        b.high === b.close && b.low === b.close));
+      baseBars = resampleCandlesToStepSec(traded, stepSec);
+      if (baseBars.length < 20 || baseBars[baseBars.length - 1].time < nowSec - 2 * stepSec) {
         const rawBitpin = await fetchBitpinOhlcToman('USDT_IRT', wallexRes, fromSec, nowSec);
-        baseBars = resampleCandlesToStepSec(rawBitpin, stepSec);
-        baseSource = 'bitpin-usdt-tmn-live';
+        const fallback = resampleCandlesToStepSec(rawBitpin, stepSec);
+        if (fallback.length >= 20 && fallback[fallback.length - 1].time >= nowSec - 2 * stepSec) {
+          baseBars = fallback;
+          baseSource = 'bitpin-usdt-tmn-live';
+        }
       }
       if (baseBars.length >= 20) {
         iranFxSeriesCache.set(usdtCacheKey, {

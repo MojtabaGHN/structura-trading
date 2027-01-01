@@ -600,6 +600,7 @@ export interface AnalysisBreakLine {
   startTime: number; // Unix seconds (broken pivot time)
   endTime: number; // Unix seconds (break candle time)
   pivotId: string;
+  isInternal?: boolean;
   bodyConfirmed: boolean;
   isTrigger: boolean;
   lineStyle: 'solid' | 'dashed';
@@ -1050,6 +1051,7 @@ function toBreakLine(
     startTime: brk.pivotTime,
     endTime: brk.breakTime,
     pivotId: brk.pivotId,
+    isInternal: !!brk.isInternal,
     bodyConfirmed: brk.bodyConfirmed,
     isTrigger,
     lineStyle: isTrigger ? (isCh ? 'dashed' : 'solid') : 'dashed',

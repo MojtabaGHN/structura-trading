@@ -166,6 +166,7 @@ nonisolated struct WitnessZoneSummary: Codable {
 }
 
 nonisolated struct AnalysisTrendlineBreak: Codable, Hashable {
+    var isPreview: Bool? = nil
     let direction: String
     let startTime: Double
     let startPrice: Double
@@ -194,9 +195,10 @@ nonisolated struct AnalysisGeometry: Codable {
     let renderRules: AnalysisRules?
     let liveCandle: AnalysisLiveCandle?
     let powerComparison: AnalysisPower?
+    var structuralFib: StructuralFib? = nil
     var trendlineBreak: AnalysisTrendlineBreak? = nil
 
-    nonisolated func resolvedTrendlineBreak(in candles: [Candle], intervalSeconds: Double = 300) -> AnalysisTrendlineBreak? {
+    nonisolated func resolvedTrendlineBreak(in candles: [Candle], intervalSeconds: Double = 300, includePreview: Bool = false) -> AnalysisTrendlineBreak? {
         let tol = max(intervalSeconds, 1) * 0.5
         // Keep the server result when it already starts at wave.extreme, or when wave.extreme itself is outside local history.
         if let trendlineBreak {
@@ -215,10 +217,73 @@ nonisolated struct AnalysisGeometry: Codable {
                 originIndex: oriIdx,
                 extremeIndex: extIdx,
                 originPrice: wave.origin.price,
-                extremePrice: wave.extreme.price
+                extremePrice: wave.extreme.price,
+                includePreview: includePreview && oteZone != nil
             )
         }
         return trendlineBreak
+    }
+}
+
+// A chart reference only. Keep the executable signal and its risk levels unchanged.
+nonisolated struct StructuralFib: Codable {
+    let origin: AnalysisAnchor
+    let extreme: AnalysisAnchor
+    let label: String
+    var fib618: Double { extreme.price + (origin.price - extreme.price) * 0.618 }
+    var fib786: Double { extreme.price + (origin.price - extreme.price) * 0.786 }
+
+    static func resolve(_ geometry: AnalysisGeometry, candles: [Candle]) -> StructuralFib? {
+        guard let wave = geometry.wave, let zone = geometry.oteZone,
+              let direction = zone.direction, ["bullish", "bearish"].contains(direction),
+              let first = candles.first, let last = candles.last else { return nil }
+        let up = direction == "bullish"
+        var events = geometry.breaks ?? []
+        if let trigger = geometry.triggerBreak, !events.contains(where: { $0.id == trigger.id }) {
+            events.append(trigger)
+        }
+        let relevant = events.filter {
+            $0.bodyConfirmed == true && $0.isInternal != true &&
+            ($0.shortLabel == "CH M" || $0.shortLabel == "BOS") &&
+            $0.endTime <= wave.extreme.time && $0.startTime < $0.endTime
+        }.sorted { $0.endTime > $1.endTime }
+        for event in relevant {
+            if event.direction != direction {
+                if event.shortLabel == "CH M" { break }
+                continue
+            }
+            guard event.startTime >= first.time, event.endTime <= last.time,
+                  let pivot = candles.firstIndex(where: { $0.time == event.startTime }),
+                  let broken = candles.firstIndex(where: { $0.time == event.endTime }),
+                  pivot < broken,
+                  up ? candles[broken].close > event.level : candles[broken].close < event.level
+            else { continue }
+            let launch = candles[(pivot + 1)...broken]
+            guard let start = up ? launch.min(by: { $0.low < $1.low }) : launch.max(by: { $0.high < $1.high }) else { continue }
+            let origin = up ? start.low : start.high
+            var end = candles[broken]
+            var price = up ? end.high : end.low
+            guard origin > 0, up ? price > origin : price < origin else { continue }
+            // Freeze the leg at the first 61.8% retracement. A later extension is another wave.
+            for bar in candles.dropFirst(broken + 1) {
+                let retracement = price + (origin - price) * 0.618
+                if up ? bar.low <= retracement : bar.high >= retracement { break }
+                if up ? bar.high >= price : bar.low <= price {
+                    end = bar
+                    price = up ? bar.high : bar.low
+                }
+            }
+            guard start.time < end.time, start.time <= wave.origin.time,
+                  end.time >= wave.extreme.time,
+                  up ? origin <= wave.origin.price : origin >= wave.origin.price,
+                  !candles.dropFirst(broken + 1).contains(where: { up ? $0.close < origin : $0.close > origin })
+            else { continue }
+            if abs(origin - wave.origin.price) < 1e-10 && abs(price - wave.extreme.price) < 1e-10 { continue }
+            return StructuralFib(origin: AnalysisAnchor(time: start.time, price: origin, badgeText: nil),
+                                 extreme: AnalysisAnchor(time: end.time, price: price, badgeText: nil),
+                                 label: event.shortLabel == "CH M" ? "CH M" : "BOS")
+        }
+        return nil
     }
 }
 
@@ -306,6 +371,9 @@ nonisolated struct AnalysisBreak: Codable {
     let isTrigger: Bool?
     let lineStyle: String?
     let colorHex: String?
+    var direction: String? = nil
+    var bodyConfirmed: Bool? = nil
+    var isInternal: Bool? = nil
     let drawLayer: String?
 }
 nonisolated struct AnalysisPivot: Codable {
@@ -1314,7 +1382,8 @@ enum LocalStructureOverlay {
         originIndex: Int,
         extremeIndex: Int,
         originPrice: Double,
-        extremePrice: Double
+        extremePrice: Double,
+        includePreview: Bool = false
     ) -> AnalysisTrendlineBreak? {
         let n = candles.count
         let latestIdx = n - 1
@@ -1341,6 +1410,7 @@ enum LocalStructureOverlay {
         let touchBand = localAtr * 0.34
         var bestScore: Double = -Double.infinity
         var bestResult: AnalysisTrendlineBreak? = nil
+        var preview: AnalysisTrendlineBreak?
 
         let pA = isBull ? candles[a].high : candles[a].low
         guard pA.isFinite, pA > 0, a + 2 <= latestIdx - 1 else { return nil }
@@ -1379,9 +1449,10 @@ enum LocalStructureOverlay {
             guard validBeforeJ else { continue }
 
             var breakIdx = -1
+            var invalidated = false
             for t in (j + 1)...latestIdx {
                 let lineT = pA + slope * Double(t - a)
-                guard lineT.isFinite, lineT > 0 else { break }
+                guard lineT.isFinite, lineT > 0 else { invalidated = true; break }
                 let c = candles[t]
                 let margin = max(c.close * 0.0003, localAtr * 0.06)
                 let broke = isBull
@@ -1389,12 +1460,28 @@ enum LocalStructureOverlay {
                     : (c.close < lineT - margin && (c.close < c.open || c.close < lineT - localAtr * 0.18))
                 if broke { breakIdx = t; break }
                 if isBull {
-                    if c.close > lineT + closeTol || c.high > lineT + wickTol { breakIdx = -1; break }
+                    if c.close > lineT + closeTol || c.high > lineT + wickTol { invalidated = true; break }
                 } else {
-                    if c.close < lineT - closeTol || c.low < lineT - wickTol { breakIdx = -1; break }
+                    if c.close < lineT - closeTol || c.low < lineT - wickTol { invalidated = true; break }
                 }
             }
-            guard breakIdx >= 0 else { continue }
+            guard !invalidated else { continue }
+            // Only the chart requests a provisional line. A confirmed break always wins.
+            if breakIdx < 0 {
+                guard includePreview, bestResult == nil else { continue }
+                let previousEdge = isBull ? candles[j - 1].high : candles[j - 1].low
+                guard abs(previousEdge - (pJ - slope)) > touchBand,
+                      !candles[a...latestIdx].contains(where: { isBull ? $0.close < originPrice : $0.close > originPrice }) else { continue }
+                let endpoint = pA + slope * Double(latestIdx - a)
+                preview = AnalysisTrendlineBreak(
+                    isPreview: true, direction: direction, startTime: candles[a].time, startPrice: pA,
+                    touchTime: candles[j].time, touchPrice: pJ,
+                    breakTime: candles[latestIdx].time, breakPrice: endpoint,
+                    endTime: candles[latestIdx].time, endPrice: endpoint, touches: 2,
+                    bodyConfirmed: false, label: "TL", badgeTextFa: nil, colorHex: "#0284C7"
+                )
+                continue
+            }
 
             let lineAtBreak = pA + slope * Double(breakIdx - a)
             guard lineAtBreak.isFinite, lineAtBreak > 0,
@@ -1455,7 +1542,7 @@ enum LocalStructureOverlay {
                 )
             }
         }
-        return bestResult
+        return bestResult ?? preview
     }
 }
 
@@ -1997,6 +2084,27 @@ nonisolated func drawSignalAnalysis(_ context: inout GraphicsContext, geometry: 
         }
     }
 
+    if !aboveCandles, let reference = geometry.structuralFib,
+       let endX = x(reference.extreme.time) {
+        let color = Color.indigo
+        if let startX = x(reference.origin.time) {
+            var guide = Path()
+            guide.move(to: CGPoint(x: startX, y: priceY(reference.origin.price)))
+            guide.addLine(to: CGPoint(x: endX, y: priceY(reference.extreme.price)))
+            clipped.stroke(guide, with: .color(color.opacity(0.8)), style: StrokeStyle(lineWidth: serverStyle ? 2 : 1, dash: [6, 4]))
+        }
+        let top = priceY(max(reference.fib618, reference.fib786))
+        let bottom = priceY(min(reference.fib618, reference.fib786))
+        let rect = CGRect(x: endX, y: top, width: max(0, plot.maxX - endX), height: bottom - top)
+        if rect.width > 0, rect.height > 0 {
+            clipped.fill(Path(rect), with: .color(color.opacity(0.07)))
+            clipped.stroke(Path(rect), with: .color(color.opacity(0.8)), style: StrokeStyle(lineWidth: serverStyle ? 1.6 : 1, dash: [4, 3]))
+            drawPill(&clipped, "Fib " + reference.label, at: CGPoint(x: rect.midX, y: rect.midY),
+                     textColor: color, fill: pillFill, border: nil, size: pillSize, compact: compact,
+                     within: plot, avoiding: &occupiedLabels)
+        }
+    }
+
     if !aboveCandles {
         if let zone = geometry.oteZone, let box = oteBox {
             let rect = CGRect(x: box.left, y: box.upper, width: box.right - box.left, height: box.lower - box.upper)
@@ -2129,7 +2237,7 @@ nonisolated func drawSignalAnalysis(_ context: inout GraphicsContext, geometry: 
             var mainLine = Path()
             mainLine.move(to: CGPoint(x: rawSX, y: sy))
             mainLine.addLine(to: CGPoint(x: rawBX, y: by))
-            clipped.stroke(mainLine, with: .color(tlColor), style: StrokeStyle(lineWidth: serverStyle ? 2.4 : 1.5, lineCap: .round))
+            clipped.stroke(mainLine, with: .color(tlColor), style: StrokeStyle(lineWidth: serverStyle ? 2.4 : 1.5, lineCap: .round, dash: tl.isPreview == true ? [5, 4] : []))
 
             if rawEX > rawBX {
                 var extLine = Path()
@@ -2147,7 +2255,7 @@ nonisolated func drawSignalAnalysis(_ context: inout GraphicsContext, geometry: 
                 clipped.stroke(ring, with: .color(tlColor), lineWidth: serverStyle ? 2.0 : 1.2)
             }
 
-            if rawBX >= plot.minX && rawBX <= plot.maxX {
+            if tl.isPreview != true, rawBX >= plot.minX && rawBX <= plot.maxX {
                 let outerR: CGFloat = serverStyle ? 7.5 : 4.8
                 let innerR: CGFloat = serverStyle ? 4.2 : 2.8
                 clipped.fill(Path(ellipseIn: CGRect(x: rawBX - outerR, y: by - outerR, width: outerR * 2, height: outerR * 2)),

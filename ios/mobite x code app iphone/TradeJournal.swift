@@ -635,38 +635,19 @@ struct TradePositionLevelsView: View {
     var body: some View {
         Group {
             if compact {
-                VStack(spacing: 6) {
-                    HStack(spacing: 6) {
-                        Label(levels.isLong ? "لانگ (خرید)" : "شورت (فروش)", systemImage: levels.isLong ? "arrow.up.right" : "arrow.down.right")
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(levels.isLong ? ChartPalette.up : ChartPalette.down)
-                        Spacer()
-                        if let onReset {
-                            Button("بازنشانی") {
-                                onReset()
-                            }
-                            .font(.caption2.bold())
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
-                        }
-                        Text("R:R 1 : \(levels.ratio, format: .number.precision(.fractionLength(0...2)))")
-                            .font(.system(size: 11.5, weight: .bold, design: .monospaced))
-                            .environment(\.layoutDirection, .leftToRight)
-                            .foregroundStyle(.primary)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2.5)
-                            .background(Color.accentColor.opacity(0.12), in: Capsule())
-                    }
-
+                ViewThatFits(in: .horizontal) {
                     HStack(spacing: 8) {
-                        compactLevel("نقطه ورود", price: levels.entry, color: .primary)
-                        compactLevel("حد ضرر", price: levels.stop, color: ChartPalette.down)
-                        compactLevel("تارگت", price: levels.target, color: ChartPalette.up)
+                        compactSummary
+                        compactPrices
+                    }
+                    VStack(spacing: 4) {
+                        compactSummary
+                        compactPrices
                     }
                 }
                 .monospacedDigit()
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
                 .background(.secondary.opacity(0.08), in: .rect(cornerRadius: 10))
             } else {
                 VStack(spacing: 6) {
@@ -694,6 +675,28 @@ struct TradePositionLevelsView: View {
                 .padding(.vertical, 10)
                 .background(.secondary.opacity(0.08), in: .rect(cornerRadius: 10))
             }
+        }
+    }
+
+    private var compactSummary: some View {
+        VStack(spacing: 2) {
+            Text(levels.isLong ? "لانگ" : "شورت")
+                .foregroundStyle(levels.isLong ? ChartPalette.up : ChartPalette.down)
+            Text("R:R 1:\(levels.ratio, format: .number.precision(.fractionLength(0...2)))")
+                .environment(\.layoutDirection, .leftToRight)
+            if let onReset {
+                Button("بازنشانی", action: onReset).buttonStyle(.borderless)
+            }
+        }
+        .font(.caption2.bold())
+        .fixedSize()
+    }
+
+    private var compactPrices: some View {
+        HStack(spacing: 6) {
+            compactLevel("ورود", price: levels.entry, color: .primary)
+            compactLevel("حد ضرر", price: levels.stop, color: ChartPalette.down)
+            compactLevel("هدف", price: levels.target, color: ChartPalette.up)
         }
     }
 
